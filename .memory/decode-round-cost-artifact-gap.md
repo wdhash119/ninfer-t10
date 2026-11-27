@@ -1,0 +1,38 @@
+---
+name: decode-round-cost-artifact-gap
+description: On 4xT10 the aggregate-throughput gap between quantization artifacts is fixed cost per decode round (GGUF 10.0 ms vs row-split 23.2 ms at 16 verification rows), not GPU work per round; measure it with round_cadence.py, not tok/s
+type: fact
+---
+
+Every throughput point already logs `spec_rounds`, `spec_drafted_tokens`, `spec_accepted_tokens` and
+the steady rate, so `profiles/bench/t10-plan-20261127/round_cadence.py` can rebuild the round cadence
+from the matrices with zero GPU time. Measured 2026-11-28 with one binary, one spec, one fixture, and
+only the artifact/lane count changing:
+
+| artifact | 8 rows | 16 rows | 24 | 32 |
+|---|---:|---:|---:|---:|
+| GGUF blocks / MTP3 (production) | 16.4 | **10.0** | 8.6 | **7.7** |
+| row-split / MTP3 after the q4 route fix | 22.5 | 23.2 | | |
+| row-split / MTP3 before the fix | 22.5 | 34.1 | | |
+| nvfp4 / MTP3 | 47.9 | | | |
+
+`tokens/round` is ~2.9 on **every** artifact (acceptance 60-66%), so aggregate differences are exactly
+rounds/s differences: at 16 rows GGUF takes 10.1 ms per round and row-split 23.2 ms, and 23.2/10.1 =
+the whole 246 vs 111 aggregate gap. Meanwhile the nsys per-round GPU work differs by only 7%
+(261 vs 245 ms summed over four cards), so most of row-split's fixed cost sits outside that accounting
+(dependent launch chain, two extra `dequantise_row_to_int8` launches per projection, engine-reported
+`decode_host` ~8.4 ms/round).
+
+Two structural consequences: GGUF's round gets *cheaper* as lanes are added (16.4 -> 10.0 -> 7.7 ms)
+because its fixed cost (weights + exchange) amortizes and it is close to the bandwidth floor, which is
+why C2 -> C8 buys 2.42x; row-split's round does not get cheaper (22.5 -> 23.2 ms), so it cannot scale
+with lanes at all. Closing that gap needs a 2.2x cut in fixed round cost.
+
+**Why**: tok/s alone conflates cadence and acceptance, which is how "artifact X is slower" got argued
+for hours without locating the cost. Rounds/s and tokens/round separate the two mechanisms.
+
+**How to apply**: before comparing any decode change, quote `round_cadence.py` numbers (ms/round and
+tokens/round). Remember the nsys decode slices are an eager warm-up sample (identical kernel counts
+across profiles, `NVTX round spans exist only for eager rounds`) — kernel *composition* is comparable,
+absolute ms per round is not. Related: [[q4-q5-small-m-route-bucket]],
+[[tp-exchange-protocol-floor]], [[dflash2-verify-row-cap]]

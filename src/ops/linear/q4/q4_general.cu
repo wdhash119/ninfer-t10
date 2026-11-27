@@ -108,7 +108,12 @@ Q4Launch select(std::int32_t rows, std::int32_t k, std::int32_t tokens) {
     if (tokens <= 1) return narrow<Output, gemv<GemvR1W8, Output>>(rows, k);
     if (tokens <= 4) return narrow<Output, sliced<SlicedR16T8Capacity4, Output>>(rows, k);
     if (tokens <= 8) return narrow<Output, sliced<SlicedR16T8W4S2, Output>>(rows, k);
-    if (tokens <= 16) return sliced<SlicedR32T16W4S2, Output>;
+    // Measured 2026-11-27 on 4xT10 (profiles/bench/t10-plan-20261127: nsys decode-rsd-d7 vs -d9).
+    // Above eight verification rows this bucket costs 424 us per launch against the ksplit route's
+    // ~50 us, and it carried 77% of the DFlash2 cliff (C1 d7 135.8 tok/s -> d9 51.2). Q5's own <=16
+    // bucket already picks the R16 row tile and pays 255 us on the same shapes, so R16 is what suits
+    // these projections; R32 stays for 17..64 rows where the wider tile earns its keep.
+    if (tokens <= 16) return sliced<SlicedR16T16W4S2, Output>;
     if (tokens <= 64) return sliced<SlicedR32T32W4S2, Output>;
     return mma<MmaR64T128K64Wr64Wt32S2A2B1, Output>;
 }

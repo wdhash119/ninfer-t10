@@ -1,0 +1,489 @@
+# Qwen3.8-27B @ 4×Tesla T10：优化方案（2026-11-27）
+
+配套调研：[`tesla-t10-ceiling-survey-2026-11-27.md`](tesla-t10-ceiling-survey-2026-11-27.md)
+（本文所有"上限/达成率/实测"都指向那篇的 §1–§2，不重复推导）。
+**P0 已于 11-27 18:20–19:55 跑完（35 点×两轮），结果与因此产生的改动写在
+[`tesla-t10-p0-night-2026-11-27.md`](tesla-t10-p0-night-2026-11-27.md)；被推翻的结论已在本文就地改掉。**
+本方案只回答三件事：**目标定在哪、按什么顺序做、每项怎么判定通过/回滚**。
+
+代码位置都是 `/public/src/ninfer-t10` 下的相对路径。
+
+---
+
+## 1. 一条改变优先级的新事实
+
+调研写完后又查了一遍准入函数，结论比报告的 A2 更硬：
+
+```
+src/ops/linear_swiglu/q4cublas/w4_cublas_prefill.cu:432
+    w4_cublas_prefill_supported() = is_row_split(weight.layout)
+                                 && weight.group == 64
+                                 && (Q4_G64_FP16 || (Q5_G64_FP16 && qhigh))
+同一约束还出现在：
+  src/ops/linear_swiglu/q4a8/a8_linear_add.cu:85
+  src/ops/attn_input_proj/q4_q5/q4_q5_attn_input_a8.cu:76,79
+  src/ops/wrapper/gdn_input_proj.cpp:277
+```
+
+本机现存工件的布局【实测1127，直接读 artifact 头】：
+
+| 工件 | 大小 | 大权重布局 | 能否进 A8/cuBLAS-INT8 路 |
+|---|---:|---|---|
+| `q4lynnstyle-q8mtp`（**生产在用**） | 20.11 GB | `gguf_blocks_v1`（q4_k/q5_k/q6_k/q8_0，263 个）；row-split 只有 0.24 GB | **否** |
+| `q4_k_m-v3` | 17.84 GB | **全部 `row_split_k128_v1`**（q4_g64_fp16 7.04 + q5_g64_fp16 7.54 + q8_g32 3.20） | **是** |
+| `nvfp4-quasar-proposal` | 21.59 GB | `block_scale_k16_m128x4_v1`（nvfp4 13.68 GB） | 否（走 nvfp4 自己的路） |
+| `nvfp4-w4a4-mtp-dflash2` | 23.76 GB | `row_scale_v1`/`block_scale`（fp8_row 11.9 + nvfp4 8.42） | 否 |
+
+也就是说：**生产启动行里的 `--prefill-cublas` 在 q4lynn 上基本没有生效**，
+1,208 tok/s 全部来自 vendored llama.cpp 的 `mul_mat_q`（Nsight 里 64%，见调研 §3.2），
+而那条 118 TF/s 的 INT8-TC 路（`cutlass_75_tensorop_i8816gemm_s8_*`）只覆盖了 0.24 GB 权重。
+同时 `q4_k_m-v3` 只有 17.84 GB → 每卡 4.46 GB → **decode 线 84.1 tok/s**（q4lynn 均衡 74.6）。
+
+→ **P0-1 就是把这个已在盘上的 row-split 工件在当前 build + 当前 125-key profile 上重测**，
+它一次回答两个问题（INT8-TC 覆盖率是否真的抬 prefill；少 2.3 GB 权重是否抬 decode）。
+
+---
+
+## 2. 目标
+
+**已定的主 KPI：并发聚合吞吐**（多会话吞吐优先）。因此本文的验收主表是
+**C1/C2/C4/C8 聚合矩阵**（prefill / plain / MTP 三口径分列），单流峰值降为次要；
+P1 里 **并发边际成本（原 P1-4）提到首位**，P2 里 mixed-batch（原 P2-5）提到首位。
+
+口径四个永不互加：prefill（`computed_prefill_tokens/prefill_s`）、plain decode、
+MTP decode（必须同报接受率与 token/轮）、聚合并发。上限来自调研 §2。
+
+| 指标 | 现在（当前 build 实测） | P0 出口 | P1 目标 | 线（调研 §2） |
+|---|---|---:|---:|---|
+| prefill C1，≤8K | **1,208** | ≥1,350 | **≥1,800** | 8,560（INT8-TC）/ 5,270（FP16） |
+| prefill C1，64K | **1,075** | ≥1,150 | **≥1,500**（vLLM 同机 1,435–1,536） | 6,900（含二次项） |
+| prefill C1，141K | **826** | ≥860 | **≥1,000** | ~1,300（含二次项，按 INT8 线） |
+| MTP3 decode，4K C1 | **96.6–99.7** | ≥110 | **≥140** | 179（rank0）/ 221（均衡） |
+| MTP decode，64K 长输出 | 56–61 | ≥65 | **≥85** | 140（108K 口径） |
+| plain decode 聚合，4K C8 | **169.5** | — | **≥260** | ~296（权重摊平） |
+| 并发 × 上下文 | C4×262K 撞显存 | 记录精确边界 | **C4×262K 可跑** | 4-bit key 平面后 4.1 GB/rank |
+
+P0 不承诺翻倍；P0 的作用是**把"该不该换 artifact / 该不该接受 INT8 行 scale 的数值代价"钉死**，
+避免 P1 押在错误路线上。**—— 已完成：不换 artifact；INT8 立场取分层（先 MLP+out_proj）。**
+
+**夜测后的两个修正**（数据见 p0-night 文档 §2）：
+- 上表"现在"列来自对活服务的实测（thinking 开）。夜测 harness（thinking 关、TP4、固定 fixture）
+  下同一条路线是 **prefill 1,221、MTP3 每流 131.8**；趋势与结论一致，但**两套数字不得混用**。
+- **单流 decode 的达成率不是调研说的 ~80%，而是 45–50% 带宽**（剖面：每轮 37.9 ms、每卡 GPU busy
+  30.0 ms、每卡 5.03 GB 权重 → 168 GB/s ÷ 375 GB/s）。decode 上限不变，但**空间比调研估的双倍**。
+
+---
+
+## 3. 四条前置纪律（不遵守就无法判定）
+
+1. **数值立场（已定，2026-11-27）：分层接受。** `w4_cublas_prefill.h:23-30` 写清了代价：cuBLAS
+   在整个 K 上归约，看不见 group-64 → **权重每行 1 个 scale、激活每 token 1 个 scale**；
+   实测相对 L2 = 9.7e-3–1.1e-2（最差张量 1.5e-2）。分步 ppl（`w4_cublas_prefill.h:33-42`，
+   pp4096/3090）：**先开 MLP + out_proj（+0.072%、FFN 1.54×）；attn/GDN 输入投影再 +12%
+   需再付 +0.084%，先在本地 1M 语料 + held-out 复核后才开**。
+   这与现有立场一致（生产已接受 `--kv-dtype int8` 与 `--tensor-parallel-prompt-partials int8`）。
+   分支 B（保 group-64，重标定 MMQ 的 Turing tile，无数值代价）仍是默认备选，
+   一旦 ppl 复核不过就切过去。
+2. **工件自由度（已定）：可以换模型 / 换量化。** 代价是每次比较必须带质量证据：
+   固定题集（GPQA 或固定题）+ 固定 NIAH（`ORCHID=493817; COLOR=COBALT`）+ ppl。
+   本机已备：**同模型不同打包**的路——本地就有生产模型的 HF 源
+   `qwen3.8-27b-merkyor-coder390/FP8`（32 GB）；转换用
+   `/public/llm/venv/sm75/bin/python`（torch 2.13.0+cu130；默认 `python` 无 torch），
+   配方 `--recipe qwen3_8_27b`（即 q4/q5/q8 混排，就是 11-15 那份被删工件的配方），
+   白天可 `--device cpu` 不干扰生产。快探路可用盘上现成的 row-split `q4_k_m-v3`。
+3. **artifact 身份必须进表。** 不同 artifact（q4lynn / q4_k_m / nvfp4）字节数不同，
+   decode 上限随之变；本机已有 4 组互不相容的基线。每次比较的标题行必须写
+   `artifact + KV dtype + spec + split + profile-keys-digest`。
+4. **profile 抖动先量化再改路由。** 同一 build 两次标定已在 11 个 key 上不一致
+   （`docs/performance/tesla-t10-ceiling-survey-2026-11-27.md` §3.5）。
+   规则：**候选间实测差 <5% 的 key 不许当结论用**；P0-5 顺手加一个"两次标定 diff 为空"的 CI 检查。
+
+---
+
+## 4. P0 — 决策型，1 周内，零或极小代码改动
+
+| # | 做什么 | 入口 | 判定 | 若失败 |
+|---|---|---|---|---|
+| **P0-1** | **row-split 工件 A/B**：`q4_k_m-v3`（row_split_k128_v1，17.84 GB）与 `q4lynn`（GGUF）在当前 build、同一 profile、同一 fixture 上对跑：8K/64K/141K prefill × {MTP0, MTP3} × C1/C2；并跑一次 ppl（1M corpus）。**两个方向都要测**：11-15 的数据里 q4_k_m 的 prefill 呶一点（1008 vs 865 @64K）但 MTP3 decode 差很多（4K 59.9 vs 94.8），**而它字节更少 → 不对**。必须把接受率、token/轮、`q6_head`/`q8_ksplit`/proposal head 的路由归因清 | 无代码；启动行加 `--prefill-cublas --prefill-chunk 4096`；日志 `profiles/bench/t10-plan-20261127/` | 只允许可证明的单侧结论：例如 "prefill 用 row-split、decode 用 q4lynn" 或反之。**任何一侧 decode 回退 >5% 就不允许整体换 artifact** | 结论同样有效：它证明 118 TF/s 那条路在 T10 上也救不了 GGUF，P1-1 直接选分支 B |
+| **P0-2** | **补 q4lynn MTP3 decode 的 kernel 级 profile**（当前唯一缺的关键证据） | `--spec mtp --draft-tokens 3`，C1，`nsys profile --cuda-graph-trace=node`；脚本参考 `profiles/bench/t10-optimization/nsys_ninfer_t10.sh` | 每个投影 GEMV 报 **实测 GB/s**；每类 TP 交换报 **实测 µs**；GDN verify / small-T attention / 采样 报 ms/轮 | 若单流已 >90% 带宽 → decode 侧只留通信与份额两项，P1-4 降级 |
+| **P0-3** | **零代码参数批**（每项两轮交错）：`--prefill-chunk {2048,4096,8192}`、`--draft-tokens {2,4}`、份额 `--tensor-split`（只允许在 row-split 工件上扫：GGUF 上非均匀分片会撞 CUDA Graph 捕获，见下方约束）、`--tensor-parallel-prompt-partials {bf16,int8}`、`--tensor-attention positions`、`--mtp-attention-window {2048,4096,8192}` | 纯 CLI（已写成 `profiles/bench/t10-plan-20261127/run_night.py` 的 A/C 块）。**份额硬约束**：`--tensor-split` 接受任意正相对权重（`src/product/tensor_split_options.h:18`），但生产启动行自己写着 "C4 CUDA Graph 要求整 128-row GGUF shape；非均匀分片会在捕获时失败" → 份额扫描在 row-split 工件上做（点 C4/C5/E3），GGUF 上只补一个点证实约束（C6）；份额点在 C1 与 C2 分别做 | 固定 NIAH 仍为 `ORCHID=493817; COLOR=COBALT`；committed wall 更好才留 | 记录成 T10 的参数表（本身就是交付物） |
+| **P0-4** | **`--spec dflash2` 首测**（本机从未测过；同机 vLLM 侧 DFlash2/7 decode 190–235 vs MTP4 104–126）。**不需下载**：草稿权重已在盘上（`qwen3.8-27b-merkyor-coder390/FP8/DFlash2-FP8/`，2.3 GB），且现成工件 `qwen3.8-27b-coder390-nvfp4-w4a4-mtp-dflash2.ninfer` 已带 DFlash2 分量 | 直接对那个工件跑 `--spec dflash2 --draft-tokens {3,5,7}`；`configs/qwen3.8-27b-dflash2.ini` 是 24 GB 卡的参考配置（rk4v4 / 192,512）；自己转则 `--components text,mtp,vision,dflash2 --source dflash2=DIR`（`tools/convert/__main__.py:203-207`） | 完整轮次 + 接受率 + token/轮 + **答案质量**（固定题集），不接受只看 tok/s | 若 DFlash2 慢，则 P2-2 取消，改投"更小/更快的 proposal head" |
+| **P0-5** | **给 capacity 日志加"每 rank 每 token 字节"与 rank 分解**（现在只有 weights / state / workspace 总量，份额优化无法验收） | `src/serve/operational_log.cpp:590,598`（`capacity` 行与 `device N` 行） | 输出 rank0 与其余 rank 的 per-token 读字节、以及 head/MTP/嵌入/vision 的占比 | — |
+| **P0-6** | **prefill-chunk 的解码停等代价**：`w4_cublas_prefill.h:55-70` 记录 4096 chunk 会停并发流 ~1.5 s（3090 口径）；T10 上要重测并决定 C2 下的默认 chunk | `src/runtime/engine/engine_core.h:2549,2608`（`advance_prefill` 一次 = 一个 chunk）+ 生产在用的 `--decode-rounds-per-prefill`、`--prefill-stall-budget-ms` | 报 (chunk, C2) 下的 per-lane decode 与聚合 prefill 折衷表 | 若停等不可接受 → 默认 chunk 2048，P1-1 收益打折 |
+
+**P0 出口物**：一张 `profiles/bench/t10-plan-20261127/summary.md` 对比表 + 一段结论
+（选定 artifact、选定数值立场、选定 chunk/split/partials、选定 spec 后端）。
+
+---
+
+## 5. P1 — 主攻，1–2 周一个分支
+
+**夜测后的执行顺序（主 KPI = 并发聚合吞吐）**：
+
+1. **P1-0（新，剖面直接指出）TP 交换**：`tensor_parallel_peer_flags_kernel` 占 decode 轮内 GPU 时间
+   **21.8% = 6.6 ms/卡/轮，512 次启动/轮（均 51 µs）**。入口 `src/core/tensor_parallel.cu`。
+   目标：把每轮交换启动数降一个量级（每层一次、或融进 reduce），**预期 decode +15%以上**。
+2. **P1-4.0（新）查 C2 这一档的 CUDA Graph 命中**：聚合 MTP3 C1 131.8 → C2 **134.0（+2%）** → C4 246，
+   而 plain decode 是 50.7→94.2→163。C2 不涨极其反常，候选是 batch-2 的 graph profile / `t2_i8_small/*`
+   路由（就是那批拖动 key）。入口 `src/models/qwen3_5/program/graphs.cpp:357-378` + 服务日志里的 graph/eager。
+3. **P1-1 分支 A-on-GGUF**（已定）：同模型 row-split 实测 prefill +22%（64K）/+27%（8K），
+   但 MTP3 decode −39% → 不换 artifact，而是把 GGUF 行**每 chunk 物化成 int8 + 行 scale** 喂现成 cuBLAS 路。
+4. **原 P2-2（DFlash2）提前到 P1**：同 artifact 上 dflash2/7 **75.0 vs MTP3 42.5（+76%）**，9 个草稿回落到
+   48.7 → 拐点在 7。草稿权重已在盘上，`--components ...,dflash2 --source dflash2=DIR`。
+5. P1-2（搬数融合）→ P1-3（交换阀值重标）。
+
+**降级项**（剖面否掉的推测）：GDN 串行递推与 state copy 在 decode 轮里只呰 ~2.7%；
+small-T attention 在 8K 下 2.5%。它们仍是并发路径的候选，但不再是"最大靶子"。
+
+### P1-1 prefill 的 GEMM 覆盖率（按 P0-1 的立场二选一）
+
+| 分支 | 做什么 | 入口 | 预期 |
+|---|---|---|---|
+| **A（接受行 scale）** | 把 A8/cuBLAS-INT8 家族覆盖到 **全部** dense 投影；若 P0-1 选了 q4lynn，则新增 "GGUF q4_k/q5_k/q6_k/q8_0 行 → int8 + 行 scale 平面" 的物化 kernel，接进现有 route（cuBLAS 侧一行不改） | `src/ops/linear_swiglu/q4cublas/{w4_cublas_prefill.cu,cublas_prefill_gate.cpp}`、`src/ops/linear_swiglu/q4a8/*`、`src/ops/attn_input_proj/`、`src/ops/gdn_input_proj/`、`src/ops/linear/gguf/ggml_bridge*.h` | 残留 A16 的 28% 与 GGUF 的 64% 迁到 111–118 TF/s → **prefill +35～60%** |
+| **B（保 group-64）** | 把 vendored MMQ 的 **Turing tile 组合**按 56 SM / 64 KB smem 重标定（`J`、`K` 分片、`MMQ_ITER_K`、寄存器/占用），必要时加载期 repack 成 N-major | `third_party/ggml-quants/src/ggml-cuda/{mmq.cuh:195 turing_mma_available,mmq-load-tiles.cuh,mmq-config-ampere.cuh}`、`src/ops/linear/gguf/gguf_linear.cpp`；参考上游 llama.cpp 的 `MMVQ_PARAMETERS_TURING` 调参 | `mul_mat_q` 从 ~35–45% → ~60–70% INT8-TC → **prefill +30～50%**，**无数值代价** |
+
+两个分支的判定一样：**逐 shape 记录残留调用的 `(N,K,T,dtype)`，只对实测胜出的 shape 开 gate**
+（历史上"算子快了整机慢了"发生过多次）。
+
+### P1-2 GEMM 之外的搬数（低风险，先做）
+
+`store_fp32_epilogue`（5.3%）+ `quantise_tokens_to_int8`（3.9%）+ 权重 int8 化（3.4%）+
+`store_plane_*`（1.4%）≈ **14% 的 prefill 时间在纯搬数**。
+入口：`src/ops/linear_swiglu/q4cublas/w4_cublas_prefill.cu` 的 store epilogue、
+`src/core/tensor_parallel.cu` 的 reduce kernel（把 partial 的舍入/量化并进去）。
+预期 **+6～10%**，代价：求和顺序改变 → 必须声明非无损 + ppl 复核。
+注意 `w4_cublas_prefill.h` 已记录 **"dequantise 与 GEMM overlap 已试过且更差"（:87-105）**、
+**"更大 tile 预算已试过且被 workspace 吃掉"（:81-86）** → 不要再提这两条。
+
+### P1-3 通信（等 P0-2 的数字，别提前优化）
+
+调研 §2.3：交换是每轮 3.4 ms 固定开销的主体（128 次 × 20–30 µs）。
+入口：`src/core/tensor_parallel.cu`（band 表 1725–1785、`measured_copy_bandwidth` 1188）、
+`--tensor-parallel-transport`。动作：(i) 本机门限重标（PIX 12.7 / PHB 9.9 GB/s，两档）；
+(ii) projection→packet→sum/RMSNorm 融合（V100 侧 `src/ops/kernel/allreduce.cuh:86-183` 的机制）；
+(iii) rank 排序贴 PIX 亲和（把通信最重的两 rank 放 0/1、2/3 内部）。
+预期 **decode +4～8%**。判定：`tools/tp_exchange_bench.cu` + 启动自测表 + 整请求，
+**≥3 个尺寸两轮交错都更好** 才改门限（探针抖动本身就有 2×）。
+
+### P1-4 并发边际成本（最大的可回收面）
+
+调研 §2.3：每加一条流的边际 8.9 / 4.8 / 2.0 ms，而该流自身工作量只有 ~0.4 ms。
+设备侧已经是**一次**批处理调用（`src/models/qwen3_5/program/decode.cpp:700` →
+`execution::ordinary_decode_batch(lanes.size())`；图按 batch size 捕获，
+`src/models/qwen3_5/program/graphs.cpp:357-378`），**所以成本在内核内部**，按嫌疑排序：
+
+1. **GDN 的 state fork/copy**：每 lane 每轮都有 `state_source_slots`/`state_destination_slots`
+   （`decode.cpp:668-670`），每卡每序列 37.7 MB → 至少 0.2 ms/条；能否就地推进、
+   把 copy 变成仅在 rewind/分支时才付？（`src/core/linear_attention_state.cpp`、
+   `src/ops/linear_attention/gated_delta_net/recurrent.cuh`、`gdn_replay_records.cpp`）
+2. **GDN verify 的串行递推**：抄 1Cat 的形状——CTA 先把 T 步的 L2 归一/门控/V 切片算进 smem，
+   再让串行段不等 HBM（`1Cat-vLLM/csrc/sm70_turbomind/ops/gdn_verify_sm70.cu:1-13`，
+   KD=128、TMAX=8，恰好对得上本模型的 128 key_dim）。
+3. **small-T attention 按 lane 而非按 (lane×头) 铺开**：`.../causal_cache/int8/small_t*.cuh`、
+   `bf16/small_t_sm75.cuh`（profile 键 `attn_i8_small/h24/*` 正是抖动的那批）。
+4. **采样与 host 往返**：每轮 `device.synchronize()`（`decode.cpp:706-711`）+ 逐 lane 采样；
+   试 greedy/batch 采样与双缓冲提交（`--concurrent-prefill` 已在用，别重复）。
+
+预期：边际 2–9 ms → **≤1 ms**，C8 聚合 169.5 → **260+**；判定用 C1/C2/C4/C8 矩阵
+并确认图命中（不是 eager 回退）。
+
+---
+
+## 6. P2 — 结构性（P0/P1 结论出来后再排）
+
+按主 KPI，**P2-5（mixed batch：prefill chunk 与 decode lanes 同批）是 P2 首位**——
+它是"并发下聚合 prefill"唯一的上台阶方式（现在 64K C2/C4/C8 聚合 prefill 恒定 ~1,005）。
+
+| # | 项 | 何时做 | 备注 |
+|---|---|---|---|
+| P2-1 | decode 单算子寄存器/指令调度（**不是再搬打包布局**） | P0-2 显示某类投影 <70% 带宽时 | QPN 已搬三轮：60.5 vs 默认 67.6，K split / fragment 共享都回退（`tesla-t10-turing-qpn-stage3-2026-11-15.md`）。先单算子 oracle：`tools/{w4a8_gemm_probe.cu,w4a8_inner_loop_probe.cu,w4a8_marlin_probe.cu,t2_a8_tile_probe.cu}` |
+| P2-2 | DFlash2 drafter 上 T10 | P0-4 显示 token/轮 ≥3.2 且质量不掉 | 配套参考 `1Cat-vLLM/csrc/sm70_turbomind/ops/dflash2_fp16_m8_sm70.cu`（FP16 权重 + 独立 K 分区 FP32 累加） |
+| P2-3 | 混合 TP2×PP2（把 all-reduce 关在 PIX 对内） | P1-3 证明跨 PHB 是主因 | 新功能面大：`src/models/qwen3_5/program/planning/startup.*`、`src/core/stage_link.cu`；vLLM 侧已支持 TP/PP/混合（`vLLM-2080Ti-Definitive/launcher.sh`） |
+| P2-4 | 4-bit key 平面（`rk4v4`/`k8v4`）打开 C4×262K | 需要"长上下文 + 并发"时 | KV 从 8,448 → ~4,100 B/token/rank；C4×262K = 4.1 GB/rank 可跑；`src/ops/kv_cache/{d256_profile.h,int8_g64_codec.cuh}` |
+| P2-5 | 跨请求 prefill 合批（mixed batch：prefill chunk 与 decode lanes 同批） | 单请求 prefill 已 ≥1,800 之后 | 现在 64K C2/C4/C8 聚合 prefill 恒定 ~1,005；这是聚合 prefill 唯一的上台阶方式 |
+| P2-6 | 上游回灌：T10 device profile（125 keys）+ SM75 tier 分歧 | 任何时刻，小贡献 | 上游 `ninfer-all/src/runtime/engine/device_profiles.json` 至今没有 T10 条目 |
+
+---
+
+## 7. 明确不做（都带证据，防止重复劳动）
+
+| 不做 | 证据 |
+|---|---|
+| 以现状继续投资 SM75 Marlin 原型 | 595（marlin）/ 1012（j128）对 MMQ 912 tok/s【文档 11-15】；`ggml_marlin_sm75.cu:1-3` 自述无 repack、4 warp/J=128/无多 stage。**要么先 repack，要么停** |
+| **为了 prefill 换 artifact** | 同模型 row-split 实测：prefill +22%/+27%，但 MTP3 decode **−39%**、C2 聚合 −14%【夜测 E0–E4 vs A0/B0】 |
+| **非均匀 `--tensor-split`** | row-split 上 prefill **1555 → 169**（−89%，整数份额 3,4,4,4 也一样），只换回 +3% decode；GGUF 上反而 −3.2% decode【夜测 C4/C5/C6/F4】 |
+| **把 GDN 串行/state copy 当 decode 主瓶颈** | decode 轮内 GDN 合计 **~2.7%**（剖面带 6 轮全 4 卡 kernel 记录）【夜测 §2.2】 |
+| QPN 第四轮（布局/包装层） | 三轮已停在 60.5 vs 67.6；stage3 报告自己写"应转向单算子寄存器/指令调度" |
+| 更大 cuBLAS tile 预算 | `w4_cublas_prefill.h:81-86`：6,822 µs vs 7,025 µs（在 10% 抖动内），且 workspace 破 1.1 GiB |
+| dequantise 与 GEMM overlap | `w4_cublas_prefill.h:87-105`：每种 block 数都比不 overlap 差 |
+| 搬 V100 的 `m8n8k4` / tile 常量 / NVLink 门限 | T10 上 `m8n8k4` = 11.30 TF/s = `m16n8k8` 的 **12.7%**【实测1127】；线程/SM 只有 1024（V100 2048）；PIX/PHB 两档带宽 |
+| 把 sm80 内核改 arch 号搬来 | `cp.async`/`m16n8k16`/`m16n8k32`/`.tf32`/`mbarrier`/`redux.sync.f32`/`stmatrix` 在 sm_75 编译期失败（调研引用的 §3 逐条 ptxas 实测） |
+| 在长上下文注意力上找 prefill 瓶颈 | 141K 的 826 tok/s 与"纯算术预测 770"吻合 → 注意力内核效率不亏（调研 §0.4） |
+| 抬 `--tensor-split` 之前不改 capacity 日志 | P0-5：没有 per-rank 字节分解就无法验收份额收益 |
+
+---
+
+## 8. 度量与验收协议（每个 P 项都要走）
+
+沿用 `docs/performance/methodology.md`：`--no-prefix-reuse`、greedy、CUDA Graphs、固定 fixture 与 seed，
+每轮请求带唯一 marker（本轮实测已用此法，`prefix_cache_hit_tokens 0` 全部成立）。
+
+1. **算子级**：新/改 GEMM 过 FP64 oracle、guard bytes、只读输入检查
+   （仿 `tests/ops/linear/test_gguf.cpp`、`ninfer_w4_cublas_prefill_test`）。
+2. **通信级**：`tools/tp_exchange_bench.cu` + 服务端启动自测表，≥3 尺寸 × 两轮交错。
+3. **整请求**：8K / 64K / 141K × {MTP0, MTP3(, P0-4 选中的后端)} × 两轮交错；
+   固定 NIAH 响应必须仍为 `ORCHID=493817; COLOR=COBALT`；
+   输出 ID 变了就记"改变计算关联 + 分叉位置"，不许称无损。
+4. **并发**：4K C1/C2/C4/C8 + 64K C1/C2；聚合与 per-request 分开写；确认图命中。
+5. **质量**：ppl（1M corpus）+ 至少一个题集；A8 路线必须引用 `w4_cublas_prefill.h:33-42`
+   的分步 ppl（+0.072% / +0.156%）作为对照口径。
+6. **显存**：报每 rank 峰值与 `capacity |` 行；触及 16 GiB 的用例必须给"能加载 + smoke 通过"证据。
+7. **只有 1–6 全过**才写 profile 报告并改默认。任何一项回退 → 实验开关默认 off，
+   并在报告里保留负结果。
+
+报告固定表头：`artifact | KV dtype | spec+window | split | profile digest | chunk | partials | C`。
+
+---
+
+## 9. 排期与依赖
+
+**机器窗口（已定）：白天只读，夜里接管。**
+- 白天（不重启生产）：读 `token_usage` 日志序列、核对 artifact 头/布局、
+  用 `/public/llm/venv/sm75/bin/python -m tools.convert --recipe qwen3_8_27b --device cpu`
+  转 row-split 工件、写脚本与汇总表、算 roofline/字节表。
+- 夜里：停 8123（记 PID、启动行、`/proc/<pid>/environ`）→ 独占跑 A/B →
+  **恢复原启动行**（见 `/public/llm/ninfer-qwen3.8-27b.sh`）。
+- 铁规：每轮只改一个变量；每次停/起都把 profile digest 写进日志；夜里收尾必须确认
+  生产实例回到原参数且在健康应答。
+
+```
+第1周  P0-2(decode nsys) ─┐
+       P0-1(artifact A/B) ─┼─→ P0 出口评审（1 页：artifact / 数值立场 / chunk / split / spec）
+       P0-3(参数批)       ─┤
+       P0-4(dflash2)      ─┤
+       P0-5(capacity 分解) ─┘   ← P1-3/P1-5 的验收前提
+第2–3周 P1-4 并发边际（首位）；并行 P1-1 分支 A（FFN 先行）+ P1-2
+第4周   P1-3 通信（用 P0-2 的数字）
+第5–6周 P1-4.2–4 收尾（GDN verify / small-T / 采样）→ C1/C2/C4/C8 主表复测
+之后    P2-5 mixed batch 优先进，其余按 P0/P1 结论排序
+```
+
+关键依赖：P1-1 依赖 P0-1；P1-3 与 P2-1 依赖 P0-2；P2-2 依赖 P0-4；
+**P1-4 不依赖任何人**（是唯一"现在就能开工且收益最大"的一项）。
+
+风险与缓解：
+
+| 风险 | 缓解 |
+|---|---|
+| A8 路线 ppl 代价被现场拒绝 | 分支 B 已备好（group-64 内提速），P0-1 的 ppl 数字一出就能立刻切换 |
+| 换 artifact 导致答案风格变化被当成"质量退化" | P0-1 的判定里质量与性能分列；固定题集 + 固定 NIAH |
+| 路由标定抖动污染 P1 的小收益 | §3 纪律 3；<5% 的差值不作采纳依据 |
+| 交换探针 2× 抖动导致误判 P1-3 | ≥3 尺寸两轮交错；必要时改用 `tools/tp_exchange_bench.cu` 的多进程版 |
+| chunk 变大后并发停等恶化 | P0-6 的折衷表；默认值保守（2048），只在 C1 场景给 4096 档 |
+| 上游继续前进导致分叉漂移 | P2-6：把 T10 profile 与 SM75 tier 分歧回灌 `ninfer-all` |
+
+---
+
+## 10. 一页结论（如果只看一段）
+
+1. **P0 已跑完**（35 点 × 两轮，两轮差 <1%）：**不换 artifact**（同模型 row-split 换不来
+   prefill +22% 面 MTP3 decode −39%）；**`--prefill-chunk 4096` 与 `--draft-tokens 3` 就是最优**，不用动。
+2. **prefill 的钱在"覆盖率 + 布局"**，已定量化：同模型 row-split 实测 1106→1352（64K）、→1556（8K）。
+   拿这笔钱的方式是 **GGUF 每 chunk 物化 int8 嗂现成 cuBLAS 路**（P1-1 分支 A），不是换工件、
+   也不是调 tile（tile 与 overlap 都已被前人写成负结果）。
+3. **decode 的钱在 TP 交换 + GEMV 带宽**：剖面显示 `peer_flags` **6.6 ms/卡/轮（512 次启动/轮，
+   轮内 21.8%）**，GEMV 只有 **45–50% 带宽**（不是调研说的 80%）。
+   rank 份额与非均匀 split 都是死路（**−89% prefill 换 +3% decode**）。
+4. **并发的头号线索是 C2 不涨**：聚合 MTP3 131.8 → **134.0** → 246，plain 50.7 → 94.2 → 163。
+   先查 C2 的 graph profile 命中；GDN 串行/state copy 在轮内只占 **2.7%**，不是最大靶子。
+5. **DFlash2 已实测：同 artifact +76%**（dflash2/7 75.0 vs MTP3 42.5），**9 个草稿会回落到 48.7
+   → 7 是拐点**；草稿权重在盘上，下一步是进生产 artifact。
+6. **长输出的衰减在接受率不在 KV**：64K/128K 短窗口 decode 仍 111–120，而长输出只有 56–61
+   → 用 `--decode-tokens 2048` 的点坐实。
+7. 所有 V100/1Cat 的东西按调研 §6.3 的清单搬：**机制进、指令和常量出**。
+
+---
+
+## 11. 今晚（2026-11-27 夜）的执行清单
+
+**已于 18:20–19:55 执行完毕**（两遍：`night.sh` 27 点 + `night2.sh` 修正剖面/A3/F 块；
+结果在 [`tesla-t10-p0-night-2026-11-27.md`](tesla-t10-p0-night-2026-11-27.md)）。
+两个工具缺陷当场修了（PROFILE 从环境继承了 `PORT=30141`；nsys `--delay` 使剖面全空）。
+唯一没测成的点是 `A3-partials-bf16`（驱动脚本参数组装 bug，已修），明晚补。
+
+**已定的运维决策**：① 实验构建另建 `build-plan/`，不碰线上 `build/apps/ninfer-serve`
+（已编好，见下表）；② 窗口 **18:00 开工，23:00 前必须恢复生产**；③ 停机直接 kill（夜间无流量）；
+④ 质量闸 = **GPQA + 固定 NIAH + ppl**，GPQA 用仓库现成的 `eval/` campaign
+（`run_qwen3_8_27b_nvfp4_gpqa_budgets.sh` + `eval/configs/qwen3_8_27b_nvfp4_gpqa_budgets.yaml`，
+dataset 从 modelscope 拉）。
+
+**两个运维事实**（本次查到，必须记下来）：
+- 线上二进制 = `build/apps/ninfer-serve`（`/public/llm/ninfer-qwen3.8-27b.sh` 直接 `exec`），
+  所以任何就地重编都会在下次重启时静默换掉线上版本 → 这就是走 `build-plan/` 的原因。
+- 当前实例（PID 900315）**挂在 `/dev/pts/0`**：stdout/stderr 只在终端里，没有落盘日志；
+  那个 SSH 会话断开就会把它带走。`run_night.py` 的 restore 用 `setsid nohup` +
+  `>> /public/llm/ninfer-qwen3.8-27b.log`，顺手修掉这个隐患。
+
+**已完成的白天准备（只读，没停服务）**：
+
+| 产物 | 位置 | 状态 |
+|---|---|---|
+| 同模型 row-split 工件转换 | `coder390-fp8-to-q4q5-proposal-v2.ninfer`（日志 `profiles/bench/t10-plan-20261127/convert-q4q5.log`） | **完成（454 s）**：18.20 GB、1124 对象、**439 个大张量全部 `row_split_k128_v1`**（q5 7.54 + q4 7.39 + q8 3.20 GB），带 `proposal/head`（131,072 行）。来料就是生产模型的源（`qwen3.8-27b-merkyor-coder390/FP8`），**只差打包** |
+| GPQA campaign 环境 | `eval/.venv`（日志 `profiles/bench/t10-plan-20261127/eval-venv.log`、`eval-venv2.log`） | 第一次装**失败**：`evalscope` 的 `needle-haystack` extra 带进来的 `word2number` 在腾讯镜像上 **sha256 与索引声明不符**（`ERROR: THESE PACKAGES DO NOT MATCH THE HASHES`）。GPQA 不需要三个 extra，改装干净的 `evalscope==1.10.0`（正在跑） |
+| 实验构建 `build-plan/` | `build-plan/apps/ninfer-serve`（日志 `build-plan-configure.log`、`build-plan.log`） | **已编好**（1345/1345，47 min，1 warning），与线上同参（`Release` + `CUDA_ARCHITECTURES=75` + `-O3 -DNDEBUG`） |
+| 夜间 A/B 驱动（27 点、5 块、可断点续跑） | `profiles/bench/t10-plan-20261127/run_night.py` | 就绪（`--list` / `--block A` / `--dry-run`） |
+| P0-2 decode 剖面脚本 | `profiles/bench/t10-plan-20261127/p0_2_decode_profile.sh` | 就绪（`--cuda-graph-trace=node`，窗口落在 decode） |
+
+**一个必须写下来的版本事实**：线上 `build/apps/ninfer-serve` 的 mtime 是 **今日 10:59**，而 HEAD 是
+`79b71011`（11:11）—— 即**线上 binary 比 HEAD 旧**，两者二进制不同。
+所以：今晚的主表用 `--serve prod`（与调研里所有实测同一个 binary，delta 有效）；
+想顺便量“11-27 上游 merge 本身有没有移动曲线”，就多跑一轮：
+`python3 profiles/bench/t10-plan-20261127/run_night.py --block A --serve plan --output profiles/bench/t10-plan-20261127/matrix-plan`。
+任何代码改动（P0-5、P1）都从 `build-plan/` 开始，胜出再提升为线上 binary。
+
+**夜里顺序**（18:00–23:00；每个点 ≈ 启动 1–1.5 min + 测量，8K 点 ~1 min、64K 点 ~3 min，
+全 27 点一轮 **≈ 1.5 h** → 可以跑两轮，第二轮用 `--output .../matrix2` 以绕开驱动的
+"已有 result.json 就 SKIP"）：
+
+```bash
+cd /public/src/ninfer-t10
+# 0) 先看两个后台任务收尾（没完成也不影响后面）
+tail -2 profiles/bench/t10-plan-20261127/eval-venv2.log
+tail -2 profiles/bench/t10-plan-20261127/build-plan.log
+# 1) P0-2：先拿缺的关键剖面（~4 min，自己不碰 8123，但需要独占 GPU）
+bash profiles/bench/t10-plan-20261127/p0_2_decode_profile.sh
+# 2) P0 主表（它会自己 kill 8123，跑完用原启动行 setsid 重启）
+python3 profiles/bench/t10-plan-20261127/run_night.py --block AEB   # 参数批 + 同模型 row-split + 并发主表
+python3 profiles/bench/t10-plan-20261127/run_night.py --block CD     # q4km 参考 + DFlash2
+python3 profiles/bench/t10-plan-20261127/run_night.py --output profiles/bench/t10-plan-20261127/matrix2  # 第二轮交错
+```
+
+**新工件带来的上限变化**（必须写进今晚的表头）：均衡分片下每卡权重
+20.11/4 = 5.03 GB → **18.20/4 = 4.55 GB**，所以 decode 带宽线从 74.6 → **82.4 tok/s（+10.5%）**；
+叠加把 rank 0 份额削下来（E3），才可能碰调研 §2.2 的 74.6/60 与 82.4 之间的差距。
+而它同时是唯一能走 118 TF/s INT8-TC 的同模型工件（除了 `q4_k_m-v3`，但那个换了模型）。
+
+收尾必验：`curl /v1/models` 通、固定 NIAH 仍为 `ORCHID=493817; COLOR=COBALT`、
+`capacity |` 行里的每卡字节与预期一致。
+
+**明早的交付物**：`matrix/summary.md`（按 artifact/spec/C 分组，prefill・plain・MTP 三口径分列，
+MTP 带接受率）+ 每个胜出参数一行结论。质量那三项（GPQA/NIAH/ppl）在选定 artifact 后的
+下一个白天跑（它们需要完整题集，不适合夹在夜里参数扇描中间）。
+
+---
+
+## 12. P0 已执行完毕（2026-11-27 夜，6 个 session、51 个点）— 计划的四处变更
+
+数据全在 [`tesla-t10-p0-night-2026-11-27.md`](tesla-t10-p0-night-2026-11-27.md)（两轮交错，
+轮间 <0.3%）。P0 五项全部有关闭条件，因此 P1 可以直接开工。
+
+**变更 1 — 新增最高性价比动作：生产 `--max-concurrency 2 → 4`（零代码）**
+同一生产工件同一参数，只改并发上限：聚合 **131.5/134.0 → 245.9/246.4（+84%）**，每流 67.9 → 62.0（−9%）。
+`--draft-tokens` 扫不出这个台阶（C4：d1 = 190.0、d2 = 228.3、d3 = 245.9 —— MTP 路上行/轮越多越好）。
+**前置已补完**（夜测 §6，00:05）：C4 的 TTFT = **最差流 1.60 s**（C2 是 0.80 s → 代价 +0.8 s），
+而且流式客户端独立测出聚合 **242.3 / 244.9**，与吞吐套件的 245.9 / 246.4 对上；burst 与间隔到达
+无差异（无排队崩塌）→ **门槛过了**。建议 `--max-concurrency 4 --decode-rounds-per-prefill 1`
+先灰度，用 §8 的协议验 TTFT/每流/聚合三口径。
+
+**变更 2 — DFlash2 从 P2-2 提前，但降级为"单流杠杆"**
++68%（row-split 工件）与 +76%（nvfp4 工件）**互证**，但 **verify 行/轮 > 8 就塌 ~2.5×**：
+C1 d7（8 行）135.8、C1 d9（10 行）51.2、C2 d3（8 行）104.6、C2 d5/d7（12/16 行）47.4/49.6、
+C4 d1（8 行）**126.7**、C4 d3（16 行）75.8。MTP 路无此上限（16 行 = 245.9 最好）。
+→ 现在可用策略 `drafts = 8/并发 − 1`；要用到并发上就得先修这个上限（**新 P1-6**）。
+
+**变更 3 — 换 row-split 工件仍是否决，但理由换了（01:05 修正）**
+decode C1 −39%（E1 80.4 vs A0 131.8）、C2 聚合 −15%（112.5 vs 134.0）仍成立。原来写的
+“C4 聚合负标度”已被路由修复推翻（见下），但 row-split C4 = **111** 对生产 GGUF C4 = **246**
+仍是 1.9× —— **GGUF 工件的 C2→C4 1.84× 标度本身才是难复制的那个性质**（新待查项）。
+P1-1 因此**只走分支 A**（GGUF 按 chunk 物化成 int8 喂 cuBLAS），不换工件。
+
+**变更 4 — 参数层面无油水，别再扫**
+`--prefill-chunk 4096`、`--draft-tokens 3`、`--tensor-parallel-prompt-partials int8`（bf16 prefill −9.5%，
+A3 已补）、`--mtp-attention-window` 8K 无差别、非均匀 `--tensor-split` 死路。P1 只在代码里。
+
+**P1 执行顺序（覆盖 §5 的旧顺序）**
+
+| 序 | 项 | 依据 | 入口 |
+|---|---|---|---|
+| 1 | ~~P1-0 合并 exchange~~ → **P1-0’ 把 push/await 融进生产者与消费者**；协议侧上限只有 **0.89 ms/卡/轮** | 探针（夜测 §5）：一趟 barrier = 6.85 µs、payload 只占 10%、**单 barrier+推整份是净亏**（19.5 vs 18.0 µs） | `src/core/tensor_parallel.cu`（epilogue 写 peers inbox）+ 消费者 kernel 开头 await；**不要改 exchange 协议本身** |
+| 2 | ~~P1-6 定位 dflash2 8 行上限~~ **已定位并部分修复**：q4 `tokens<=16` 桶换 `SlicedR16T16W4S2`，>8 行配置 **+40~43%**（夜测 §9-10）；下一步是把 q5 也接进小 M 路（`XCols=16` 合法但从未被路由使用） | 剖面归因到 98%；K/M 两组各两轮，对照点 0~1% | `src/ops/linear/q5/q5_general.cu:118` + `q5_small_t_mma.cuh:156`；**注意对生产 GGUF 工件惰性**（decode 走 `mul_mat_q`） |
+| 3 | P1-4.0 C2 聚合为何不涨（在 C4 之前先把 C2 的 134 解释清楚） | `graphs.cpp:357-378` 的 batch profile 命中、`t2_i8_small/*` 路由 | 同左 |
+| 4 | P1-1 分支 A（GGUF 按 chunk 物化 int8） | prefill +22% 且 ppl 只 +0.072% | `w4_cublas_prefill.cu:432` 的 `is_row_split()` 闸 |
+| 5 | P1-2 epilogue 融合（`store_fp32_epilogue` 5.3% + `quantise_tokens_to_int8` 3.9%） | 剖面 | `w4_cublas_prefill.cu`、`tensor_parallel.cu` |
+
+**P1-0 重定价（本日 23:00 的探针，见夜测 §5）**：原本写的“3.3 ms 握手底噪可回收 +15%”不成立。
+孤立探针（真实几何、Graph 里 130 次连发）显示现状协议只花 **18.0 µs/exchange**，其中 payload 只占
+1.9 µs；协议侧能回收的上限 = 一趟 barrier 的 6.85 µs = **0.89 ms/卡/轮（+~3%）**，而最直白的
+“单 barrier + 推整份偏量”反而更慢（19.5 µs）。生产的 30 µs/exchange 多出来的是**到达抖动**
+（各卡非 sync GPU busy 差别 <1%，flags 时间 dev0 比 dev3 多 43% → rank0 到得最早等得最久）。
+因此 P1 的期望值从 +15% 降到 **+3–8%**，且只能靠**算子融合**（push 进生产者 epilogue、await 进
+消费者开头）而不是同步协议改写。
+
+**运维补充**：夜间驱动 `run_night.py` 已扩到 55 点（A–J 十块），`night3/4/5/6.sh` 是可复用的
+"补点 + 恢复生产"骨架。两个坑已记：失败点也会被 SKIP（须删点目录）；测量前必须等机器安静
+（转换吃 23 核 + pi-lens 的 clangd 索引 8 核时 load 46，会污染 decode 的 host 暴露部分）。
+
+**变更 5 — 并发杠杆比预估更大，线上已到 C8（01:40）**
+原表只写了 C2 → C4。实测阶梯（生产工件同参数，各两轮）：C2 134 / C4 246（1.84×）/ C6 281 /
+**C8 322（2.42×）**。代价：每流 62 → 41 tok/s；同时到达时最差车道 TTFT 1.6 → 3.8 s；KV 池自动缩到
+701,888 token（每流份额 199K → 88K）。按既定 KPI（并发聚合）线上已提 C8，回滚只差一个数字
+（`.bak-20261128-pre-c8` = 4、`.bak-20261127-pre-c4` = 2，其余逐行相同）。详见夜测 §11。
+
+**新的头号待查问题**：为什么 GGUF-block 工件每翻倍并发能拿 1.5–1.84×，而 row-split 工件**修好 ≤16 行
+路由之后仍然平坦**（C2 113 → C4 111）？这才是两个工件之间真正的差距，也是 row-split 的 prefill +22%
+换不来并发收益的原因。入口：给两边各跑一份 C2 与 C4 的 nsys decode 剖面
+（`profiles/bench/t10-plan-20261127/p0_2_decode_profile.sh` + `compare_decode_profiles.py`），
+先看 row-split 那侧的 MMA kernel 是否互斥串行（若是，就是 grid/wave 调度问题，不是权重格式问题）。
+
+**变更 6 — 并发差距的机理已定位，P1 顺序再排一次（02:45）**
+
+`round_cadence.py`（从既有 `results.jsonl` 的 `spec_rounds` 反算，零 GPU 时间）给出：
+所有工件 `tokens/轮` 都是 ~2.9，**所以聚合差 = 轮/s 差**。同 binary 同 16 行时 GGUF **10.1 ms/轮**，
+row-split **23.2 ms/轮** —— 2.3× 正好是 246 vs 111 的全部差距；而 nsys 显示每轮 GPU 工作只差 7%。
+即差距 = **固定每轮成本**，且在 eager 记账之外（依赖 launch 链 + 每投影两个 `dequantise_row_to_int8`
++ 引擎自报 `decode_host ≈ 8.4 ms/轮`）。GGUF 的轮随车道变便宜（16.4 → 10.0 → 7.7 ms）因为它贴近
+带宽地板、固定成本被车道摊掉；row-split 的轮不随车道变便宜（22.5 → 23.2）。
+
+由此：
+
+1. **换工件否决再加一条硬的**：要追平线上并发，row-split 的固定每轮成本必须降 2.2×（22.5 → 10 ms），
+   不是"改路由"这种量级。prefill +22% 在并发 KPI 下换不来。
+2. **P1-0'（交换融合）升为第一代码杠杆**：线上 C8 整轮 7.7 ms，而 `peer_flags` 在稳态占轮 GPU 时间
+   21.8%（P0-2）→ 融合掉 1–2 ms 就是 15–25% 聚合。位置 `src/core/tensor_parallel.cu`
+   （push 进生产者 epilogue、await 挪到消费者开头），先用 `profiles/probe-20261127/t10_tp_barrier_probe.cu`
+   定价（90 s，不停生产）。
+3. **P2 的"draft 接受率"升为第二 decode 杠杆**：2.87 → 3.3 tokens/轮 = +15%，且不增加轮数。
+   DFlash2 虽然单流快，但 8 行轮的节奏（26.0 ms）比 MTP3（16.4 ms）慢，并发下不划算。
+4. **验收口径改掉**：任何 decode 改动必须先报 `round_cadence.py` 的 **ms/轮 + tokens/轮**，
+   只报 tok/s 会被认为未验收（tok/s 混了节奏与接受率）。
+
+新工具：`profiles/bench/t10-plan-20261127/round_cadence.py`（挖既有矩阵，无需 GPU）、
+`scaling_profile.sh`（四份 C2/C4 × 两工件 nsys，带 EXIT 恢复生产）、
+`p0_2_decode_profile.sh` 现支持 `CONC=N` 多车道剖面。
+
+**变更 7 — P1-0' 被实测降级；decode 已到权重带宽线，P1-1 成为唯一大杠杆（03:35）**
+block O：`--tensor-parallel-transport peer-read`（单趟 `whole` form）与线上 peer-write 的
+**每轮毫秒完全相同**（C4 10.1 / C8 7.7），聚合 −2~5% → `peer_flags` 的 21.8% 是自旋等待计入 busy，
+不在关键路径。P1-0'/P1-2 的交换融合**预期收益≈0**（详见夜测 §13）。
+block P：C8 的 drafts 扫描 d2/d3/d4/d5 = 316-319 / **322** / 300-309 / 297 → d3 最优，
+**参数面彻底扫完**（transport、adaptive、partials dtype、chunk、drafts、并发全部停在局部最优）。
+**roofline**：C8 = 129.4 轮/s，每卡每轮读约 2.9 GB（常驻 19.19 GB 的约 60%）→ 374 GB/s，
+等于探针实测的 375 GB/s DRAM 峰值；单流 C1 只有 133 GB/s（35%）。**decode 的代码杠杆用尽**，
+剩两条非代码杠杆：每轮少读字节（量化 + 质量闸门）或每轮多接受 token（drafter 质量）。
+**新的第一杠杆：P1-1 分支 A（prefill）** —— 单流 prefill 1,221 tok/s 只有 INT8 线的 14%，
+GGUF 按 chunk 物化 int8 喂 cuBLASLt **TN**（118 TF/s，NN 只有 17.8），入口
+`src/ops/linear/w4_cublas_prefill.cu:432` 的 `is_row_split()`。目标 +22%，与已测的 row-split 工件
+prefill 数字一致（那条同时证明了 cuBLAS 路径本身没问题）。
+
+**变更 8 — prefill 的预算表已量化；P1-1 拆成 A/B，B 已实测否掉（04:45）**
+`prefill_profile.sh`（64K 同 prompt，两工件，四卡时间和）：GEMM 换 cutlass INT8 TN 快 **2.5×**
+（75.3 → 30.3 s），但 attention（**19~24%**，每次 launch 29.7 ms）、`tensor_parallel_reduce_kernel`
+（10.3%，33,840 次 × 0.46 ms）、GDN（~17%）**与工件无关**，所以 GPU 总时间只降 20.4%（190.2 → 151.4 s）
+—— 与实测 prefill +18~22% 对齐。**P1-1A 的预期收益因此钉在 +20~25%**（不是理论的 4×）。
+`NINFER_PROMPT_SPLITS=2/4/8` 让 64K/128K prefill **单调变差**（1,079.7 → 1,062.3；932.7 → 917.4）：
+attention 的 splits 是代价模型算对的正解，**P1-1B 关闭**。
+新基线：64K prefill 1,079.7 tok/s、128K 932.7（C1、MTP3、plan binary）。
+
+**现在的杠杆顺序**：P1-1A（prefill GEMM 物化 + epilogue 融合，+20~25%，需要写代码）→
+每轮少读字节（更狠量化，过 GPQA + NIAH + ppl）→ 每轮多接受 token（drafter 质量，+15% 量级）。
+decode 的 kernel 工作和所有并发/交换参数**已经用完**（C8 = 374 GB/s ≈ 探针 375 GB/s）。

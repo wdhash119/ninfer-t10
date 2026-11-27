@@ -1,0 +1,63 @@
+---
+name: production-t10-instance-launch
+description: The production 4xT10 Qwen3.8-27B server on port 8123 runs the repo's own build/apps/ninfer-serve; restart it detached, and note its concurrency ceiling measured 2.4x higher at --max-concurrency 8 (41.2 tok/s per stream, 322 aggregate) than at the old launch line's 2 — 8 is now live
+type: gotcha
+---
+
+`/public/llm/ninfer-qwen3.8-27b.sh` sets `NINFER_BIN=/public/src/ninfer-t10/build/apps/ninfer-serve`
+and `exec`s it, so the live server is the repo build output. The instance found on 2026-11-27
+(PID 900315) had fd 0/1/2 on `/dev/pts/0`: its log lived only in an SSH terminal, and closing that
+session would kill the server.
+
+Key flags in the launch line (they define the baseline every experiment must match):
+`--tensor-parallel --tensor-split 1,1,1,1 --tensor-parallel-prompt-partials int8 --prefill-cublas
+--prefill-chunk 4096 --kv-dtype int8 --max-context 262144 --max-concurrency 2 --concurrent-prefill
+--decode-rounds-per-prefill 1 --prefill-stall-budget-ms 25 --spec mtp --draft-tokens 3
+--adaptive-mtp --mtp-attention-window 4096 --embedding-residency host --vision`,
+plus `NINFER_GGUF_MARLIN=0` in the environment. Request log: `/public/llm/qwen3.8-27b-ninfer.jsonl`.
+Auth: `/health` is open (use it for liveness after a restart), `/v1/*` needs a bearer token that the
+script keeps in `API_KEY` — a keyless curl returns `invalid_api_key`, which means the server is up.
+
+### The concurrency ceiling is not where the launch line says it is (measured 2026-11-27 night)
+
+Same artifact, same flags, only `--max-concurrency` changed (2 rounds each, 8K prompts):
+C2 = 67.9 tok/s per stream / **131.5-134.0 aggregate**; **C4 = 62.0 per stream / 245.9-246.4 aggregate**.
+So raising C2 -> C4 buys **+84% aggregate for a 9% per-stream cost**, and `--draft-tokens` sweeps do not
+close the gap (C4 d1 = 190.0, d2 = 228.3, d3 = 245.9 — more speculative rows per round keep paying on
+the MTP path). TTFT was measured afterwards (`profiles/bench/t10-plan-20261127/ttft_under_concurrency.py`,
+which streams because the throughput suite never timed a first token): worst lane **1.60 s at C4 vs
+0.80 s at C2**, aggregate reproduced independently at 242-245, and burst vs staggered arrivals made no
+difference.
+
+### C8 is live (applied 2026-11-28 00:28)
+
+The ladder, same artifact and flags, 2 rounds each (8K prompts): C2 = 67.9 per stream / 131.5-134.0
+aggregate; C4 = 62.0 / 245.9-246.4; C6 = 47.7 / 280.9-278.8; **C8 = 41.2 / 322.1-322.0**. Promoted on
+the aggregate KPI; the price is per-stream speed (-34% vs C4) and worst-lane TTFT **3.8 s vs 1.6 s**
+when all lanes arrive at once (staggered arrivals: 1.57 s).
+
+`--max-concurrency 8` is now the launch line. Rollback is one digit — `.bak-20261128-pre-c8` holds `4`,
+`.bak-20261127-pre-c4` holds `2`; all three files are otherwise byte-identical apart from that number
+(diff-verified). Facts about the C8 instance: the engine auto-shrinks the KV pool to **701,888 tokens**
+(`capacity` line, because the context cache reserves `8 active + 8 cached` device states, `private 16`),
+so the per-lane share is 87,736 tokens (C4: 199,040) — four 141K requests still fit together, eight do
+not. Free VRAM is 1.55 GiB per card (the pool yields headroom instead of failing), so still **no second
+20 GB instance can coexist**; profiling means stopping production or using `build-plan/`. CUDA graph
+capture for the C8 batch profiles takes 2.8 s. The engine also prints its own exchange calibration
+(`peer-write words to 14.5 KiB (17.2 us)`), which independently confirms the 18 us probe number.
+Gate run at C8 against the live instance: fixed NIAH at 8K and 64K, both `ORCHID=493817; COLOR=COBALT`.
+
+**Why**: an in-place `ninja -C build` silently replaces what the next restart runs, and a terminal-bound
+server loses its log on restart — both quietly destroy the comparability of a measurement night.
+
+**How to apply**: build experiments in a separate `build-plan/` tree and point benchmark runners at it;
+only promote a binary after it wins. Restart detached — `setsid nohup bash /public/llm/ninfer-qwen3.8-27b.sh
+>> /public/llm/ninfer-qwen3.8-27b.log 2>&1 &` (that is what
+`profiles/bench/t10-plan-20261127/run_night.py` does in its restore step) — then verify
+`GET /health` (open, no auth — the fastest liveness check), `/v1/models`, and the fixed NIAH answer
+`ORCHID=493817; COLOR=COBALT`. The served model id is **`Qwen3.8-27B`** (`--model-id` in the script),
+not `qwen38-27b` — a wrong id fails with `model_not_found` *after* auth succeeds, which looks like a
+broken server but is not.
+
+**Related**: [[prefill-cublas-needs-row-split]], [[dflash2-verify-row-cap]],
+[the plan's runbook](../docs/performance/tesla-t10-optimization-plan-2026-11-27.md)
