@@ -393,7 +393,83 @@ void prepare_activations(const Tensor& x, std::int32_t tokens, std::int32_t k, c
 
 // The weight half. Separate because a split parent is materialised once and read by several
 // destinations, and because parents sharing an input share prepare_activations above.
+// ggml Q8_0 blocks, as a `.ninfer` with the `gguf_blocks_v1` layout stores them: one binary16 scale
+// per 32 values and codes that are already int8. Declared here rather than read from
+// third_party/ggml-quants/src/ggml-common.h because that header and this unit's CUDA headers do not
+// coexist cleanly; the static_assert is the tie-breaker if either side ever moves.
+struct GgufQ8_0Block {
+    __half scale;
+    std::int8_t codes[32];
+};
+static_assert(sizeof(GgufQ8_0Block) == 34, "ggml Q8_0 is one binary16 scale plus 32 int8 codes");
+constexpr int kGgufQ8_0Values = 32;
+
+// A Q8_0 block stream read into the same int8 rows the GEMM consumes. The route already folds every
+// source scale into the code and keeps exactly one `row_scale` per row, so a source with a finer
+// scale than kGroup is not an obstacle - and Q8_0 needs no re-quantization decision beyond that fold:
+// its codes are int8 already. Same two-pass shape as `dequantise_row_to_int8`, and the same trick
+// that keeps the pass off the critical path: the row bound comes from the block scales alone, never
+// from a pass over the codes, because a Q8_0 code is in [-127, 127] and its block's scale bounds it.
+__global__ void materialise_gguf_q8_0_row(const GgufQ8_0Block* __restrict__ blocks, int blocks_per_row,
+                                          const float* __restrict__ channel_scale,
+                                          const float* __restrict__ group_peak, std::int8_t* __restrict__ out,
+                                          float* __restrict__ row_scale) {
+    const GgufQ8_0Block* b_row = blocks + static_cast<std::size_t>(blockIdx.x) * blocks_per_row;
+    std::int8_t* o_row         = out + static_cast<std::size_t>(blockIdx.x) *
+                                         blocks_per_row * kGgufQ8_0Values;
+    constexpr int kPeakStep = kGroup / kGgufQ8_0Values; // 32-value blocks per 64-value group peak
+
+    __shared__ float s_max[kThreads / 32];
+    float local = 0.0F;
+    for (int b = threadIdx.x; b < blocks_per_row; b += kThreads) {
+        local = fmaxf(local, fabsf(__half2float(b_row[b].scale)) * group_peak[b / kPeakStep]);
+    }
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1) {
+        local = fmaxf(local, __shfl_down_sync(0xffffffffu, local, offset));
+    }
+    if ((threadIdx.x & 31) == 0) { s_max[threadIdx.x >> 5] = local; }
+    __syncthreads();
+    __shared__ float s_scale;
+    if (threadIdx.x == 0) {
+        float peak = 0.0F;
+        for (int w = 0; w < kThreads / 32; ++w) { peak = fmaxf(peak, s_max[w]); }
+        const float bound = peak * 127.0F;
+        s_scale           = bound > 0.0F ? bound / 127.0F : 1.0F;
+        row_scale[blockIdx.x] = s_scale;
+    }
+    __syncthreads();
+    const float inv = 1.0F / s_scale;
+
+    for (int b = threadIdx.x; b < blocks_per_row; b += kThreads) {
+        const float group = __half2float(b_row[b].scale) * inv;
+        const int base    = b * kGgufQ8_0Values;
+        std::int8_t bytes[kGgufQ8_0Values];
+#pragma unroll
+        for (int j = 0; j < kGgufQ8_0Values; ++j) {
+            bytes[j] = static_cast<std::int8_t>(
+                fminf(fmaxf(rintf(static_cast<float>(b_row[b].codes[j]) * group *
+                                  channel_scale[base + j]),
+                            -127.0F),
+                      127.0F));
+        }
+        reinterpret_cast<uint2*>(o_row + base)[0] = *reinterpret_cast<const uint2*>(bytes);
+        reinterpret_cast<uint2*>(o_row + base)[1] = *reinterpret_cast<const uint2*>(bytes + 8);
+        reinterpret_cast<uint2*>(o_row + base)[2] = *reinterpret_cast<const uint2*>(bytes + 16);
+        reinterpret_cast<uint2*>(o_row + base)[3] = *reinterpret_cast<const uint2*>(bytes + 24);
+    }
+}
+
 void materialise_weight(const Weight& weight, const Scratch& s, cudaStream_t stream) {
+    if (weight.layout == QuantLayout::GgufBlocks) {
+        // A ggml block stream carries its scales inside the blocks, so there is no scale plane to
+        // read; this type's blocks are whole rows of 32 int8 codes under a binary16 scale.
+        materialise_gguf_q8_0_row<<<weight.n, kThreads, 0, stream>>>(
+            static_cast<const GgufQ8_0Block*>(weight.qdata), weight.k / kGgufQ8_0Values,
+            s.channel_scale, s.group_peak, s.w8, s.row_scale);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const auto n     = weight.n;
     const auto k     = weight.k;
     const int groups = k / kGroup;
@@ -429,7 +505,15 @@ void gemm_tile(cublasHandle_t blas, const Scratch& s, std::int32_t n, std::int32
 } // namespace
 
 bool w4_cublas_prefill_supported(const Weight& weight, std::int32_t tokens) {
-    return tokens > 0 && is_row_split(weight.layout) && weight.group == kGroup &&
+    if (tokens <= 0 || weight.qdata == nullptr) { return false; }
+    // The ggml block layouts keep their scales inside each block, so the per-64 scale plane and the
+    // `group` the row-split route checks do not exist for them. Q8_0 is the first block type taken:
+    // folding its block scale into an int8 code is the same operation the row-split reader already
+    // performs, and its codes need no decision beyond that.
+    if (weight.layout == QuantLayout::GgufBlocks) {
+        return weight.qtype == QType::GGUF_Q8_0 && weight.k % kGgufQ8_0Values == 0;
+    }
+    return is_row_split(weight.layout) && weight.group == kGroup &&
            weight.k % kGroup == 0 && weight.qdata != nullptr && weight.scales != nullptr &&
            weight.scale_dtype == DType::FP16 &&
            (weight.qtype == QType::Q4_G64_FP16 ||

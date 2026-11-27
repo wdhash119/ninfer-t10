@@ -526,3 +526,24 @@ q4_k×42 / q8_0×9 / q5_k×7 / q6_k×7。**只做 q8_0 就能把 plumbing 端到
 （down 9/65 + out 9/65 ≈ 两族 14% 的量 → 预计 prefill +9% 左右）；加 q6_k 后覆盖 out 族 89%、
 down 族 54%。验收一律用 8K/64K/128K prefill 三点 + NIAH + ppl，**并且必须看 kernel mix**
 （§16 的教训：wall 会把 3.5× 的退化完全藏起来）。
+
+**变更 11 — 变更 10 的步骤 1 已落（q8_0 物化），步骤 2 待写**
+`w4_cublas_prefill.cu` 加 `materialise_gguf_q8_0_row`（每行一个 block，两趟：趟 1 的界只取块 scale
+× `group_peak`，**不扫 code** —— Q8_0 的 code 本身在 ±127，块 scale 就是它的界，因此没有归约；趟 2
+把 scale 折进 int8 code，每线程 32 字节走四次 8 字节 `uint2` 存），`materialise_weight` 按
+`layout == GgufBlocks` 分派，`w4_cublas_prefill_supported()` 对 `GgufBlocks` 只放行
+`GGUF_Q8_0 && k % 32 == 0`（块布局没有 per-64 scale 平面，`group` 也不存在）。
+nvcc 编译链接通过（唯一真错是我把分派插在 `const auto n` 之前，改成 `weight.n`）。
+**这条路现在还没有调用者**：步骤 2 是在 `src/ops/wrapper/linear_add.cpp:239` 的
+`if (is_gguf(w.qtype))` 分支里，先试
+`cublas_linear_add_family(w.k) != nullptr && w.n == 5120 && cublas_prefill_takes(*family, t) &&
+w4_cublas_prefill_supported(w, t)` → `w4_cublas_add_launch(x, w, residual_out, ws, stream)`，
+再落回 `gguf_linear_add`。该分支处 `policy` 与 `t = x.ne[1]` 都在作用域内（同一函数 228-241 行）。
+注意 `w4_cublas_add_launch` 要求 x 是 [k,t] 的 bf16 且自带激活量化；q4 分支里那句
+`aligned_to(w.scales, 16)` 断言在 GGUF 下要跳过（scales 为 null）。
+验收仍是 8K/64K/128K 三点 + NIAH + ppl + **kernel mix**（期望看到
+`cutlass_75_tensorop_i8816gemm_s8_128x128_tn` 顶替部分 `mul_mat_q`）。
+
+诊断备注：该文件的 27 条 clangd error 是**改动前就存在**的环境类噪声（`Cannot find CUDA
+installation`、`libdevice for sm_120a`，于是 `blockIdx`/`threadIdx` 全部未声明），行号落在既有 kernel
+上；新增代码段零发现，nvcc 构建干净。 Related: [[sm75-cublas-bf16-no-tensor-cores]]
