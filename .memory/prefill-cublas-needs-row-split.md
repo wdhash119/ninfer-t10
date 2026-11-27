@@ -32,3 +32,12 @@ scale trade (`w4_cublas_prefill.h:23-42`: ppl +0.072% MLP+out_proj, +0.156% incl
 **Related**: [[production-t10-instance-launch]],
 [the plan](../docs/performance/tesla-t10-optimization-plan-2026-11-27.md) and
 [its survey](../docs/performance/tesla-t10-ceiling-survey-2026-11-27.md)
+
+**补充 (2026-11-28 06:25)**: the reason is narrower than "row split". What is fast on SM75 is the
+**int8** path (`cutlass_75_tensorop_i8816gemm_s8_128x128_tn`, and cuBLASLt's 8I/32I TN GEMMs).
+Feeding the same shapes to cuBLAS with **bf16** operands is a 3.5x GPU-time *regression*: on sm_75
+`cublasGemmEx(CUDA_R_16BF, CUDA_R_16BF, CUDA_R_32F)` resolves to
+`magma_sgemmEx_kernel<float, __nv_bfloat16, float>`, which is not a tensor-core kernel
+(nsys decode-gguf-dq.sqlite vs decode-gguf-prefill.sqlite). The 68-73 TF/s figure quoted in
+docs/performance/tesla-t10-ceiling-survey-2026-11-27.md is **fp16**, not bf16 — do not transfer it to
+bf16 on this architecture. Related: [[sm75-cublas-bf16-no-tensor-cores]]

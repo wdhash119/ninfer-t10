@@ -487,3 +487,15 @@ attention 的 splits 是代价模型算对的正解，**P1-1B 关闭**。
 **现在的杠杆顺序**：P1-1A（prefill GEMM 物化 + epilogue 融合，+20~25%，需要写代码）→
 每轮少读字节（更狠量化，过 GPQA + NIAH + ppl）→ 每轮多接受 token（drafter 质量，+15% 量级）。
 decode 的 kernel 工作和所有并发/交换参数**已经用完**（C8 = 374 GB/s ≈ 探针 375 GB/s）。
+
+**变更 9 — P1-1A 第一次尝试失败并已回滚；正确形状确定为 int8 物化（06:25）**
+`gguf_project` 里让 ≥512 token 的 gguf 乘积优先走"反量化成 BF16 + cuBLAS"：吞吐三档全 **+0/−0/−0**，
+GPU kernel 总时间反而 **3.5×**（`mul_mat_q` 91,288 → 169 但被 `magma_sgemmEx_kernel<float,bf16,float>`
+61,218 次 / 564,542 接替）。**SM75 上 cuBLAS 的 bf16 GEMM 不落 tensor core**；探针的 68–73 TF/s 是
+**fp16**。已 `git checkout` 回滚并重建 build-plan。
+下一步（P1-1A 第二次尝试）：在 `src/ops/linear_swiglu/q4cublas/w4_cublas_prefill.cu` 里给
+`materialise_weight` 加一个**读 ggml block 的 int8 解码器**（块布局见
+`third_party/ggml-quants/src/ggml-common.h:330-373`），并放宽 `w4_cublas_prefill_supported()`
+的 `is_row_split` / `scales != nullptr` / `weight.group == kGroup` 三项检查（GGUF 布局的 scale 在块内）。
+验收：8K/64K/128K prefill 三点 + NIAH + ppl（这条路的数值代价是"把细粒度 block scale 折进每行一个
+scale 的 int8 code"，即 q4_k 的 per-32 min/scale 要合并，**必须过质量闸门**）。

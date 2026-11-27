@@ -619,3 +619,40 @@ prefill 是唯一还没贴线的地方（单流 1,221 tok/s 对 INT8 线 8,560 =
 剩下的 prefill 收益只有 **P1-1A**：在 `w4_cublas_prefill.cu:432` 的 `is_row_split()` 处加"按 chunk
 物化 int8 → cuBLASLt TN"，并且**必须把 epilogue 融进 store**（row-split 侧多出的 50% launch 和
 4.6% 的 `store_fp32_epilogue` 就是没融的代价）。预期 +20~25%，与 row-split 实测一致。
+
+## 16. P1-1A 第一次尝试：路由生效了，但 sm_75 的 bf16 cuBLAS 不用 tensor core（05:20–06:25）
+
+改动只有一处（`src/ops/linear/gguf/gguf_linear.cpp`）：给 `gguf_project` 加一个
+`prefers_dequantized_matrix(tokens)`（≥512 token 时优先"反量化成 BF16 scratch + cuBLAS GEMM"，
+仓库里这条 route 本来只服务**没有整数 kernel** 的类型），并同步 `gguf_project_workspace_bytes`
+的预留（尺寸的判断必须是不小于实际分配的超集）。**已回滚**，因为实测是净亏。
+
+吞吐（plan binary，两轮，对照都是**改前同一个 plan binary**）：
+
+| 点 | prefill r1/r2 | 对照 | Δ |
+|---|---|---:|---:|
+| 8K | 1,221.9 / 1,211.6 | 1,221.0（生产 binary） | +0% |
+| 64K | 1,077.9 / 1,075.4 | 1,079.7 | −0% |
+| 128K | 931.6 / 928.4 | 932.7 | −0% |
+
+剖面（`nsys/decode-gguf-dq.sqlite` 对 `decode-gguf-prefill.sqlite`，同 fixture 同工件）：
+
+| | 改前 | 改后 |
+|---|---:|---:|
+| `mul_mat_q`（MMQ） | 33,340 次 / 91,288 | **3,334 次 / 169** ✓ 路由真的换掉了 |
+| 接替它的 GEMM | — | **`magma_sgemmEx_kernel<float, __nv_bfloat16, float>` 61,218 次 / 564,542 = 83.7%** |
+| `dequant` 前置 | 77 次 / 39.7 | 61,295 次 / 4,282（每 pass 一次） |
+| **GPU kernel 总时间** | **190,201** | **668,485（3.5× 更糟）** |
+
+**根因**：SM75 的 cuBLAS 对 **bf16 操作数**不走 tensor core，`cublasGemmEx(16BF,16BF,32F)` 落到
+`magma_sgemmEx_kernel` 兼容路径。之前 GEMM 探针测到的 68–73 TF/s 是 **fp16**，不是 bf16 ——
+这一格当时没分开，于是"bf16 反量化 + cuBLAS"看起来有 2.5× 头型。**这也是 row-split 工件 prefill
+快 2.5× 的真正来源**：它的 GEMM 是 `cutlass_75_tensorop_i8816gemm_s8_128x128_tn`（**int8**）。
+另外 launch 数也炸了：`dequantized_product` 按 16 MiB scratch 分行 pass，一次调用变 18 次 GEMM。
+
+**所以 P1-1A 的正确形状**：物化成 **int8**（把 per-32/per-16 的 block scale 折进每行一个 `row_scale`
+的 int8 code —— 现有 `dequantise_row_to_int8` 的契约正是这样，源 scale 全部折进 code），
+喂 `w4_cublas_prefill.cu` 里已经证明快的 **8I/32I** 路。要新写的只是"读 ggml block"的那半个解码器
+（`third_party/ggml-quants/src/ggml-common.h:330-373` 有权威块布局：q4_K 含 per-32 scale+min、
+q6_K 含 per-16 int8 scale、q8_0 直接就是 int8）。fp16 是次优备选（68–73 TF/s，且只有 10 位尾数 +
+有限范围）。
