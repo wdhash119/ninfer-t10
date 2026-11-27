@@ -499,3 +499,30 @@ GPU kernel 总时间反而 **3.5×**（`mul_mat_q` 91,288 → 169 但被 `magma_
 的 `is_row_split` / `scales != nullptr` / `weight.group == kGroup` 三项检查（GGUF 布局的 scale 在块内）。
 验收：8K/64K/128K prefill 三点 + NIAH + ppl（这条路的数值代价是"把细粒度 block scale 折进每行一个
 scale 的 int8 code"，即 q4_k 的 per-32 min/scale 要合并，**必须过质量闸门**）。
+
+**变更 10 — P1-1A 第二次的落地顺序确定（两小步，别写反）**
+读分派点后确认：**放宽 `w4_cublas_prefill_supported()` 一条谓词不够**。
+`src/ops/wrapper/linear_add.cpp:285-328` 与 `src/ops/wrapper/linear_swiglu.cpp:258-262` 的
+cuBLAS 分支都在 **q4/q5（row-split）的 qtype 分支内部**；GGUF 权重在 wrapper 里先被分到
+`gguf_linear_add` / `gguf_swiglu`，**走不到**那个判断。所以要两步：
+
+1. **`w4_cublas_prefill.cu` 加 ggml block 的 int8 物化**（`materialise_weight` 按 qtype 分派；
+   `w4_cublas_prefill_supported()` 放宽 `is_row_split` / `scales != nullptr` /
+   `weight.group == kGroup` 三项 —— GGUF 布局的 scale 在块内，`weight.scales` 是 null）。
+   契约不用改：这条路的 int8 输出本来就只留**每行一个 `row_scale`**，源 block scale 全折进 code，
+   所以 per-32/per-16 的粒度差异不是障碍。workspace 尺寸也已够（`n*k` 字节就是 w8）。
+   块布局权威：`third_party/ggml-quants/src/ggml-common.h:330-373`。
+   **按风险排序做**：q8_0（block 里就是 int8 + 每 32 一个 fp16 scale，**数值无损**）→
+   q6_k（per-16 int8 scale × d，ql 低 4 位/qh 高 2 位的配对最容易写错，务必用 nsys+ppl 验）→
+   q4_k/q5_k（per-32 的 scale 与 min 折进每行一个 scale，这才是真丢精度的那步，必须过质量闸门）。
+2. **wrapper 分派 hook**：在 GGUF 分支里，按 `cublas_linear_add_family(w.k) != nullptr`（只覆盖
+   down 的 17408/8704/4352 与 out 的 6144/3072/1536）+ `cublas_prefill_takes(family, t)` 宽度闸 +
+   `w4_cublas_prefill_supported(w, t)` 先试 cuBLAS，再落回 `gguf_project`。注意分支里的
+   `aligned_to(w.scales, 16)` 断言对 null scales 要跳过。
+
+生产工件的相关张量分布（决定第一版的收益上限）：down_proj `(5120,17408)` = q6_k×26 / q4_k×23 /
+**q8_0×9** / q5_k×7；o_proj `(5120,6144)` = **q6_k×49** / q8_0×9 / q5_k×7；gate_up `(34816,5120)` =
+q4_k×42 / q8_0×9 / q5_k×7 / q6_k×7。**只做 q8_0 就能把 plumbing 端到端跑通且零质量风险**
+（down 9/65 + out 9/65 ≈ 两族 14% 的量 → 预计 prefill +9% 左右）；加 q6_k 后覆盖 out 族 89%、
+down 族 54%。验收一律用 8K/64K/128K prefill 三点 + NIAH + ppl，**并且必须看 kernel mix**
+（§16 的教训：wall 会把 3.5× 的退化完全藏起来）。
