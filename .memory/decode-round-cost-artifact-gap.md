@@ -39,6 +39,20 @@ discounted ~3x against their naive bandwidth price; see [[t10-decode-c8-bandwidt
 **Why**: tok/s alone conflates cadence and acceptance, which is how "artifact X is slower" got argued
 for hours without locating the cost. Rounds/s and tokens/round separate the two mechanisms.
 
+The GPU side of that fixed cost is now measured, on the route production runs (C8, MTP3, q4lynn,
+graph-launched; fresh nsys profile `nsys/decode-c8-graphs.nsys-rep`, decode slice, device 0, shares of
+kernel time in the slice): gguf bridge weight path (`ops::gguf::detail::vec::kernel` + `jobs_kernel`,
+`src/ops/linear/gguf/ggml_bridge_vec.cuh`) ~32%, `mul_mat_q` ~29%, TP exchange ~18% (of which
+`tensor_parallel_peer_flags_kernel` 10.5% and `tensor_parallel_copies_kernel` 6.9%), gated-delta-net
+~8%, activation `quantize_vector_kernel` 1.2%, rmsnorm ~0.9%. ~220 kernel launches per engine round;
+the exchange is already batched (~19 flag launches + ~3 copy-set launches per round, each launch
+carrying many ranges). Absolute per-round shares cannot be read from the trace (nsys inflates round
+duration ~28x, 193 ms per round span), so the exchange's absolute cost comes from the standalone probe
+instead: 0.89 ms/card/round, which matches the profile's 10.5% x 7.0 ms = 0.74 ms. Against the current
+7.0 ms round that floor is **12.7%**, not the 3% the optimization plan recorded (3% was measured
+against the old 25-30 ms row-split round) - see [[tp-exchange-protocol-floor]] and
+[[c8-decode-is-gpu-bound-not-launch-bound]].
+
 **How to apply**: before comparing any decode change, quote `round_cadence.py` numbers (ms/round and
 tokens/round). Remember the nsys decode slices are an eager warm-up sample (identical kernel counts
 across profiles, `NVTX round spans exist only for eager rounds`) — kernel *composition* is comparable,

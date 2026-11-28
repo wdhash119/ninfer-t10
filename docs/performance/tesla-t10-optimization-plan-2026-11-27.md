@@ -733,3 +733,55 @@ p90 TTFT 翻近三倍。第 (3) 条是 decode 之外偷偷加的，只有回放�
 `bench/agentic_ab/runner.py` 为这次适配修了三处（`exec` 前缀让 parse_bat 把 binary 当模型；
 就绪探针和回放客户端都不带 `--api-key` 的 bearer，于是一边 600 s 超时、一边 262 个 401），
 `tools/bench/flatten_launch_script.py` 负责把生产 bash 启动行摊平成 runner 认的一行格式。
+
+## 13. 2026-11-29：**杠杆 ③（P1-0'，每轮固定成本）先算账** — 计划的第十九处变更
+
+**变更 19 — host 提交在 C8 一文不值（eager 贵 25 倍而轮长不变）；可回收的是 GPU 侧交换地板，重定价为轮的 12.7%（2026-11-29）**
+
+`--no-cuda-graph` 是这条线上最便宜的判决性实验（`profiles/bench/t10-plan-20261127/matrix-g`、
+`matrix2-g`，各两轮交替，生产工件 + MTP3 + C8）：
+
+| 点 | 聚合 tok/s | ms/轮 | 引擎自报 `decode_host` µs/轮 |
+|---|---:|---:|---:|
+| C8 开图（生产行为） | 321.0 / 322.6 | 7.0 / 7.0 | 1,247 / 1,251 |
+| C8 `--no-cuda-graph` | 325.3 / 325.0 | 7.0 / 7.0 | **31,307 / 31,384** |
+| C1 开图 | 92.5 / 93.0 | 21.7 | 3,161 / 3,108 |
+| C1 `--no-cuda-graph` | 91.0 / 89.8 | 27.2 | 26,010 / 26,346 |
+
+host 每轮工作量涨 **25 倍**（1.25 → 31.3 ms/轮），C8 的轮长纹丝不动（eager 反而快 0.7-1.1%，在对照抖动内）。
+8 条泳道的队列深度把提交完全藏在 GPU 后面；只有 C1 提交才上关键路径（eager host 26 ms/轮压在 21.7 ms 的 GPU
+轮之上，聚合 −3%）。于是两条老推理链一起作废："row-split 输在启动链更长"、"每轮有约 3 ms 的 host 成本可拿"：
+引擎自报 `decode.host_exposed_seconds` 的 1.25 ms/轮（全部落在 `program_submit` 类）在 C8 是**潜伏**而不是
+暴露，逐点读法见 `profiles/bench/t10-plan-20261127/host_per_round.py`。**任何只减少 host 提交的改动**（加大
+CUDA Graph 覆盖、减少 launch 数、把活搬出提交路径）在生产并发下价值约等于零。
+
+顺手补齐 C8 decode 的 GPU 侧预算（新 profile `profiles/bench/t10-plan-20261127/nsys/decode-c8-graphs.nsys-rep`，
+decode 切片，device 0，kernel 时间占比；nsys 会把轮时长按 193 ms/轮 vs 7 ms 放大约 28 倍，所以只读占比不读绝对值）：
+
+| 家族 | 占 decode kernel 时间 | 说明 |
+|---|---:|---|
+| gguf bridge 的 vec/jobs（`src/ops/linear/gguf/ggml_bridge_vec.cuh`） | ~32% | `mul_mat_q` 旁边的 dequant/dot 路 |
+| `mul_mat_q` | ~29% | 权重读本身 |
+| **TP 交换** | **~18%** | `tensor_parallel_peer_flags_kernel` 10.5% + `tensor_parallel_copies_kernel` 6.9% + 交换侧 quantize 0.8% |
+| gated delta net | ~8% | chunked 系列 kernel 在 decode 切片里也占一块 |
+| 激活 `quantize_vector_kernel` / rmsnorm / 逐元素 | ~3% | |
+
+每个 engine round 约 220 次 launch，而交换**早就批处理了**（每轮约 19 次 flag launch + 约 3 次 copy-set launch，
+每次装多个 range），所以"128 次交换 × 18 µs = 3.4 ms"那句机制描述是错的。绝对地板改由独立探针给出：
+0.89 ms/card/round，与 profile 的 10.5% × 7.0 ms = 0.74 ms 对齐。
+
+重定价：**0.89 ms 对今天 7.0 ms 的轮是 12.7%，不是 P1-3 里写的"≤3%"** —— 那个 3% 是拿旧的 25-30 ms row-split
+轮做分母算出来的。于是融合（push 进 producer epilogue、await 进 consumer 开头）的天花板是聚合 **+13%** 上下，
+外加收回抖动；它是 (B) 方向唯一还有量级的代码杠杆，而它的另一半"少提交几次"已经被证明不值钱。DFlash2 依旧
+不推荐：等行宽自罚 +53%，而且在生产 GGUF 工件上懒（decode 走 `mul_mat_q`，小 M kernel 根本没被路由到）。
+
+**受影响的既有结论**：
+- P1-3（通信）从"天花板 ≤3%、排最后"改写成：同步协议改写（换 barrier、减 payload、换传输）与"加大图覆盖 /
+  减 launch"一起**关闭**；唯一候选是 producer/consumer 两端的融合，天花板 +13%，代价是要动 producer 与
+  consumer 两侧，而不是只动交换本身。
+- P1-4 与一切"每轮固定成本"的措辞：固定成本按 GPU 侧预算表定价。host 侧会计（`host_exposed_seconds`、launch
+  计数、`--no-cuda-graph` 的差值）不能当预算使用，它们在 C8 是潜伏量。
+- 杠杆 ① 留下的 1/3 字节系数（变更 17）拿到一半机制解释：轮里约 61% 的 kernel 时间在权重路上，其余是交换
+  spin、GDN 与逐元素，它们不随字节缩小。
+- 新增可复现工具：`--no-cuda-graph` 作为 C8 提交成本的标准实验（block G）；`host_per_round.py` 从点位
+  `requests.jsonl` 直接读引擎自报的每轮 host 与 device-wait。
