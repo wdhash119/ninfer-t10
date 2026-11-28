@@ -610,3 +610,19 @@ kernel mix 显示 **0 次启动**；③ 再补 `parameters.cpp` 的 `GGUF_Q8_0` 
 2. **每轮多收 token（drafter 接受率）**：现测 55–84%（短上下文）/ 62%（108K 稳态），2.9 tok/round。
    cadence 不变时接受率 62%→72% 即约 +15%。可试：draft 层权重从共享改为独立、DFlash2 drafter
    在 row-split 工件上的实测优势（+68% 单流）能否通过量化格式迁移到生产工件。
+
+**变更 16 — decode 杠杆 ① 的实测收益表与分级（q4_K 前向量化器是唯一缺口）**
+写路径现成（`tools/artifact/layouts.py:121` 把 `gguf_blocks_v1` 注册为合法 layout），
+读侧只有反量化（`third_party/ggml-quants/src/ggml-cuda/dequantize.cuh`，llama.cpp `a25c9865`
+的 vendor 只带 dequant）——**没有 `quantize_q4_K`，这是唯一缺的东西**。
+按工件自己记录的 `bytes` 普查（块权重 18.41 GiB）：
+`q6_k` 6.04 / `q4_k` 5.66 / `q8_0` 3.43 / `q5_k` 3.27 GiB。
+用真实 bpw（q4_k 4.5、q5_k 5.5、q6_k 6.5625、q8_0 8.0）折算"降到 q4_k"：
+q6_k 省 **1.90 GiB（9.5%）**、q5_k 省 0.59 GiB、q8_0 省 1.50 GiB，全部到 q4_k 省 **3.99 GiB ≈ 20%**。
+C8 已贴 DRAM 墙（374/375 GB/s，见 [[t10-decode-c8-bandwidth-saturation]]），字节 ≈ 1:1 换成 rounds/s。
+**分级（质量风险递增，一次一档，每档都过 ppl → NIAH → GPQA）**：
+① `q6_k → q4_k`（+9.5%；先例充分——工件已有 5.66 GiB 的 q4_k，含 gate_up 42/65、down 23/65）；
+② `q5_k → q4_k`（再 +3%）；③ `q8_0 → q6_k`（+3%，最温和的一档，8.0→6.5625）。
+正确性对照办法：同形状的**既有 q4_k 张量**是 llama.cpp 量出来的，我的量化器对同一源权重
+应当给出几乎相同的量化误差分布 —— 这是不需要外部工具就能自证的标准。
+验收一律用 `round_cadence.py` 的 **ms/round + tokens/round**（tok/s 会被轮数变化骗）。
