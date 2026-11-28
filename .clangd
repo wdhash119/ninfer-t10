@@ -2,6 +2,11 @@ CompileFlags:
   Remove:
     - -forward-unknown-to-host-compiler
     - --generate-code=*
+    # nvcc-only pass-through flags. clangd builds the compile command itself and rejects these as
+    # unknown arguments, which used to bury every real finding in this file's first lines.
+    - -Xcompiler=*
+    - -Xfatbin=*
+    - -compress-mode=*
     - -rdc=true
   Add:
     - --cuda-gpu-arch=sm_120a

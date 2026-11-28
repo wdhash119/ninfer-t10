@@ -553,3 +553,15 @@ installation`、`libdevice for sm_120a`，于是 `blockIdx`/`threadIdx` 全部�
 于是 clangd 对每个 `.cu` 都报 27 条 `Cannot find CUDA installation` / `libdevice for sm_120a` /
 `blockIdx 未声明`。**不要在共享的 .clangd 里改**（别人可能在 Blackwell + 13.1 上）；本机用
 `~/.clangd/config.yaml` 覆盖。判定 `.cu` 改动一律以 nvcc 构建为准（本轮 step 1/step 2 都 [N/N] 链接通过）。
+
+**变更 12 — 步骤 1+2 在生产工件上可证明未触发**（重跑 Block R：8K/64K/128K = +0.1/−0.1/−0.1
+**变更 12 — 步骤 1+2 在生产工件上可证明未触发**
+重跑 Block R（binary 已含两步）：8K/64K/128K = **+0.1 / −0.1 / −0.1%**，decode 线不动。
+剖面 `decode-gguf-q8.sqlite` 对控制 `decode-gguf-prefill.sqlite` 一行定案：
+**`materialise_gguf` 启动 0 次、`cutlass`/`i8816gemm` 0 次、`mul_mat_q` 与控制一模一样 33,340 次**
+（kernel 总时间 190,202 vs 190,674）。
+这与 q4 小 M 修复在 GGUF 工件上"零 `a16_sliced` 启动"是同一类结果：**kernel 写对了、可达，
+但分派条件没满足**。下一步四个检查全部零 GPU 成本，按便宜排序：
+① 工件 JSON 里 q8_0 张量的 `layout`/`qtype` 字符串（决定 `QuantLayout::GgufBlocks` 那条判断）；
+② `cublas_linear_add_family` 的 k 值表 vs TP4 实际分片的 `w.k`；③ `cublas_prefill_takes(family, 4096)`
+宽度闸；④ `allows_cublas_prefill(policy)` 在该模型 policy 下是否为真。
