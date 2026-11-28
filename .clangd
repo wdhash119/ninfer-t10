@@ -2,12 +2,19 @@ CompileFlags:
   Remove:
     - -forward-unknown-to-host-compiler
     - --generate-code=*
+    # Host-pinned CUDA flags, dropped for the same reason as --generate-code above: they name a
+    # toolkit version and a GPU arch that exist only on the machine that wrote them, and clangd
+    # fails the whole translation unit when the path is missing - every threadIdx in the file then
+    # reads as undeclared, which is what made each .cu edit here look like 24 blocking errors.
+    # Without them clangd discovers /usr/local/cuda on its own; a machine whose toolkit lives
+    # elsewhere pins it in ~/.clangd/config.yaml rather than in this committed file.
+    - --cuda-gpu-arch=*
+    - --cuda-path=*
     # nvcc-only pass-through flags. clangd builds the compile command itself and rejects these as
     # unknown arguments, which used to bury every real finding in this file's first lines.
     - -Xcompiler=*
     - -Xfatbin=*
     - -compress-mode=*
     - -rdc=true
-  Add:
-    - --cuda-gpu-arch=sm_120a
-    - --cuda-path=/usr/local/cuda-13.1
+  # The two CUDA flags that used to live here (sm_120a and a /usr/local/cuda-13.1 path) are now
+  # removed above: they described one specific box and broke parsing on every other one.
