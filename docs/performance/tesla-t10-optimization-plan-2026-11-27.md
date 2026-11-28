@@ -588,3 +588,25 @@ installation`、`libdevice for sm_120a`，于是 `blockIdx`/`threadIdx` 全部�
 结论：共享 `.clangd` 里那两行是**写给另一台机器的**（Blackwell + CUDA 13.1），本机想让 `.cu` 干净
 只能改共享文件或让 CI 按 host 生成；这不是代码缺陷，**判定 `.cu` 一律以 nvcc 为准**
 （本轮两次改动都是 `[N/N]` 链接通过，且新代码段本身零发现）。
+
+**变更 15 — P1-1A 关闭（三次实测全为零/负），资源转 decode**
+三轮尝试：① BF16 反量化 + cuBLAS（GPU 时间 3.5×，根因 SM75 bf16 不落 tensor core）；
+② 步骤 1+2（`materialise_gguf_q8_0_row` + `linear_add` GGUF 分支）→ 8K/64K/128K = +0.1/−0.1/−0.1%，
+kernel mix 显示 **0 次启动**；③ 再补 `parameters.cpp` 的 `GGUF_Q8_0` policy 升级分支（`--prefill-cublas`
+其实一直在传）→ −3.4/+0.3/−0.0%，mix 仍 **0 次启动**、`mul_mat_q` 一字不差 33,340。
+四个嫌疑（工件 layout 字符串、族表 k 值、标定带、launch 体依赖）全部排除。
+**代码留着不删**（三次改动都是惰性的，对生产零影响；`0b3915d8`/`3e4dc204`/`c2a83af2`），
+因为它们是这条否定结论的可复现证据。**不要再把 `--prefill-cublas` 说成"空开关"**：它的判定依据
+（0 次启动）现在包含了"flag 已开 + q8_0 分支已补"这一档。
+若将来重启此路，最低成本的第一步不是在 `integer_route` 里加分支，而是在 hook 处打一行命中计数
+（`integer_route_pair` 的 `PartProjectionWeights` 分支 75-82 行**没有格式过滤**，若这两族以 part
+形式到达则它们在补丁前就已升级 —— 卡点可能在 policy 层之下，或这两族根本不走 `linear_add`）。
+
+**转向的两个 decode 杠杆（C8 已到 374/375 GB/s 带宽墙，只有这两条能动）**
+1. **每轮少搬字节**：rounds/s × 每卡每轮 2.90 GB 就是墙。可试的梯度按风险排序：
+   (a) 只把 **MLP gate/up + down + out** 里占字节最多的 q6_k→q4_k（先测 ppl，再 NIAH/GPQA）；
+   (b) 已投产的 A8 分层接受正是此路的第一步。注意 `round_cadence.py` 是新验收口径：
+   任何 decode 改动必须同时报 ms/round 与 tokens/round，只看 tok/s 会被轮数变化骗。
+2. **每轮多收 token（drafter 接受率）**：现测 55–84%（短上下文）/ 62%（108K 稳态），2.9 tok/round。
+   cadence 不变时接受率 62%→72% 即约 +15%。可试：draft 层权重从共享改为独立、DFlash2 drafter
+   在 row-split 工件上的实测优势（+68% 单流）能否通过量化格式迁移到生产工件。
