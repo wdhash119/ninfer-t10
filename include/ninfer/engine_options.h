@@ -531,6 +531,12 @@ struct EngineOptions {
     // their bytes and rounds each device's partial once more, so prompt outputs differ from FP32
     // partials' slightly.
     TensorParallelPartials tensor_parallel_prompt_partials = TensorParallelPartials::Fp32;
+    // With tensor parallelism, how a decode round's partial sums cross between the devices, in the
+    // same three formats. A decode round's partial is far smaller than a prompt chunk's, and an
+    // exchange of rounded partials takes its route from the bands the exchange timed with rounded
+    // partials (core/tensor_parallel.h, Rounded partials and Routes), so this option changes the
+    // route a decode round takes as well as its bytes.
+    TensorParallelPartials tensor_parallel_decode_partials = TensorParallelPartials::Fp32;
     // Qwen3.5-core models: attention reductions that do not depend on the call's width, batch or
     // split schedule. Every call of up to 16 columns per sequence takes the split-KV routes with
     // splits of a fixed key count for the context, so a token's attention output is the same

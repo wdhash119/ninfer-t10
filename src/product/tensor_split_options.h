@@ -76,6 +76,14 @@ inline TensorParallelPartials parse_tensor_parallel_partials(std::string_view te
     throw std::invalid_argument("--tensor-parallel-prompt-partials must be fp32, bf16 or int8");
 }
 
+// The same three values for --tensor-parallel-decode-partials.
+inline TensorParallelPartials parse_tensor_parallel_decode_partials(std::string_view text) {
+    if (text == "fp32") { return TensorParallelPartials::Fp32; }
+    if (text == "bf16") { return TensorParallelPartials::Bf16; }
+    if (text == "int8") { return TensorParallelPartials::Int8; }
+    throw std::invalid_argument("--tensor-parallel-decode-partials must be fp32, bf16 or int8");
+}
+
 inline constexpr std::string_view kTensorParallelPartialsHelp =
     "  --tensor-parallel-prompt-partials fp32|bf16|int8\n"
     "                                with --tensor-parallel on a Qwen3.5-core model or\n"
@@ -84,6 +92,18 @@ inline constexpr std::string_view kTensorParallelPartialsHelp =
     "                                their bytes and int8 (blocks of 32 values with a\n"
     "                                scale) 9/32, but each rounds every device's\n"
     "                                partial, so prompt outputs differ (default: fp32)\n";
+
+// A decode round's partials. They are far smaller than a prompt chunk's, and rounding them changes
+// which route is fastest at their size: an exchange holds the routes it timed with rounded partials
+// separately (`rounded_bands` in core/tensor_parallel.h) and an exchange of rounded partials takes
+// its route from those, so this option buys a different route as well as fewer bytes.
+inline constexpr std::string_view kTensorParallelDecodePartialsHelp =
+    "  --tensor-parallel-decode-partials fp32|bf16|int8\n"
+    "                                with --tensor-parallel, how a decode round's\n"
+    "                                partial sums cross between the GPUs, in the same\n"
+    "                                three formats; the exchange times the rounded\n"
+    "                                routes at startup and takes the fastest at a\n"
+    "                                decode round's size (default: fp32)\n";
 
 inline constexpr std::string_view kInvariantAttentionHelp =
     "  --invariant-attention         attention outputs independent of decode width,\n"
@@ -118,10 +138,26 @@ inline void check_tensor_parallel_transport(TensorParallelTransport transport,
     }
 }
 
-inline void check_tensor_parallel_partials(TensorParallelPartials partials, bool tensor_parallel) {
+inline void check_tensor_parallel_partials(TensorParallelPartials partials, bool tensor_parallel,
+                                           const char* setting
+                                           = "tensor-parallel-prompt-partials") {
     if (partials != TensorParallelPartials::Fp32 && !tensor_parallel) {
-        throw OptionConflict({"tensor-parallel-prompt-partials", "tensor-parallel"},
-                             "--tensor-parallel-prompt-partials needs --tensor-parallel");
+        throw OptionConflict({setting, "tensor-parallel"},
+                             std::string("--") + setting + " needs --tensor-parallel");
+    }
+}
+
+// An exchange holds one rounded copy of each of its slots, sized for one format, so a prompt chunk
+// and a decode round may both round their partials but not to different formats.
+inline void check_tensor_parallel_partials_pair(TensorParallelPartials prompt,
+                                                TensorParallelPartials decode) {
+    if (prompt != TensorParallelPartials::Fp32 && decode != TensorParallelPartials::Fp32 &&
+        prompt != decode) {
+        throw OptionConflict({"tensor-parallel-prompt-partials",
+                              "tensor-parallel-decode-partials"},
+                             "--tensor-parallel-prompt-partials and "
+                             "--tensor-parallel-decode-partials must round to the same format "
+                             "(or leave one of them fp32)");
     }
 }
 

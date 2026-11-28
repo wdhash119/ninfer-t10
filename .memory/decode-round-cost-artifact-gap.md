@@ -53,6 +53,17 @@ instead: 0.89 ms/card/round, which matches the profile's 10.5% x 7.0 ms = 0.74 m
 against the old 25-30 ms row-split round) - see [[tp-exchange-protocol-floor]] and
 [[c8-decode-is-gpu-bound-not-launch-bound]].
 
+That floor has now been partly paid back and the payback bounds the rest: shipping a decode round's
+partials as int8 (`--tensor-parallel-decode-partials int8`, which moves the 640 KiB FP32 payload to
+152 KiB and switches the exchange from the scatter-flag route to peer-write-whole) takes the C8 round
+from 7.7 ms to 6.9 ms at production's `NINFER_GGUF_MARLIN=0`, +14.7% aggregate — about half the
+1.53 ms exchange, the copy half, while the 0.93 ms barrier stays. Two calibrations come with it. The
+exchange's *share* is a function of what the rest of the round costs: on AIME26 thinking runs, where a
+request's own decode rounds cost tens of ms, the same saving moved per-stream decode only +2.6%.
+And every absolute cadence number in this note exists in two versions — the harness environment does
+not export `NINFER_GGUF_MARLIN=0` (production does, line 17 of its launch script), and the control
+round is 7.0 ms with MARLIN on, 7.7 ms with it off. See [[int8-decode-partials-measured]].
+
 **How to apply**: before comparing any decode change, quote `round_cadence.py` numbers (ms/round and
 tokens/round). Remember the nsys decode slices are an eager warm-up sample (identical kernel counts
 across profiles, `NVTX round spans exist only for eager rounds`) — kernel *composition* is comparable,

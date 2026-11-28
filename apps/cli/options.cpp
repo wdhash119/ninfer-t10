@@ -493,6 +493,9 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         } else if (arg == "--tensor-parallel-prompt-partials") {
             options.tensor_parallel_prompt_partials =
                 ninfer::product::parse_tensor_parallel_partials(value(arg));
+        } else if (arg == "--tensor-parallel-decode-partials") {
+            options.tensor_parallel_decode_partials =
+                ninfer::product::parse_tensor_parallel_decode_partials(value(arg));
         } else if (product::switch_option(arg, "invariant-attention",
                                           [&](bool on) { options.invariant_attention = on; })) {
         } else if (arg == "--expert-residency") {
@@ -765,6 +768,11 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                      options.tensor_parallel);
     ninfer::product::check_tensor_parallel_partials(options.tensor_parallel_prompt_partials,
                                                     options.tensor_parallel);
+    ninfer::product::check_tensor_parallel_partials(options.tensor_parallel_decode_partials,
+                                                    options.tensor_parallel,
+                                                    "tensor-parallel-decode-partials");
+    ninfer::product::check_tensor_parallel_partials_pair(
+        options.tensor_parallel_prompt_partials, options.tensor_parallel_decode_partials);
     if (kv_headroom_mib.has_value()) {
         if (options.kv_capacity.mode != KvCapacityMode::Automatic) {
             throw product::OptionConflict({"kv-headroom-mib", "kv-capacity"},

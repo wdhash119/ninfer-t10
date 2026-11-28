@@ -76,6 +76,10 @@ struct LoadOptions {
     // How a prompt chunk's partial sums cross between the devices
     // (`--tensor-parallel-prompt-partials`).
     TensorParallelPartials tensor_parallel_prompt_partials = TensorParallelPartials::Fp32;
+    // How a decode round's partial sums cross between the devices
+    // (`--tensor-parallel-decode-partials`). A decode round's partial is far smaller than a prompt
+    // chunk's, so rounding it also changes the route the exchange measured fastest at that size.
+    TensorParallelPartials tensor_parallel_decode_partials = TensorParallelPartials::Fp32;
 
     bool operator==(const LoadOptions&) const = default;
 
@@ -193,7 +197,8 @@ struct LoadOptions {
             .tensor_split    = options.tensor_split,
             .tensor_attention = options.tensor_attention,
             .tensor_parallel_transport = options.tensor_parallel_transport,
-            .tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials};
+            .tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials,
+            .tensor_parallel_decode_partials = options.tensor_parallel_decode_partials};
 }
 
 } // namespace ninfer::models

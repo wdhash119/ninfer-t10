@@ -249,6 +249,7 @@ std::string serve_usage_text(const char* argv0) {
            std::string(product::kTensorAttentionHelp) +
            std::string(product::kTensorParallelTransportHelp) +
            std::string(product::kTensorParallelPartialsHelp) +
+           std::string(product::kTensorParallelDecodePartialsHelp) +
            std::string(product::kInvariantAttentionHelp) +
            "  --expert-residency device|host|disk  MoE experts on GPU (default), in pinned\n"
            "                                host memory, or in artifact files\n"
@@ -1357,6 +1358,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 require_value("--tensor-parallel-prompt-partials"));
             continue;
         }
+        if (arg == "--tensor-parallel-decode-partials") {
+            options.tensor_parallel_decode_partials = product::parse_tensor_parallel_decode_partials(
+                require_value("--tensor-parallel-decode-partials"));
+            continue;
+        }
         if (product::switch_option(arg, "invariant-attention", [&](bool on) { options.invariant_attention = on; })) {
             continue;
         }
@@ -2003,6 +2009,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                              options.tensor_parallel);
     product::check_tensor_parallel_partials(options.tensor_parallel_prompt_partials,
                                             options.tensor_parallel);
+    product::check_tensor_parallel_partials(options.tensor_parallel_decode_partials,
+                                            options.tensor_parallel,
+                                            "tensor-parallel-decode-partials");
+    product::check_tensor_parallel_partials_pair(options.tensor_parallel_prompt_partials,
+                                                 options.tensor_parallel_decode_partials);
     if (options.request_log_max_mib != 0 && options.request_log_jsonl.empty()) {
         throw product::OptionConflict({"request-log-max-mib", "request-log-jsonl"},
                                       "--request-log-max-mib requires --request-log-jsonl");

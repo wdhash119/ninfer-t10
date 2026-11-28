@@ -1785,13 +1785,15 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     // it runs; the primary keeps the whole figure, which only over-reserves it a little.
     const auto& text = impl->parameters->text;
     // A tensor-parallel exchange holds two FP32 partials of the widest pass on every rank, with
-    // the buffers of the transports it may take.
+    // the buffers of the transports it may take and, where either pass rounds its partials, one
+    // rounded copy of each slot.
     const std::size_t exchange_bytes =
         text.tensor_parallel()
             ? TensorParallelExchange::device_bytes(
                   tensor_parallel_slot_bytes(*impl), text.rank_count, inputs.peer_access,
                   inputs.features.tensor_parallel_transport,
-                  inputs.features.tensor_parallel_prompt_partials != TensorParallelPartials::Fp32)
+                  inputs.features.tensor_parallel_prompt_partials != TensorParallelPartials::Fp32 ||
+                      inputs.features.tensor_parallel_decode_partials != TensorParallelPartials::Fp32)
             : 0U;
     impl->device_reservation_bytes =
         checked_add(impl->device_reservation_bytes, exchange_bytes, "tensor-parallel exchange");

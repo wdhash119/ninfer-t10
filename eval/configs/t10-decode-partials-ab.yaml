@@ -1,0 +1,48 @@
+# Accuracy A/B for --tensor-parallel-decode-partials on the T10 launch.
+#
+# ninfer-perplexity cannot measure this flag: its scoring passes are
+# prefill-phase forwards, which exchange with the prompt-partials format.
+# What this flag changes is the tensor every tensor-parallel row sums during
+# a decode round, and the visible consequence is that a generation can take a
+# different branch. So the gate is an accuracy suite driven through the
+# server, not a corpus score.
+#
+# The generation parameters are the capability suite's AIME26 job verbatim:
+# temperature 0.6, top_p 0.95, seed 42, rule judging, 16K thinking budget.
+# Scores therefore sit on the same scale as the recorded reasoning runs, and
+# both arms see the same sampler — only the server flag differs.
+schema_version: 1
+
+targets:
+  t10_c8:
+    protocol: openai_chat
+    base_url: http://127.0.0.1:18081/v1
+    model: Qwen3.8-27B
+    # The bench server keeps production's --api-key. The runner reads the
+    # token off that launch line and exports it here, so this file stays
+    # secret-free.
+    api_key_env: AB_API_KEY
+    max_concurrency: 8
+    request:
+      timeout_seconds: 86400
+      retries: 2
+      retry_interval_seconds: 10
+
+suites:
+  aime26:
+    jobs:
+      - id: aime26
+        backend: evalscope
+        dataset: aime26
+        target: t10_c8
+        max_concurrency: 8
+        generation:
+          temperature: 0.6
+          top_p: 0.95
+          max_tokens: 16384
+          seed: 42
+        backend_args:
+          judge_strategy: rule
+
+runtime:
+  runs_dir: profiles/eval/t10-decode-partials-ab

@@ -785,3 +785,45 @@ decode 切片，device 0，kernel 时间占比；nsys 会把轮时长按 193 ms/
   spin、GDN 与逐元素，它们不随字节缩小。
 - 新增可复现工具：`--no-cuda-graph` 作为 C8 提交成本的标准实验（block G）；`host_per_round.py` 从点位
   `requests.jsonl` 直接读引擎自报的每轮 host 与 device-wait。
+
+**变更 20 — 杠杆 ③a 落地并测得：decode partials 走 int8 换来聚合 +14.7%（7.7 → 6.9 ms/轮），AIME26 精度不动（21/30 → 22/30），代价是 accept 掉 1.8 个点（2026-11-29）**
+
+新开关 `--tensor-parallel-decode-partials fp32|bf16|int8`：把 decode 轮的 TP 分片按 prefill 早就在用
+的那套机制量化后再过交换。C8 上 FP32 的 decode 轮分片是 640 KiB，超过整写阈值，交换退到 scatter-flags
+路（启动日志 143-253 µs）；int8 把同样的载荷压到 152 KiB，选中 peer-write whole 路（30 µs）。
+
+两轮交错，C8 / MTP3 / 8K 提示 / 512 decode，并且这次带上了生产环境的 `NINFER_GGUF_MARLIN=0`
+（`matrix-p-m0`、`matrix2-p-m0`）：
+
+| 点位 | 聚合 tok/s | ms/轮 | 轮/s | tokens/轮 | accept | 引擎 host ms/轮 |
+|---|---:|---:|---:|---:|---:|---:|
+| P0 FP32（今天的生产） | 320.5 / 322.2 | 7.7 / 7.7 | 129.4 | 2.87 | 62% | 1.07 |
+| P1 int8 partials | 369.0 / 367.0 | 6.9 / 6.9 | 145.0 | 2.82 | 61% | 3.47 |
+
+**+14.7% 聚合、+12% 轮/s、−10.4% ms/轮**，两轮重复到 1% 以内。引擎自报的每轮 host 翻了 3.2 倍
+（1.07 → 3.47 ms）却依旧不上关键路径 —— 这是变更 19 的结论在第二个杠杆上的复现。
+
+质量侧走 AIME26（30 题，生产 flag + 生产环境，`eval/run_t10_decode_partials_ab.sh`）：
+
+| 点位 | 准确率 | 每流 decode tok/s | tokens/轮 | accept | TTFT 中位/p90 | 生成 tokens |
+|---|---:|---:|---:|---:|---|---:|
+| FP32 partials | 0.700 (21/30) | 39.31 | 2.88 | 62.6% | 0.50 / 1.64 s | 261,093 |
+| int8 partials | 0.733 (22/30) | 40.34 | 2.82 | 60.8% | 0.49 / 1.61 s | 287,783 |
+
+n=30 上差一题，测不出精度损失；accept 掉 1.8 个点是真实机制（greedy 轨迹因此在个别题上换分支）。
+每流只 +2.6% 是因为思考链的上下文比标度夹具长一个量级，同样 0.8 ms 的固定节省摊在几十 ms 的轮里就不
+显眼了。int8 那侧墙钟反而差 7.4% 纯粹是它多写了 10% 的 token（287,783 vs 261,093），不是吞吐回退。
+
+**受影响的既有结论**：
+- 交换地板 1.53 ms 里被收回的是 copy 那一半（0.60 ms），0.93 ms 的 barrier 原地不动。按 ms/轮 的线性
+  外推，剩下可回收的 barrier 对应 6.9 → 6.0 ms，即融合方向的天花板从 +13% 抬到 **+15% 上下**（P1-3 的
+  唯一候选仍然是 producer epilogue push + consumer prologue await）。
+- 交换的"占比"是轮价的函数，不是常数：AIME 那种长上下文 decode 轮里，同样的 0.8 ms 只换来 +2.6%。
+  任何"某段固定成本占 X%"的说法都必须写明分母是哪条流量。
+- 绝对轮长有两个版本：harness 环境不带 `NINFER_GGUF_MARLIN=0`（生产带），控制轮 7.0 ms（MARLIN on）
+  vs 7.7 ms（off）。复现任何 decode 杠杆都要显式 `NINFER_GGUF_MARLIN=0`。
+- ppl 门禁对这个杠杆无效：`ninfer-perplexity` 的打分前向是 prefill 相位，走的是
+  `--tensor-parallel-prompt-partials`，两臂会得到一模一样的数字。decode 数值类改动要用 decode 密集的
+   suite（AIME / NIAH / GPQA）把关，工具是 `eval_arm_stats.py`（从 `requests.jsonl` 读每流 decode、
+  tokens/轮、accept、host 与 device-wait）。
+- 状态：已实现、已测，**还没进生产启动行** —— 精度证据只有一个 suite 的 n=30，NIAH/GPQA 才是更硬的门。

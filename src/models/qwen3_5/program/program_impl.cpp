@@ -182,11 +182,18 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
                 qwen3_5::tensor_parallel_share(parameters.model.config().text, share));
         }
         tp.prompt_partials = plan.features.tensor_parallel_prompt_partials;
+        // One exchange holds one rounded copy of each slot, sized for one format, and the serve
+        // layer refuses the two passes rounding to different formats: a prompt chunk and a decode
+        // round may both round, but only to the same format, so one rounded copy serves both.
+        const TensorParallelPartials rounded =
+            plan.features.tensor_parallel_decode_partials != TensorParallelPartials::Fp32
+                ? plan.features.tensor_parallel_decode_partials
+                : plan.features.tensor_parallel_prompt_partials;
         tp.exchange        = std::make_unique<TensorParallelExchange>(
             device,
             TensorParallelExchangeOptions{.slot_bytes = tensor_parallel_slot_bytes(plan),
                                           .transport  = plan.features.tensor_parallel_transport,
-                                          .rounded_partials = tp.prompt_partials});
+                                          .rounded_partials = rounded});
         for (std::size_t rank = 1; rank < stages; ++rank) { tp.joined.emplace_back(device.rank(rank)); }
         // A divided head's rows come back to rank 0, each rank's logits over its own link.
         if (const std::size_t head_bytes = divided_head_link_bytes(plan); head_bytes != 0) {

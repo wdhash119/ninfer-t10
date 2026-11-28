@@ -170,6 +170,16 @@ EngineOptions with_family_attention(EngineOptions options) {
             "--tensor-parallel-prompt-partials applies to Qwen3_5ForCausalLM, "
             "Qwen3_5MoeForCausalLM and Qwen4ExpForCausalLM artifacts");
     }
+    // Only the Qwen3.5 Program rounds a decode round's partials: Qwen4Exp's executor exchanges them
+    // in FP32 whatever the option asks, so there it would be a silent no-op. `own_family_artifact`
+    // names the families with an Engine core of their own - Qwen4Exp among them, the Qwen3.5 Program
+    // not - so those are exactly the artifacts that must not take this option.
+    if (options.tensor_parallel_decode_partials != TensorParallelPartials::Fp32 &&
+        own_family_artifact(options.artifact_path)) {
+        throw std::invalid_argument(
+            "--tensor-parallel-decode-partials applies to Qwen3_5ForCausalLM and "
+            "Qwen3_5MoeForCausalLM artifacts");
+    }
     return options;
 }
 

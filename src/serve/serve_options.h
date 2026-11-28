@@ -93,6 +93,10 @@ struct ServeOptions {
     TensorAttention tensor_attention = TensorAttention::Heads;
     TensorParallelTransport tensor_parallel_transport = TensorParallelTransport::Auto;
     TensorParallelPartials tensor_parallel_prompt_partials = TensorParallelPartials::Fp32;
+    // The same for a decode round's partial sums (--tensor-parallel-decode-partials). They are far
+    // smaller than a prompt chunk's, so rounding them also changes which route the exchange
+    // measured fastest at their size.
+    TensorParallelPartials tensor_parallel_decode_partials = TensorParallelPartials::Fp32;
     bool invariant_attention         = false;
     // Qwen3.8-Flash-Next: where the expert banks live, and where its n-gram table comes from.
     ExpertResidency expert_residency = ExpertResidency::Device;

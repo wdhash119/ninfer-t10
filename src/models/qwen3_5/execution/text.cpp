@@ -2505,9 +2505,15 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
         tensor_rank_ = 0;
     };
     // One exchange: ranks [0, contributors) project into their partials, every replica adds them.
-    // A prompt chunk's partials cross host memory as `--tensor-parallel-prompt-partials` says.
+    // A prompt chunk's partials cross host memory as `--tensor-parallel-prompt-partials` says, and a
+    // decode round's as `--tensor-parallel-decode-partials` says. A decode round's partial is a few
+    // hundred KiB against a chunk's tens of MiB, and an exchange of rounded partials chooses from
+    // the bands it timed rounded, so rounding a decode round's can change its route as well as its
+    // bytes (core/tensor_parallel.h, Rounded partials and Routes). The round's format comes from the
+    // instance's own options, which is also what sized the exchange's rounded copies at startup.
     const TensorParallelPartials partials =
-        ph == Phase::Prefill ? tp.prompt_partials : TensorParallelPartials::Fp32;
+        ph == Phase::Prefill ? tp.prompt_partials
+                             : parameters_.model.options().tensor_parallel_decode_partials;
     std::size_t& next_exchange = tp.next_exchange;
     const auto exchange_step   = [&](std::size_t contributors, const auto& share) {
         const std::size_t exchange_slot = next_exchange;

@@ -45,6 +45,9 @@ struct Options {
         ninfer::TensorParallelTransport::Auto;
     ninfer::TensorParallelPartials tensor_parallel_prompt_partials =
         ninfer::TensorParallelPartials::Fp32;
+    // A decode round's partials, the same three formats (--tensor-parallel-decode-partials).
+    ninfer::TensorParallelPartials tensor_parallel_decode_partials =
+        ninfer::TensorParallelPartials::Fp32;
     bool invariant_attention                 = false;
     // Qwen3.8-Flash-Next: where the expert banks live, and where its n-gram table comes from.
     ninfer::ExpertResidency expert_residency = ninfer::ExpertResidency::Device;
