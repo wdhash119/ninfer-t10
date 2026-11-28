@@ -577,3 +577,14 @@ installation`、`libdevice for sm_120a`，于是 `blockIdx`/`threadIdx` 全部�
 （down 应为 4352、out 应为 1536，表里若只列 17408/6144 就漏了）、`cublas_prefill_takes(family, 4096)`
 的宽度闸、`allows_cublas_prefill(policy)` 在该模型 policy 下是否为真。另注意 `w4_cublas_add_launch`
 里若有 `w.scales != nullptr` 的隐含依赖（我只放宽了 gate，没查 launch 内部），那就是第四个更可能的死因。
+
+**变更 14 — 诊断噪声修到 27 → 24（实测，不是论证）**
+`.clangd` 的 `Remove:` 补掉 `-Xcompiler=* / -Xfatbin=* / -compress-mode=*` 之后，
+`drv_unknown_argument` 三条**实测消失**（`lens_diagnostics source=lsp` 同一文件 27 → 24）。
+剩下的 24 条是 `Cannot find CUDA installation` 的连锁（`cudaStream_t`/`blockIdx`/`threadIdx` 全部
+"未声明"都由此而来），报错里仍写 `sm_120a`：**clangd 对同名 flag 以项目级 `.clangd` 优先**，
+所以主机本地的 `~/.clangd/config.yaml`（`--cuda-path=/usr/local/cuda`、`sm_75`）压不过共享文件里的
+`--cuda-gpu-arch=sm_120a`，而且改完要重启 clangd 才会重读。
+结论：共享 `.clangd` 里那两行是**写给另一台机器的**（Blackwell + CUDA 13.1），本机想让 `.cu` 干净
+只能改共享文件或让 CI 按 host 生成；这不是代码缺陷，**判定 `.cu` 一律以 nvcc 为准**
+（本轮两次改动都是 `[N/N]` 链接通过，且新代码段本身零发现）。
