@@ -565,3 +565,15 @@ installation`、`libdevice for sm_120a`，于是 `blockIdx`/`threadIdx` 全部�
 ① 工件 JSON 里 q8_0 张量的 `layout`/`qtype` 字符串（决定 `QuantLayout::GgufBlocks` 那条判断）；
 ② `cublas_linear_add_family` 的 k 值表 vs TP4 实际分片的 `w.k`；③ `cublas_prefill_takes(family, 4096)`
 宽度闸；④ `allows_cublas_prefill(policy)` 在该模型 policy 下是否为真。
+
+**变更 13 — 检查 ① 判掉：工件字符串与 gate 期望一致，嫌疑收敛到 ②③④**
+工件头（对象清单：`bindings/components/files/metadata/objects/provenance/uses`，张量在 `objects` 里，
+`kind:"tensor"` 共 1,053 条）实测 layout/format 分布：
+`layout` = `contiguous_le_v1` 679 / `gguf_blocks_v1` 263 / `row_split_k128_v1` 111；
+`format` 含 `gguf_q6_k` 103 / `gguf_q4_k` 66 / `gguf_q5_k` 57 / `gguf_q8_0` / `q4_g64_fp16` 54 /
+`bf16` 582 / `fp32` 96。q8_0 条目原文即 `"format":"gguf_q8_0","layout":"gguf_blocks_v1"`
+——**正是 `QType::GGUF_Q8_0` + `QuantLayout::GgufBlocks` 的来源**，所以 ① 不是原因。
+剩下三个都在代码里，零 GPU 可查：`cublas_linear_add_family` 的 k 值表 vs TP4 分片后的 `w.k`
+（down 应为 4352、out 应为 1536，表里若只列 17408/6144 就漏了）、`cublas_prefill_takes(family, 4096)`
+的宽度闸、`allows_cublas_prefill(policy)` 在该模型 policy 下是否为真。另注意 `w4_cublas_add_launch`
+里若有 `w.scales != nullptr` 的隐含依赖（我只放宽了 gate，没查 launch 内部），那就是第四个更可能的死因。
