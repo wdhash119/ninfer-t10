@@ -40,7 +40,14 @@ public:
         // only the Qwen3.8 share geometries it actually implements.
         if (p.policy == ops::LinearPolicy::A16Only && model_.options().prefill_cublas &&
             ops::current_device_tier() == ops::DeviceTier::Turing &&
-            (format == QType::Q4_G64_FP16 || format == QType::Q5_G64_FP16) &&
+            (format == QType::Q4_G64_FP16 || format == QType::Q5_G64_FP16 ||
+             // A ggml Q8_0 block stream is the one block format this architecture's cuBLAS prefill
+             // route can read today (`materialise_gguf_q8_0_row` in w4_cublas_prefill.cu, which
+             // folds each block's binary16 scale into an int8 code - no re-quantization decision
+             // beyond the one the row-split reader already makes). It needs this branch because the
+             // shape-table branch below is keyed on the full model's (n, k), while a TP rank arrives
+             // with the sharded k. Every other block format stays where it was.
+             format == QType::GGUF_Q8_0) &&
             p.weight.qtype == format) {
             p.policy = ops::LinearPolicy::AllowPrefillCublas;
             return;
