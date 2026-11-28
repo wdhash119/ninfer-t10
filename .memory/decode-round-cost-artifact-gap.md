@@ -56,8 +56,15 @@ against the old 25-30 ms row-split round) - see [[tp-exchange-protocol-floor]] a
 That floor has now been partly paid back and the payback bounds the rest: shipping a decode round's
 partials as int8 (`--tensor-parallel-decode-partials int8`, which moves the 640 KiB FP32 payload to
 152 KiB and switches the exchange from the scatter-flag route to peer-write-whole) takes the C8 round
-from 7.7 ms to 6.9 ms at production's `NINFER_GGUF_MARLIN=0`, +14.7% aggregate — about half the
-1.53 ms exchange, the copy half, while the 0.93 ms barrier stays. Two calibrations come with it. The
+from 7.7 ms to 6.9 ms at production's `NINFER_GGUF_MARLIN=0`, +14.7% aggregate. What the round still
+pays for the exchange after that is 9.8% of decode GPU busy = 0.68 ms per 6.9 ms round, of which
+0.44 ms is `copies_kernel` moving P2P bytes and ~0.1 ms is launch/protocol — 1.7 us per exchange at
+131 exchange points per card per round (`exchange_share_within_rounds.py`, counted only inside the
+engine's own round ranges). So the remaining axis is bytes only: fusion (producer epilogue push +
+consumer prologue await) could take the ~0.1 ms, and block O had already shown by wall clock that
+halving the protocol round trips does not move the round at all, so **3b is closed**; what is left is
+int4 partials (~+5%) or sequence-parallel exchange (~+6-8%, a much bigger surgery). Two calibrations
+come with the measurement. The
 exchange's *share* is a function of what the rest of the round costs: on AIME26 thinking runs, where a
 request's own decode rounds cost tens of ms, the same saving moved per-stream decode only +2.6%.
 And every absolute cadence number in this note exists in two versions — the harness environment does

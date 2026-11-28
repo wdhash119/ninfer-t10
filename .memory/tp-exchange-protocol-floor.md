@@ -37,6 +37,17 @@ to the kernel makes every dereference a PCIe read (pass an args struct by value,
 A single-barrier protocol also needs **3 slots**, not 2: with one barrier a peer can overwrite the slot
 two exchanges later.
 
+**修正 2 (2026-11-29, 3b 定价)**: 探针那些数（18-30 us/交换）是**背靠背串行**交换的地板，不是轮里每
+个交换点的代价。在晋升后的配置上重测（`nsys/decode-prod-int8part`，用 `exchange_share_within_rounds.py`
+只统计落在引擎自己 round 区间内的 kernel）：每卡片每轮 131 个交换点 x 3 次 launch = 394 次，交换
+family 占 decode busy 的 9.8%，按真实 6.9 ms 轮折算 = 0.68 ms/轮 = **每次交换 1.7 us** —— launch 量级。
+其中搬字节的 `copies_kernel` 单项 6.4%（0.44 ms），协议那截（flags + reduce 的 launch）约 0.1 ms。
+
+所以拿探针数乘交换点数会高估一个量级（30 us x 131 = 3.9 ms，而轮里只有 0.68 ms）；而"把 barrier
+ fused 掉"的天花板是协议那一截，约 **+1.5-2%**，不是 +15%。加上 block O 已经用墙钟证明换传输形态
+（两程 -> 单程）轮长不动，**3b（producer epilogue push + consumer prologue await）关闭**；这条线上
+只剩字节：int4 partials（约 +5%）或序列并行交换（约 +6-8%，手术更大）。
+
 **Related**: [[nsys-profiling-ninfer]], [[production-t10-instance-launch]],
 [the night measurements section 5](../docs/performance/tesla-t10-p0-night-2026-11-27.md)
 

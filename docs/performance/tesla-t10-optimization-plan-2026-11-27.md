@@ -835,3 +835,33 @@ argv 里两个 partials 开关都是 int8（配对规则要求一致）；启动
 深度全部拿到 `ORCHID=493817; COLOR=COBALT`：8K、64K（62 s）、128K（129 s，顺带说明长上下文 prefill
 仍在 ~1,015 tok/s）。n=30 的 AIME 证据仍然偏薄，GPQA 没跑；若后续发现代码类任务回归，回滚是删一个
 开关加一次重启。线上聚合的官方复核等 `throughput` 事件积累若干完整泳道区间后再读。
+
+**变更 21 — 杠杆 ③b（producer epilogue push + consumer prologue await）定价后关闭：融合能拿掉的只剩启动开销，轮里的交换时间在 int8 partials 之后基本就是 P2P 字节（2026-11-29）**
+
+先把两条独立的证据摆出来，它们都不依赖 nsys 的百分比（变更 19 之后立的规矩：等待不要按 profile 占比定价）：
+
+1. **block O（已记在案的旧实验）**：`--tensor-parallel-transport peer-read` 把两程 `peer_flags`
+   换成单程 `whole`，C8 轮长两种形态都是 7.7 ms/轮，聚合 peer-read 还差 2-5%。协议往返数从 2 降到
+   1，轮不动。这就是 ③b 的机制等价实验：融合省的是协议与 launch，不是字节。
+2. **晋升后配置的重测**（`nsys/decode-prod-int8part`，按引擎自己的 round NVTX 区间切，新工具
+   `exchange_share_within_rounds.py`）：decode 区间内交换 kernel 占 busy 的 **9.8%**；每卡片每轮
+   **131 个交换点**（64 层 × 2 all-reduce，与 64 层模型对得上），每点 3 次 launch（quantize +
+   copies + reduce/flags），合计 394 次 launch/卡片/轮 —— 按真实 6.9 ms 轮折算，**每次交换 1.7 µs**，
+   与一次 launch 的量级相同。其中搬字节的 `copies_kernel` 单项占 6.4%（0.44 ms/轮），协议那截
+   （flags + reduce 的 launch）约 0.1 ms/轮。
+
+合起来的判据：**字节在关键路径上，协议不在**。同一形状下改协议形态（block O）轮不动；改字节
+（FP32 → int8，变更 20）轮掉 0.8 ms、聚合 +14.7%。所以 ③b 的天花板是协议那一截 ≈ **+1.5-2%**，
+而不是变更 20 里外推的 +15% —— 那句外推错在把 0.93 ms 的 barrier 当成可回收；它里面只有约 0.1 ms
+是 launch/协议，其余是要过的 P2P 字节和不算关键路径的 spin。
+
+**受影响的既有结论**：
+- 变更 20 里"融合天花板 +15%"作废，P1-3 的最后一个候选（producer epilogue push + consumer prologue
+  await）**关闭**；P1-3 至此整体关闭。
+- 交换这条线只剩字节可打，两个候选，都带明确上限：
+  - **int4 partials**（载荷再减半）：按 int8 实验的弹性外推 ≈ **+5%**，代价是 decode 数值再降一档，
+    且配对规则会逼 prompt partials 一起降（prefill 质量一起吃风险）。
+  - **序列并行交换**（reduce-scatter + gather，让每个 rank 只写自己那一段，写字节少 3 倍）：上限
+    ≈ **+6-8%**，但它要求消费链能吃序列分片的激活，是比融合更大的手术（改的是每层的依赖结构）。
+- `tp-exchange-protocol-floor` 里"探针 18-30 µs/交换"仍是对的，但那是一次**背靠背串行**交换的地板；
+  轮里每次交换只花 1.7 µs 的卡片时间。拿探针数乘交换点数会高估一个量级，两处都要写明分母。
