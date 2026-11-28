@@ -116,7 +116,12 @@ def quantize_q4_k(weight: np.ndarray) -> bytes:
 
     real_scale = (d[:, None] * scales).astype(np.float32)
     real_min = (dmin[:, None] * mins).astype(np.float32)
-    codes = np.rint((subs + real_min[:, :, None]) / np.maximum(real_scale[:, :, None], 1e-38))
+    # A sub-block whose 6-bit scale index rounds to zero has no step at all, so its codes are
+
+    # defined only as zero; dividing by 1e-38 instead of not dividing overflowed to inf and the
+    # following cast produced nan. An infinite denominator gives code 0 directly and stays finite.
+    divisor = np.where(real_scale[:, :, None] > 0, real_scale[:, :, None], np.inf)
+    codes = np.rint((subs + real_min[:, :, None]) / divisor)
     codes = np.clip(codes, 0, 15).astype(np.uint8).reshape(-1, 8 * Q4_K_SUB_BLOCK_VALUES)
 
     # `dequantize_q4_K` reads a byte's low nibble as value 64j + l and its high nibble as
