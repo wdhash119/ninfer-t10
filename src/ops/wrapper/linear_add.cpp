@@ -237,6 +237,21 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
     }
 
     if (is_gguf(w.qtype)) {
+        // Block layouts used to fall through to the generic ggml kernel whatever the width. The
+        // prefill routes above were always meant to take these products - the family table names the
+        // down and out projections, this architecture's TP4 shares included - and they only missed
+        // them because this qtype arm sits ahead of that dispatch and returned. Now that a ggml block
+        // stream can be read into the integer layout the cuBLAS mainloop wants, try it here under the
+        // same family, output-shape and token-width gates as the Q4 arm below, then fall back. That
+        // arm's `aligned_to(w.scales, 16)` assertion is deliberately not copied: a block stream
+        // carries its scales inside the blocks, so there is no scale plane to align.
+        const auto* gguf_cublas_family = detail::cublas_linear_add_family(w.k);
+        if (allows_cublas_prefill(policy) && gguf_cublas_family != nullptr && w.n == 5120 &&
+            detail::cublas_prefill_takes(*gguf_cublas_family, t) &&
+            detail::w4_cublas_prefill_supported(w, t)) {
+            detail::w4_cublas_add_launch(x, w, residual_out, ws, stream);
+            return;
+        }
         detail::gguf_linear_add(x, w, residual_out, ws, stream);
         return;
     }

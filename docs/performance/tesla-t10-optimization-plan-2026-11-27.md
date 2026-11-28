@@ -547,3 +547,9 @@ w4_cublas_prefill_supported(w, t)` → `w4_cublas_add_launch(x, w, residual_out,
 诊断备注：该文件的 27 条 clangd error 是**改动前就存在**的环境类噪声（`Cannot find CUDA
 installation`、`libdevice for sm_120a`，于是 `blockIdx`/`threadIdx` 全部未声明），行号落在既有 kernel
 上；新增代码段零发现，nvcc 构建干净。 Related: [[sm75-cublas-bf16-no-tensor-cores]]
+
+**诊断环境成因（第三次遇到同一批 blocker 才查到）**：`.clangd` 写的是
+`--cuda-gpu-arch=sm_120a` + `--cuda-path=/usr/local/cuda-13.1`，本机不存在（装的是 /usr/local/cuda → 13.4 与 cuda-12.8；硬件 sm_75），
+于是 clangd 对每个 `.cu` 都报 27 条 `Cannot find CUDA installation` / `libdevice for sm_120a` /
+`blockIdx 未声明`。**不要在共享的 .clangd 里改**（别人可能在 Blackwell + 13.1 上）；本机用
+`~/.clangd/config.yaml` 覆盖。判定 `.cu` 改动一律以 nvcc 构建为准（本轮 step 1/step 2 都 [N/N] 链接通过）。
