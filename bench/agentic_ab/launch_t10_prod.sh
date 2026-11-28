@@ -1,0 +1,4 @@
+#!/bin/bash
+# Flattened from /public/llm/ninfer-qwen3.8-27b.sh by tools/bench/flatten_launch_script.py - do not hand edit.
+# The source script also exports environment; put that in the runner's environment.
+/public/src/ninfer-t10/build/apps/ninfer-serve /public/llm/models/qwen/ninfer-qwen3.8-27b/qwen3.8-27b-coder390-q4lynnstyle-q8mtp.ninfer --model-id Qwen3.8-27B --host 0.0.0.0 --port 8123 --api-key devTokenQWE123zxc123 --vision --devices 0,1,2,3 --tensor-parallel --tensor-split 1,1,1,1 --tensor-parallel-prompt-partials int8 --prefill-cublas --prefill-chunk 4096 --embedding-residency host --max-context 262144 --kv-capacity auto --kv-dtype int8 --max-concurrency 8 --concurrent-prefill --decode-rounds-per-prefill 1 --prefill-stall-budget-ms 25 --spec mtp --draft-tokens 3 --adaptive-mtp --ngram-draft-tokens 0 --mtp-attention-window 4096

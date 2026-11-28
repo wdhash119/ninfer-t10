@@ -28,6 +28,14 @@ because its fixed cost (weights + exchange) amortizes and it is close to the ban
 why C2 -> C8 buys 2.42x; row-split's round does not get cheaper (22.5 -> 23.2 ms), so it cannot scale
 with lanes at all. Closing that gap needs a 2.2x cut in fixed round cost.
 
+The same accounting later bounded what "cut fixed cost" is worth. Widening the GGUF round from 8x4 to
+8x16 verify columns (ngram copy proposals, `--ngram-draft-tokens 15`) costs only **+21%** ms/round on
+novel text and +59% on a copy-heavy round, measured at C8 (`matrix-w`, 2026-11-29): rows are not where
+the round spends its time, so a drafter that needs more columns is nearly free, and a drafter that does
+not get more accepted tokens out of them buys nothing. Weight bytes and verify columns are both
+discounted ~3x against their naive bandwidth price; see [[t10-decode-c8-bandwidth-saturation]] and
+[[ngram-copy-proposals-off-measured]].
+
 **Why**: tok/s alone conflates cadence and acceptance, which is how "artifact X is slower" got argued
 for hours without locating the cost. Rounds/s and tokens/round separate the two mechanisms.
 

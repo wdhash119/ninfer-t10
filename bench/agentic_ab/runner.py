@@ -45,7 +45,6 @@ import sys
 import threading
 import time
 import traceback
-import urllib.request
 
 import workload
 
@@ -86,6 +85,10 @@ CATALOG_ONLY_FLAGS = {
 }
 HOST = os.environ.get("AB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AB_PORT", "8080"))
+# Every request the replay client sends carries this bearer token. It comes from the arm's own
+# --api-key flag (set in run_arm); a launch line without one leaves it None and the client stays
+# unauthenticated, which is how the suite ran on boxes whose serve has no auth.
+API_KEY = os.environ.get("AB_API_KEY")
 OUT_ROOT = os.environ.get("AB_OUT", os.path.join(REPO, "profiles", "bench", "agentic_ab"))
 # Context candidates below the bat's own value, tried in order when the control cannot start.
 CTX_FALLBACKS = [200000, 180000, 170000, 160000]
@@ -95,7 +98,7 @@ CONTEXT_GUARD_TOKENS = 24000  # keep prompts this far below --max-context
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 
-def serve_process_kwargs():
+def serve_process_kwargs() -> dict:
     """Starts a serve in its own process group, so stopping it stops its children too."""
     if os.name == "nt":
         return {"creationflags": CREATE_NEW_PROCESS_GROUP}
@@ -174,6 +177,23 @@ def set_flag(flags, name, value):
     out = [f for f in flags if f[0] != name]
     out.append((name, value))
     return out
+
+
+def apply_extra_flags(flags, tokens):
+    """`--flag [value]` pairs applied to a flag list. A flag the launch script already carries is
+    **overridden**, not skipped: the production line pins `--ngram-draft-tokens 0`, so an A/B of copy
+    proposals has to be able to move a value, not only add a boolean the script never carried.
+    """
+    i = 0
+    while i < len(tokens):
+        name = tokens[i]
+        value = None
+        if i + 1 < len(tokens) and not tokens[i + 1].startswith("--"):
+            value = tokens[i + 1]
+            i += 1
+        flags = set_flag(flags, name, value)
+        i += 1
+    return flags
 
 
 def without(flags, names):
@@ -269,8 +289,19 @@ class Serve:
                 raise RuntimeError("serve exited during startup (rc=%s); see %s"
                                    % (self.proc.returncode, self.serve_log))
             try:
-                with urllib.request.urlopen("http://%s:%d/v1/models" % (HOST, PORT), timeout=5) as r:
-                    data = json.loads(r.read().decode("utf-8"))
+                # /v1/models is behind the bearer token whenever the launch line carries --api-key,
+                # so an unauthenticated probe 401s forever and the arm looks like a 600 s startup hang.
+                # http.client, as the workload client below already does: the host and port are this
+                # script's own, and there is no URL scheme to audit.
+                probe = http.client.HTTPConnection(HOST, PORT, timeout=5)
+                headers = {}
+                api_key = dict(self.flags).get("--api-key")
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                probe.request("GET", "/v1/models", headers=headers)
+                resp = probe.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                probe.close()
                 if data.get("data"):
                     self.model_id = data["data"][0]["id"]
                     log("serve ready (pid %d, model %s)" % (self.proc.pid, self.model_id))
@@ -359,6 +390,19 @@ RESUME_AFTER_COMPACT = (
 
 
 class Result:
+    # Declared types: the fields start as None and are filled in with floats/strings as the stream
+    # progresses, which an inferred-annotations reader reads as "None only".
+    status: str
+    content: str
+    reasoning: str
+    tool_calls: list
+    finish: object
+    usage: object
+    error: object
+    t_send: object
+    t_first: object
+    t_done: object
+
     def __init__(self):
         self.status = "error"
         self.content, self.reasoning = "", ""
@@ -369,7 +413,7 @@ class Result:
         self.t_send = self.t_first = self.t_done = None
 
     def assistant_message(self):
-        msg = {"role": "assistant", "content": self.content}
+        msg: dict = {"role": "assistant", "content": self.content}
         if self.reasoning:
             msg["reasoning_content"] = self.reasoning
         if self.tool_calls:
@@ -417,8 +461,10 @@ class ArmClient:
         calls = {}
         try:
             r.t_send = time.time()
-            conn.request("POST", "/v1/chat/completions", body=data,
-                         headers={"Content-Type": "application/json"})
+            headers = {"Content-Type": "application/json"}
+            if API_KEY:
+                headers["Authorization"] = f"Bearer {API_KEY}"
+            conn.request("POST", "/v1/chat/completions", body=data, headers=headers)
             if abort_after:
                 def cut():
                     try:
@@ -699,8 +745,10 @@ def original_cache_split(model, treat_flags, ctx, run_dir):
 
 
 def run_arm(name, exe, model, flags, plan, run_dir, ctx):
+    global API_KEY
     arm_dir = os.path.join(run_dir, name)
     os.makedirs(arm_dir, exist_ok=True)
+    API_KEY = API_KEY or dict(flags).get("--api-key")
     log("=== arm %s: %s" % (name, exe))
     serve = Serve(exe, model, flags, os.path.join(arm_dir, "request_log.jsonl"),
                   os.path.join(arm_dir, "serve.log")).start()
@@ -749,8 +797,13 @@ def run_seed(seed, plan, run_dir, arms, model, flags, control_host, config, ctx)
         starts["control"], f = run_arm("control", CONTROL_EXE, model, ctrl, plan, run_dir, ctx)
         failures += f
     config["total_seconds"] = time.time() - t0
-    with open(os.path.join(run_dir, "config.json"), "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=1)
+    try:
+        with open(os.path.join(run_dir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=1)
+    except OSError as exc:
+        # The arm logs are the measurement; a missing config.json only costs the flag provenance
+        # that analyze.py prints, so record it and keep going rather than losing a finished run.
+        log(f"cannot write config.json: {exc}")
     log("=== seed %d: all arms finished in %.1f min" % (seed, config["total_seconds"] / 60))
     if "control" in arms and len(arms) > 1:
         import analyze
@@ -762,7 +815,7 @@ def run_seed(seed, plan, run_dir, arms, model, flags, control_host, config, ctx)
 
 def main():
     global _log_path
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     ap.add_argument("--arms", default="treatment,control",
                     help="any of treatment, alt, control; they run in that order")
     ap.add_argument("--ctx", type=int, help="skip calibration and run every arm at this context")
@@ -796,14 +849,10 @@ def main():
     treat_flags = list(base)
     if ORIGINAL_CACHE_FLAG not in dict(treat_flags):
         treat_flags.append((ORIGINAL_CACHE_FLAG, None))
-    for extra in TREATMENT_EXTRA_FLAGS:
-        if extra not in dict(treat_flags):
-            treat_flags.append((extra, None))
+    treat_flags = apply_extra_flags(treat_flags, TREATMENT_EXTRA_FLAGS)
     alt_flags = [f for f in treat_flags
                  if not (ALT_CACHE_FLAG in ALT_EXTRA_FLAGS and f[0] in CATALOG_ONLY_FLAGS)]
-    for extra in ALT_EXTRA_FLAGS:
-        if extra not in dict(alt_flags):
-            alt_flags.append((extra, None))
+    alt_flags = apply_extra_flags(alt_flags, ALT_EXTRA_FLAGS)
     ctrl_supported = help_flags(CONTROL_EXE)
     ctrl_flags = [f for f in base if f[0] in ctrl_supported]
     # A control build that knows the flag may default to the hybrid cache; an older one runs the

@@ -46,10 +46,19 @@ measured. Trust only the deterministic counters (`spec_rounds` / `spec_drafted_t
 `spec_accepted_tokens`, which repeated exactly) for quality-side deltas, and require >=3 interleaved
 rounds before quoting any rate delta.
 
+The follow-up experiment closed the other half of the same assumption. Widening the verify row is also
+*cheap*: ngram copy proposals take C8 from 8×4 to 8×16 columns/round (4x) and cost only **+21%** round
+time on novel text (measured on the AIME fixture; +59% on a pure-copy round). So "the round is at the
+bandwidth wall" cannot explain row-count effects either — what the round is short of is **accepted
+tokens**, not capacity, and buying them from context copies measured net negative
+([[ngram-copy-proposals-off-measured]]): 7.2% of production output tokens are copies but they land in
+2.3% of rounds, while the copy index cost 22% of KV capacity and TTFT +34%.
+
 **How to apply**: before starting any decode kernel project on this box, compute rounds/s x bytes-per-round
 per card and compare against 375 GB/s, then discount the answer by 3x — that is what the byte experiment
 calibrated. Sweeps already closed at C8: `--draft-tokens` d2 316-319,
 **d3 322**, d4 300-309, d5 297; dropping `--adaptive-mtp` 323 (no change); peer-read transport 315
-(-2%); q4_K tier-1 bytes 322.8 (+0.4%, see above). Related: [[decode-round-cost-artifact-gap]],
+(-2%); q4_K tier-1 bytes 322.8 (+0.4%, see above); `--ngram-draft-tokens 15` 277 (-14% at C8, net
+negative on the agentic replay). Related: [[decode-round-cost-artifact-gap]],
 [[tp-exchange-protocol-floor]], [[t10-q6k-to-q4k-requant-route]],
-[[production-t10-instance-launch]]
+[[ngram-copy-proposals-off-measured]], [[production-t10-instance-launch]]

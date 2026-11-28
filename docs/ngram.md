@@ -39,6 +39,18 @@ The GDN conv-record workspace behind the recurrent state admits at most 16 verif
 once the batch holds more than one request, so a verify width above 15 is admitted only at
 `--max-concurrency 1`. This caps the ngram width the same way for every backend.
 
+### The default is not free on a card with no memory to spare
+
+Qwen3.8-27B on four Tesla T10s, measured 2026-11-29 against the same binary and launch line with the
+flag at `0`: on a closed-loop agentic replay (130 requests, thinking on, four file-edit turns) width 15
+kept **7.2% of output tokens as verified copies**, but those copies landed in only 2.3% of decode
+rounds, so decode lost 6% of its rounds/s without gaining a token per round, and the copy index is
+reserved at startup: the server's own `capacity` line reported **546,112 KV tokens against 701,952**,
+which pushed 29% more prompt tokens through prefill and took 90th-percentile time to first token from
+15.3 s to 42.5 s. Wall time for the replay rose 31%. On a copy-dominated workload the same setting is
+2.8x faster per answer, so the trade is a question about the traffic mix, not about the mechanism; a
+server whose decode is already at its memory and cadence budget should keep the flag at `0`.
+
 `--lookup-ngram N` is a different, older source: it replaces an MTP round's neural drafts with
 what followed the last `N` tokens earlier in the sequence, inside the neural window. Copy
 proposals match at least `--ngram-min-match` tokens, reach past the neural window and draw on

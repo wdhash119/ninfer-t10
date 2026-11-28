@@ -679,3 +679,57 @@ ppl **4.2214 → 4.2490 = +0.656%**（mean NLL 1.440157 → 1.446692，+0.454%�
 现在有了正确系数），或 drafter 接受率（2.87 → 3.3 = +15%，且不花质量）。
 NIAH / GPQA 未跑：ppl 已 +0.66% 且 decode 打平，晋级资格先失；若要为 prefill KPI 保留这个工件，
 再补 NIAH + GPQA。
+
+**变更 18 — 杠杆 ②（每轮多收 token）第一次实测：ngram copy proposals 在生产形态流量上是净负，关着是对的（2026-11-29）**
+
+**背景：这条杠杆从未被测过。** `--ngram-draft-tokens` 的引擎默认是"只要选了 drafter 就 15"，
+但生产启动行写死 `0`，而 P0 夜里**每一个** spec 点都继承了那个 `0`（`run_night.py` 的 MTP3 常量里
+就带着它）—— 于是"参数层面无油水"的结论从来没覆盖它。copy proposals 的机制代价不是质量
+（copy 出来的 token 由目标模型验过，greedy 输出不变），而是**每轮 verify 宽度**：C>1 时一轮每流最多
+16 列（GDN conv-record 工作集），`ngram 15` 把 8×4=32 列变成 8×16=128 列。
+
+**机制先单独标定（block W，fixture 由 `tools/bench/make_copy_fixture.py` 生成）。**
+新 fixture `examples/cli/messages/copy_edit_8k.json` 是刻意的上界：9K token 的 agent 轮次里逐字嵌着
+一个真文件，指令要求"整文件重打、只改最后那行"，于是 512 token 的测量窗口全是 ≥12-token 的连续 copy。
+
+| | ms/轮 | tokens/轮 | 512 token 解码耗时 |
+|---|---|---|---|
+| copy 题集 C8：ngram0 → ngram15 | 64.9 → 103.1（**+59%**）| 3.23 → **14.19**（4.4×）| 10.29 s → **3.71 s（2.77×）**|
+| copy 题集 C1：ngram0 → ngram15 | 29.9 → 46.0（+54%）| 3.23 → 14.19 | 4.73 s → **1.66 s（2.85×）**|
+| AIME（无 copy 机会）C8：ngram0 → ngram15 | 70.5 → 85.5（**+21%**）| 2.90 → 3.08 | 12.42 s → 14.26 s（**−13%**）|
+
+两轮重复到 1% 以内。**宽度不是贵的地方**（4× 列只多 21-59% 的轮时间，和 [[t10-decode-c8-bandwidth-saturation]]
+"一轮 2/3 是不随字节缩的固定成本"吻合）；贵的是"这一轮到底有没有 copy 可收"。
+
+**生产形态裁决（`bench/agentic_ab`，130 请求 × 两臂，同一 binary、同一启动行，只差 ngram）。**
+`AB_TREATMENT_EXTRA_FLAGS="--ngram-draft-tokens 15"`；控制臂就是生产原样。99.1 min 跑完两臂。
+
+| 指标 | 控制 ngram0 | ngram15 | 变化 |
+|---|---|---|---|
+| 输出 tok/s（1 流解码）| **70 (66-73)** | 65 (60-71) | **−6.7%** |
+| 输出 tok/s（2 流解码）| 90 (86-95) | 85 (80-89) | −6.5% |
+| 解码 rounds/s（1 流）| 25.1 | 23.6 | −6.2% |
+| tokens/轮（1 流）| 2.77 (2.61-2.94) | 2.75 (2.53-3.03) | −0.5%（区间重叠）|
+| 平均 TTFT | 10.8 s | 14.5 s | **+33.6%** |
+| p90 TTFT | 15.3 s | 42.5 s | **+178%** |
+| 缓存供出的 prompt token | 86.9% | 83.5% | −3.4 点 |
+| 实际 prefill 的 token | 801,518 | 1,035,670 | **+29.2%** |
+| KV 容量（引擎自报）| 701,952 token | **546,112 token** | **−22%** |
+| 整个 workloads 墙钟 | 42.2 min | 55.4 min | +31.3% |
+
+copy 确实发生了，但**太小**：ngram 验过 **12,822 token = 输出的 7.24%**，只落在 **1,538 / 66,819 = 2.3%
+的轮**里（那些轮内 8.3 token/轮）。而代价是三重的：(1) 16 列宽度把解码轮拖慢 6%（1-2 流口径；C8 的
+AIME 对照是 −13%）；(2) **copy 挤掉神经草稿**——同一轮里 copy 赢的位置不再计 neural accepted，
+神经接受率 54.8% → 50.4%，于是 tokens/轮 没涨（2.77 → 2.75）；(3) **copy 索引吃显存**：启动时 KV 容量
+直接少 22%（156K token），缓存放下得更少 → 主会话整段重 prefill 从 1 次变 4 次 → prefill 多 29%、
+p90 TTFT 翻近三倍。第 (3) 条是 decode 之外偷偷加的，只有回放型负载才看得见。
+
+**结论**：**不启用**，生产维持 `--ngram-draft-tokens 0`（这次是测出来的，不是继承来的）。窄宽度不救：
+产量与代价都近似随宽度线性，2.3% 的 copy 轮占比这个比值不变。杠杆 ② 剩下的只有"神经草稿本身更深/更准"
+（MTP 头的接受率衰减是主墙；DFlash2 在 row-split 工件上 +68% 单流，但等行宽时它自己多花 53% 轮时间，
+且对生产 GGUF 工件惰性）。**新增的度量口径**：以后任何 drafter 改动都要同时报 (a) tokens/轮、
+(b) ngram/neural accepted 的**分解**（只看总和会被互相挤掉骗）、(c) 引擎自报的 KV 容量行 ——
+`profiles/bench/t10-plan-20261127/arm_stats.py` 一次算齐。
+`bench/agentic_ab/runner.py` 为这次适配修了三处（`exec` 前缀让 parse_bat 把 binary 当模型；
+就绪探针和回放客户端都不带 `--api-key` 的 bearer，于是一边 600 s 超时、一边 262 个 401），
+`tools/bench/flatten_launch_script.py` 负责把生产 bash 启动行摊平成 runner 认的一行格式。
