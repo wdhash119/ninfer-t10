@@ -826,4 +826,12 @@ n=30 上差一题，测不出精度损失；accept 掉 1.8 个点是真实机制
   `--tensor-parallel-prompt-partials`，两臂会得到一模一样的数字。decode 数值类改动要用 decode 密集的
    suite（AIME / NIAH / GPQA）把关，工具是 `eval_arm_stats.py`（从 `requests.jsonl` 读每流 decode、
   tokens/轮、accept、host 与 device-wait）。
-- 状态：已实现、已测，**还没进生产启动行** —— 精度证据只有一个 suite 的 n=30，NIAH/GPQA 才是更硬的门。
+- 状态：已实现、已测，**已上生产启动行**（2026-11-29 02:37）—— 见下。
+
+**晋升复核（2026-11-29 02:37）**：开关已加进 `/public/llm/ninfer-qwen3.8-27b.sh`，回滚文件
+`/public/llm/ninfer-qwen3.8-27b.sh.bak-20261129-pre-int8partials` 与新文件只差这一个开关。在跑进程的
+argv 里两个 partials 开关都是 int8（配对规则要求一致）；启动日志按预期打印
+`int8 partials: peer-write whole to 152 KiB (30.0 us)` —— 买的就是这条路。线上实例上固定 NIAH 三个
+深度全部拿到 `ORCHID=493817; COLOR=COBALT`：8K、64K（62 s）、128K（129 s，顺带说明长上下文 prefill
+仍在 ~1,015 tok/s）。n=30 的 AIME 证据仍然偏薄，GPQA 没跑；若后续发现代码类任务回归，回滚是删一个
+开关加一次重启。线上聚合的官方复核等 `throughput` 事件积累若干完整泳道区间后再读。

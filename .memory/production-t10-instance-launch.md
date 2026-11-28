@@ -47,6 +47,17 @@ capture for the C8 batch profiles takes 2.8 s. The engine also prints its own ex
 (`peer-write words to 14.5 KiB (17.2 us)`), which independently confirms the 18 us probe number.
 Gate run at C8 against the live instance: fixed NIAH at 8K and 64K, both `ORCHID=493817; COLOR=COBALT`.
 
+### int8 decode partials (applied 2026-11-29 02:37)
+
+`--tensor-parallel-decode-partials int8` now sits next to `--tensor-parallel-prompt-partials int8` in
+the launch line; `.bak-20261129-pre-int8partials` is the previous line and rollback is that one switch
+plus a restart. It is worth +14.7% aggregate at C8 with AIME26 accuracy unchanged —
+[[int8-decode-partials-measured]]. Two verification habits come from it: the engine prints the exchange
+route it picked at startup (`int8 partials: peer-write whole to 152 KiB (30.0 us)`), which is the
+cheapest proof a restart actually took the new flag, and the launch script passes `--api-key $API_KEY`
+(line 29, assignment on line 22), so a spot-check client has to resolve the variable — sending the
+literal `$API_KEY` returns 401 and looks like a broken server.
+
 **Why**: an in-place `ninja -C build` silently replaces what the next restart runs, and a terminal-bound
 server loses its log on restart — both quietly destroy the comparability of a measurement night.
 

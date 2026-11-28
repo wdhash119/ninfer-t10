@@ -53,8 +53,14 @@ both arms while measuring nothing. Gate it with a decode-heavy suite. Reproduce 
 `NINFER_GGUF_MARLIN=0 bash` around the run — the harness environment does not carry it, and the whole
 night's absolute cadence numbers shift with the kernel choice.
 
-Status: implemented, measured, **not yet in the launch line** — the accuracy evidence is one suite at
-n=30, and NIAH/GPQA are the stronger gate.
+Status: **promoted to the production launch line 2026-11-29 02:37**. Rollback is one flag plus a
+restart — `/public/llm/ninfer-qwen3.8-27b.sh.bak-20261129-pre-int8partials` is the previous line
+(diff-verified: one switch). Verified after the restart by the running process's argv (both partials
+switches int8, as the pair rule requires), by the engine's own startup calibration printing
+`int8 partials: peer-write whole to 152 KiB (30.0 us)` — the route being bought — and by the fixed
+NIAH needle at 8K, 64K (62 s) and 128K (129 s) all returning `ORCHID=493817; COLOR=COBALT`. The n=30
+AIME evidence is still thin and GPQA was not run; if code-task regressions show up, roll the flag back
+before looking for another cause.
 
 **Related**: [[decode-round-cost-artifact-gap]], [[tp-exchange-protocol-floor]],
 [[c8-decode-is-gpu-bound-not-launch-bound]], [[production-t10-instance-launch]],
