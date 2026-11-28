@@ -38,6 +38,9 @@ Q4_K_BLOCK_VALUES = 256
 Q4_K_BLOCK_BYTES = 144
 Q4_K_SUB_BLOCK_VALUES = 32
 
+Q8_0_BLOCK_VALUES = 32
+Q8_0_BLOCK_BYTES = 34
+
 
 def pack_scale_min_k4(scales: np.ndarray, mins: np.ndarray) -> np.ndarray:
     """Pack eight 6-bit scales and eight 6-bit mins into twelve bytes.
@@ -65,6 +68,10 @@ def pack_scale_min_k4(scales: np.ndarray, mins: np.ndarray) -> np.ndarray:
     out[:, 4:8] |= ((mins[:, high] >> 4) & 0x3) << 6
     out[:, 8:12] = (scales[:, high] & 0x0F) | ((mins[:, high] & 0x0F) << 4)
     return out
+
+
+Q6_K_BLOCK_VALUES = 256
+Q6_K_BLOCK_BYTES = 210
 
 
 def unpack_scale_min_k4(q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -167,6 +174,93 @@ def dequantize_q4_k(raw: bytes, shape: tuple[int, int]) -> np.ndarray:
     real_scale = d[:, None] * scales
     real_min = dmin[:, None] * mins
     values = real_scale[:, :, None] * codes - real_min[:, :, None]
+    return values.reshape(rows, cols)
+
+
+def dequantize_q8_0(raw: bytes, shape: tuple[int, int]) -> np.ndarray:
+    """Mirror of `dequantize_q8_0` in `src/ggml-cuda/dequantize.cuh:110-120`.
+
+    `block_q8_0` is `ggml_half d; int8_t qs[32]` (`src/ggml-common.h:255-260`), 34 bytes per
+    32 values = 8.5 bpw. The reader there is `v = qs * d` with **no** `-128` offset: `qs` is
+    declared `int8_t`, so the stored code is already signed. That is the one convention that
+    is easy to get backwards and cheap to check - taking the bytes as unsigned and subtracting
+    128 changes the reconstruction by a full scale step everywhere, which lands at relative L1
+    ~1.15 against the source rather than ~0.01.
+
+    It lives here because the byte census for the q6_K -> q4_K lever has to price q8_0 too
+    (3.43 GiB of it), and the third quality tier is `q8_0 -> q6_K`.
+    """
+    rows, cols = shape
+    if cols % Q8_0_BLOCK_VALUES:
+        raise ValueError(f"K must be a multiple of {Q8_0_BLOCK_VALUES}, got {cols}")
+    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, Q8_0_BLOCK_BYTES)
+    if blocks.shape[0] * Q8_0_BLOCK_VALUES != rows * cols:
+        raise ValueError(f"{len(raw)} bytes cannot hold {shape} as q8_0 blocks")
+    d = np.ascontiguousarray(blocks[:, 0:2]).view(np.float16).astype(np.float32)[:, 0]
+    codes = np.ascontiguousarray(blocks[:, 2:34]).view(np.int8).astype(np.float32)
+    return (d[:, None] * codes).reshape(rows, cols)
+
+
+def dequantize_q6_k(raw: bytes, shape: tuple[int, int]) -> np.ndarray:
+    """Mirror of `dequantize_q6_K` in `src/ggml-cuda/dequantize.cuh:246-266`.
+
+    `block_q6_K` is `ql[128]`, `qh[64]`, `scales[16]`, `d` (`src/ggml-common.h:378-384`),
+    210 bytes per 256 values = 6.5625 bpw. Reconstruction is
+    `y = d * scale[j] * (code - 32)` with a 6-bit code built from a low nibble in `ql` and two
+    high bits in `qh`; the kernel's thread layout says how the three arrays interleave, and it
+    is *not* the order the struct fields are declared in:
+
+        value v = 128*ip + il + 32*sub      (ip in 0..1, il in 0..31, sub in 0..3)
+        ql byte = 64*ip + il + 32*(sub & 1), low nibble if sub < 2 else high nibble
+        qh byte = 32*ip + il,               bits 2*sub..2*sub+1 are the top two code bits
+        scale   = scales[v // 16]           (int8, whole byte)
+
+    The scale index is the value index divided by 16, which is what the kernel's odd-looking
+    `is = 8*ip + il/16` followed by `sc[0], sc[2], sc[4], sc[6]` adds up to - the kernel walks
+    values 128*ip+il, +32, +64, +96 while the writer stores the 16 sub-block scales in value
+    order (`quantize_row_q6_K_ref` in `ggml/src/ggml-quants.c:1913`). Pairing them any other
+    way is silent and expensive: `2*(sub & 1)` instead of `2*sub` permutes the scales between
+    the four 32-value quarters and lands at relative L1 1.34 against the source weight, i.e.
+    the same magnitude as an unrelated tensor.
+    `scales` is signed and used as stored: `y` multiplies it directly, with no `& 63` (the 6-bit
+    range is a property of the other K-quants, not of q6_K - `quantize_row_q6_K_ref` writes
+    `MIN(127, nearest_int(iscale * scale))` into an int8, and both `d` and the scales can be
+    negative because `iscale = -128/max_scale`). Reading it unsigned, or pairing nibbles with
+    the wrong sub-block, both land at relative L1 ~1.4 against the source weight the tensor
+    came from - which is exactly the check
+    `profiles/bench/t10-plan-20261127/validate_q4k.py` runs on the production artifact.
+
+    This is the input side of the `q6_K -> q4_K` lever: 6.04 GiB of the artifact is q6_K, and
+    the tier-1 damage is measured by quantizing what this returns.
+    """
+    rows, cols = shape
+    if cols % Q6_K_BLOCK_VALUES:
+        raise ValueError(f"K must be a multiple of {Q6_K_BLOCK_VALUES}, got {cols}")
+    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, Q6_K_BLOCK_BYTES)
+    if blocks.shape[0] * Q6_K_BLOCK_VALUES != rows * cols:
+        raise ValueError(f"{len(raw)} bytes cannot hold {shape} as q6_K blocks")
+
+    ql = np.ascontiguousarray(blocks[:, 0:128])
+    qh = np.ascontiguousarray(blocks[:, 128:192])
+    scales = np.ascontiguousarray(blocks[:, 192:208]).view(np.int8).astype(np.float32)
+    d = np.ascontiguousarray(blocks[:, 208:210]).view(np.float16).astype(np.float32)[:, 0]
+
+    # (ip, il, sub) -> value position, and the byte/nibble each of the three arrays comes from.
+    # Kept in uint8 until the last multiply: a (349k x 256) float32 temporary is 358 MB, and
+    # this ran on a 46 GB box already holding the engine, so widening early is what OOMed.
+    ip = np.repeat(np.arange(2, dtype=np.int64), 128)  # per value, aligned with pos below
+    pos = np.arange(256, dtype=np.int64)
+    # `sub` is the 32-value quarter *within its own 128-value half* - the kernel restarts it
+    # at 0 for the second half (`y = yy + 128*ip + il`), so using pos//32 would run it to 7
+    # and shift qh by up to 14 bits, which silently zeroes the top code bits of every value
+    # from 128 on: the first half of each block decodes perfectly and the second half is noise.
+    il, sub = pos % 32, (pos % 128) // 32
+    nibble_source = ql[:, 64 * ip + il + 32 * (sub & 1)]
+    nibble = np.where(sub < 2, nibble_source, nibble_source >> 4) & 0x0F
+    high = (qh[:, 32 * ip + il] >> (2 * sub)) & 0x03
+    scale = scales[:, pos // 16]
+    codes = nibble | (high << 4)
+    values = d[:, None] * scale * (codes.astype(np.float32) - 32.0)
     return values.reshape(rows, cols)
 
 
