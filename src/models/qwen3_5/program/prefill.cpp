@@ -1872,10 +1872,20 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
     if (staged.vision) { return refuse("vision"); }
     if (staged.prompt.has_media()) { return refuse("media"); }
     if (sequence.rope_delta != 0) { return refuse("rope_delta"); }
-    // A unit is one lane's remaining prompt, capped at what one pass can carry: a chunk, or two chunks
-    // when the probe widened the pass (execution/text.h, Program::prefill_batch_capacity).
-    if (remaining > (staged_batches ? 2U * prefill_chunk : prefill_chunk)) {
-        return refuse("remaining_gt_chunk");
+    // A unit is one lane's remaining prompt, capped at what one pass can carry here: a chunk, or two
+    // chunks where a wide pass fits the plan (execution/text.h, shared_pass_chunks - the probe, a dealt
+    // model, and a prompt exchange cut into pieces). The same answer sizes the boundary links and the
+    // arena, and the engine folds units up to it, so the subtraction that adds a further lane's unit
+    // cannot underflow.
+    const std::uint32_t pass_columns =
+        static_cast<std::uint32_t>(
+            execution::shared_pass_chunks(parameters.text.tensor_parallel(), device.device)) *
+        prefill_chunk;
+    if (remaining > pass_columns) {
+        return refuse_detail("remaining_gt_chunk", "lane " + std::to_string(lane) + " has " +
+                                                       std::to_string(remaining) +
+                                                       " prompt tokens left; one pass carries " +
+                                                       std::to_string(pass_columns));
     }
     if (remaining == 0 && !branched) { return refuse("empty_chunk"); }
     if (captures_left != 0 && !frontier_capture_only) {
@@ -1916,7 +1926,11 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
             const auto rewrite_split =
                 std::upper_bound(rewrite_frontiers.begin(), rewrite_frontiers.end(), staged.cursor);
             if (rewrite_split != rewrite_frontiers.end() && *rewrite_split < staged.prompt_tokens) {
-                return refuse("rewrite_frontier");
+                return refuse_detail("rewrite_frontier",
+                             "lane " + std::to_string(lane) + " has a state rewrite frontier at " +
+                                 std::to_string(*rewrite_split) + " tokens into a " +
+                                 std::to_string(staged.prompt_tokens) + " token prompt, cursor " +
+                                 std::to_string(staged.cursor));
             }
         }
     }
@@ -1927,7 +1941,7 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
         for (std::size_t branch = staged.next_branch; branch < request.branches->size(); ++branch) {
             const auto length =
                 static_cast<std::uint32_t>((*request.branches)[branch].tokens.size());
-            if (length > prefill_chunk - unit.tokens ||
+            if (length > pass_columns - unit.tokens ||
                 unit.segments == execution::kMaximumPrefillSegments) {
                 break;
             }
@@ -1962,11 +1976,18 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
         segments += unit->segments;
     }
     // The columns one batched pass may carry, the same bound TextContext::prefill_final_batch checks
-    // and the same width prefill_hidden was allocated for (planning/startup.cpp): a chunk, or two chunks
-    // under the shared-prefill probe.
-    if (columns > (execution::prefill_batch_probe_enabled() ? 2U * prefill_chunk : prefill_chunk) ||
-        segments > execution::kMaximumPrefillSegments) {
-        throw std::logic_error("batched prefill exceeds one prefill chunk");
+    // and the same width prefill_hidden and the boundary links were planned for. Crossing it takes the
+    // worker with it, so the message names the widths rather than the shape.
+    const std::uint32_t pass_columns =
+        static_cast<std::uint32_t>(
+            execution::shared_pass_chunks(parameters.text.tensor_parallel(), device.device)) *
+        prefill_chunk;
+    if (columns > pass_columns || segments > execution::kMaximumPrefillSegments) {
+        throw std::logic_error("batched prefill exceeds what one pass carries: " +
+                               std::to_string(columns) + " columns against " +
+                               std::to_string(pass_columns) + ", prefill chunk " +
+                               std::to_string(prefill_chunk) + ", " +
+                               std::to_string(lanes.size()) + " lanes");
     }
     const auto started = Clock::now();
     try {
