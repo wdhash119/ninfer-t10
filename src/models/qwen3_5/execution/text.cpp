@@ -2589,7 +2589,7 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
     // destination slot) would leave the next piece with nothing to continue from, and a segment
     // that is not a contiguous run of the pass's columns has no view of a piece at all. The pass
     // keeps its own bindings for the layers in between.
-    const bool segments_slicable =
+    const bool segments_sliceable =
         prefill_batch_probe_enabled() && !active_segments_.empty() && active_sequence_batch_ == 0 &&
         std::all_of(active_segments_.begin(), active_segments_.end(),
                     [](const SegmentBinding& segment) {
@@ -2597,7 +2597,7 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
                     });
     if (prompt_pieces_enabled && ph == Phase::Prefill && !Tap::enabled && dense && !positions &&
         steering_ == nullptr &&
-        (active_segments_.empty() || segments_slicable) && active_sequence_batch_ == 0 &&
+        (active_segments_.empty() || segments_sliceable) && active_sequence_batch_ == 0 &&
         active_causal_attention_envelope_ != nullptr && current[0] != nullptr &&
         current[0]->numel() == T && current[1] != nullptr && current[1]->numel() == T &&
         current[3] == nullptr && T >= 2 * kTensorParallelPieceColumns) {
