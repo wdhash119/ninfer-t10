@@ -3276,7 +3276,13 @@ PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegme
         host.top_ids == nullptr || host.top_values == nullptr || host.readout == nullptr) {
         throw std::invalid_argument("batched prefill needs one to 64 segments and host outputs");
     }
-    if (prefill_hidden_.data == nullptr || mtp_enabled() || parameters_.text.split_execution()) {
+    // The batched pass has only ever run on a model that lives on one device: a dealt model needs
+    // every layer to reach all ranks, which the pass gets for free through run_layers, but no run has
+    // confirmed it. NINFER_PREFILL_BATCH_STAGED=1 lets the probe find out; the drafter term stays, as
+    // a batched step carries no drafter work.
+    const bool staged_batches = std::getenv("NINFER_PREFILL_BATCH_STAGED") != nullptr;
+    if (prefill_hidden_.data == nullptr || mtp_enabled() ||
+        (parameters_.text.split_execution() && !staged_batches)) {
         throw std::logic_error(
             "batched prefill runs without drafter work or stages and needs prefill hidden");
     }

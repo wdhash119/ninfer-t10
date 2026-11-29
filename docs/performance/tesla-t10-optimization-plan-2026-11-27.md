@@ -1199,3 +1199,48 @@ prefill batch | shared pass off
 **开关与判据留在代码里**（默认全关，行为与推广版一致）：`NINFER_PREFILL_BATCH_STAGED=1` 放行 stage 路线，
 `NINFER_PREFILL_BATCH_WHY=1` 打印首个拒绝原因。启动自述改名为 `prefill batch | one-pass route on|off`，
 注释写明它只是路线测试，报价由 `prefill_batch_unit` 决定。
+
+**变更 32 — 折叠第一次真跑通，而且输出逐字相同；主门槛改判为 unit 容量（2026-11-29 18:4x–19:0x）**
+
+真正的边界在执行层，不在守卫：`TextContext::prefill_final_batch` 开头就写着
+（`execution/text.cpp:3279`）
+
+```cpp
+if (prefill_hidden_.data == nullptr || mtp_enabled() || parameters_.text.split_execution()) {
+    throw std::logic_error("batched prefill runs without drafter work or stages and needs prefill hidden");
+}
+```
+
+先按变更 31 把 capture/MTP 都排除掉（`--no-prefix-reuse` + `--spec none` + 放行 stage），错开起跑让 B 落在
+A 的第二段里：折叠**真的发生了**，同时这条断言当场把请求打成 500，于是把 `split_execution()` 那一项挂到同一
+个探针开关后面（`NINFER_PREFILL_BATCH_STAGED`，默认关），再测。
+
+**结果：分片模型上的共享 prefill pass 能跑，且正确。**
+
+- 计数器：三轮全部 `shared_prefill_passes: 1`、`shared_prefill_requests: 2`（A 8312 tok / B 1676 tok，
+  `--prefill-chunk 4096`，B 在 A 的 3.6 / 4.4 / 5.2 s 起跑三种错开都命中）。
+- 正确性：同 seed 同 prompt，off 臂与 on 臂各三轮，输出 sha **六次全等**（`1b6453892473`，答案 `4`）。
+  折叠没有把两段的列搅混。
+- 收益（只有 wall 可比：折叠时两 lane 的 `prompt_ms` 都计入整趟 pass）：
+
+  | 指标 | fold off | fold on | 变化 |
+  |---|---|---|---|
+  | 一对请求 elapsed | 8.23 / 8.18 / 8.17 s | 8.03 / 7.99 / 7.99 s | **+2.5%** |
+  | 晚到者 B wall（≈TTFT） | 3.83 / 4.57 / 2.97 s | 3.63 / 4.39 / 2.78 s | **+5%** |
+  | 已在跑的 A wall | 7.16 s | 8.03 s | **−12%**（A 在等合并 pass） |
+
+**为什么离 block AA 的 2× 还远**：这次只有 A 的**最后一段**与 B 的一段折在一起（4 个 chunk 里折了 1 个）。
+折叠的结构是**帮晚到的那条 lane，让已在跑的那条稍等**——晚到者省一整趟，已在跑的那条要多付一点合并列。
+所以 2× 需要**大多数 chunk 都能成对**，也就是 `prefill_batch_capacity()` 从"一个 chunk 的总 token"放宽成
+"N 个 chunk"（`program.cpp:471`），连带 `prefill.cpp` 的 `remaining > prefill_chunk` 守卫与
+`prefill_hidden`（hidden × chunk）的尺寸。
+
+**P2-5 门槛重排**（变更前先后的更正）：
+1. **主门槛：unit 容量 = 一个 chunk**（本轮实测：只有末段窗口能折，收益 +2.5%/+5% 而非 2×）。
+2. 生产配置下仍必须先解决 `captures_pending`（每个新 prompt 末端一个 capture）与 `initial_mtp_extent`
+   （MTP 开着时同样拒绝）——本轮把两者都关掉才看到折叠。
+3. ~~执行层不支持分片模型~~ **已排除**：`run_layers` 的 TP 路线在 batch 前向里工作正常，`PrefillSegment` 的
+   列打包方式与单 lane 一个 chunk 同类。
+
+探针留在代码里，默认全关：`NINFER_PREFILL_BATCH_STAGED=1` 同时放行 `prefill_batch_unit` 的 stage 报价与
+`prefill_final_batch` 的分片断言；`NINFER_PREFILL_BATCH_WHY=1` 打印首个拒绝原因。

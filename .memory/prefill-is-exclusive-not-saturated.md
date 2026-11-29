@@ -37,13 +37,31 @@ lets a TP-dealt model offer units at all (a batch card that never calls `set_sta
 MTP (`drafter_frontier`) and the chat-template `rewrite_frontier` are checked *after* `captures_pending` and
 never became the first refusal in any arm.
 
-**So P2-5 is two changes, not one:** (a) a batched prefill step must be able to publish its lanes'
-captures (the capture is what gives production its 87.3% prefix hit rate, so it cannot just be dropped -
-see [[prefill-reuse-depth-dominates-ttft]]); and (b) the overlap window must be made real - either stage
-the second request before the first lane reaches its last chunk, or allow a unit longer than one chunk
-(`prefill_batch_capacity()` equals exactly one chunk and `remaining > prefill_chunk` therefore refuses every
-middle chunk of a long prompt). Activation memory for two chunks (4096 × hidden 5120) and attention over
-two key lengths in one forward stay the known engineering risks.
+**The fold works on a dealt model, and it is correct (measured 2026-11-29).** With prefix reuse and MTP
+off and `NINFER_PREFILL_BATCH_STAGED=1`, staggering B into A's second chunk produced
+`shared_prefill_passes: 1 / shared_prefill_requests: 2` in every round, and the generated text was
+byte-identical to the unfolded runs (same sha across six runs). The execution-layer precondition
+(`execution/text.cpp:3279`: `prefill_hidden_.data == nullptr || mtp_enabled() ||
+parameters_.text.split_execution()`) is therefore about *never having been run*, not about a layout
+conflict: `prefill_final_batch` packs all segments into one column buffer of at most `prefill_chunk_`
+columns, and `run_layers` routes it through `run_tensor_parallel` like any other pass.
+
+**The prize is limited by unit capacity, not by the capture work.** Only A's *last* chunk could fold (one
+of four chunks), and the fold's shape is: the late lane saves a whole pass, the lane already running waits
+for the combined pass. Measured: pair elapsed +2.5% (8.20 → 8.00 s), the late lane's wall/TTFT +5%, the
+running lane −12%. The ~2× from block AA needs *most* chunks paired, i.e.
+`prefill_batch_capacity()` (currently exactly one chunk's tokens, `program.cpp:471`) widened to N chunks,
+with `remaining > prefill_chunk` in `prefill.cpp` and the `prefill_hidden` buffer (hidden × chunk) widened
+with it.
+
+**Still required before production's own configuration can fold at all:** `captures_pending` (one capture
+two tokens before every fresh prompt's end — see above, no knob removes it) and, with MTP on,
+`initial_mtp_extent`. Both were switched off to observe the fold; with reuse on and MTP on, those two are
+what refuse.
+
+**Switches left in the tree, all default off:** `NINFER_PREFILL_BATCH_STAGED=1` allows both the unit offer
+and the batched pass's split-execution precondition; `NINFER_PREFILL_BATCH_WHY=1` prints the first refusal
+reason per reason string. Startup prints `prefill batch | one-pass route on|off` (route test only).
 
 **Startup readout:** the log prints `prefill batch | one-pass route on|off` (`src/serve/operational_log.cpp`,
 from `GenerationService::batches_prefill()` → `Engine::runs_branches()` → `Program::runs_branched_reads()`).
