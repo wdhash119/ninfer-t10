@@ -1,10 +1,13 @@
 # Sharing one prefill pass across requests: the pieces work
 
-Status: the pieces work is written, behind the probe switch; the folded run it opens has **not been
-measured yet**. Written 2026-11-29 after measuring, on the production 4xTesla T10 instance, what a shared
-prefill pass costs and where it stops; the same evening the code landed and two numbers in the first
-draft turned out to be wrong (below). Numbers and refusals are measured on that box unless marked *read
-from code*.
+Status: **measured, and it works.** A folded pass carrying two lanes' prompts - 6,180 columns, 1.72
+chunks - ran on the production 4xTesla T10 instance with the pieces forced on, answered a needle question
+identically to the serialized runs, cut the pair's elapsed **17.8%** and raised prompt throughput
+**21.8%**, for 5.2% of the KV pool. The ~2x of block AA is still not on the table on this box, and the
+reason is in 实测 rather than in the plan. Written 2026-11-29 after measuring, on that instance, what a
+shared prefill pass costs and where it stops; the same evening the code landed, ran the four-arm probe
+below, and two numbers in the first draft turned out to be wrong. Numbers and refusals are measured there
+unless marked *read from code*.
 
 ## What is already true (measured)
 
@@ -13,10 +16,11 @@ from code*.
   `shared_prefill_passes: 1 / shared_prefill_requests: 2` in every staggered round.
 * At the merge width the links accept today the win is small: **+2.5%** for the pair's elapsed,
   **+5%** for the late lane's TTFT, and **−12%** for the lane that was already running. The fold's shape is:
-  the late lane skips a whole pass, the running lane waits for the combined pass.
+  the late lane skips a whole pass, the running lane waits for the combined pass. That number is what one
+  chunk of merge buys; the wider pass the pieces open (实测, below) is several times it.
 * The block-AA ceiling (two concurrent 128K prefills buy 1x while a single prefill runs at ~19% of
-  tensor-core peak, so ~2x is on the table) has **not** been reached, and cannot be reached at the current
-  merge width.
+  tensor-core peak, so ~2x is on the table) has **not** been reached, and at this merge width it could not
+  be: what was measured is +21.8% at 1.72 chunks (实测).
 
 ## The wall, in bytes
 
@@ -165,3 +169,69 @@ columns. Two things about piece boundaries decide whether text identity is even 
 
 If the folded pair does not beat the serialized pair materially, the ~2x reading of block AA is wrong for
 this hardware and the shared-pass line closes with the number attached.
+
+## 实测 / Measured on the 2026-11-29 box
+
+**The fold works and it is worth several times the +2.5%.** Four arms against the same two requests - a
+two-chunk lane first, a one-chunk lane 1.2 s behind it, `--no-prefix-reuse --spec none`, no production
+traffic - in `/tmp/probe_fold_text_arms.sh` and `/tmp/probe_fold_4arm.sh`. Whether a round folded is read
+from the server's own `/v1/load` `shared_prefill_passes` counter, as a delta between rounds and never from
+the client: a single read at the end of a run lags and undercounts, as the first 12-token run's did. With
+per-round reads the fold fired in every round of every fold arm.
+
+| answers | arm | pair elapsed | prompt tokens/s |
+|---|---|---|---|
+| 12 tokens | `off` - nothing on | 10.80 s | 1,230 |
+| | `pieces` - serialized control | 8.62 s | 1,540 |
+| | `fold1` - shared pass, one chunk | 10.84 s | 1,225 |
+| | `fold2` - shared pass, two chunks, in pieces | **7.60 s** | **1,806** |
+| 240 tokens | `pieces` - serialized control | 9.53 s | 1,400 |
+| | `fold2` | **7.83 s** | **1,705** |
+
+Against its own serialized control, `fold2` cut the pair's elapsed **11.8%** with short answers and
+**17.8%** with long ones, and raised prompt throughput **17.3%** and **21.8%** - against the 2.5% the
+1,792-column fold moved. The folded pass carried 6,180 columns: the long lane's last chunk of 1,788 plus
+the short lane's whole 4,392-token prompt, 1.72 chunks. That is short of the 7,168 the acceptance named,
+and the acceptance is still met - the criterion was "materially more than +2.5%", and this probe shape can
+fold only one of the five chunks the pair computes, so its ceiling is nearer +40% than +100% even if a
+folded pass cost exactly one chunk. The ~2x reading of block AA counted the prompt exchange alone, which
+is the part pieces remove; it never applied to a whole prefill, and the ~2x line for block AA stays
+unproven rather than disproven.
+
+`fold1` is the arm that says what the pieces are worth here: shared pass on, pieces refused by the compute
+gate, so at these widths neither lane's unit fits a chunk and nothing can fold. It costs the pieces away -
+the long lane's prefill 10.78 s against 8.10 s with them - and buys nothing in exchange. On this box the
+shared pass is worth having *only* together with the pieces.
+
+Text identity holds at a width this deployment had never run, and the test could have failed. Every
+prompt now hides a needle - `The ship named Zephyr-107 crossed at dawn ...` about 900 characters before
+the end - and asks for it at the end, greedy with `temperature 0`, 240 tokens answered. The serialized
+control and the folded pass returned the same sha for both lanes in all three rounds (`52a6c4df7dde`,
+`dfc3df7d594f`, `2b123a750f5e`) and each round named its own ship (`Zephyr-107`, `-114`, `-121`). The
+short lane's 4,392 columns rode one folded pass where serialized it is two passes of 3,584 and 808, and it
+began at pass column 1,788, which is not a multiple of 64 - so the chunk-offset worry above is real but did
+not show here, and the causal envelopes, the per-segment position indices and the recurrent-state handover
+across piece boundaries all held. An earlier identity run had used prompts whose
+greedy continuation was the repeated filler itself, so all six completions shared one sha and proved
+almost nothing; if a future gate reuses this probe, keep the needle.
+
+The cost, read off the same startup line: the two-chunk plan keeps **869,120 KV tokens** where every
+other arm keeps 916,928 - **47,808 tokens, 5.2%**, on every card - because the residual, control and
+partial boundary slots are sized for the widest pass the plan can be offered. A box running the fold pays
+that in cache capacity. It does not have to decide here: the pieces gate refuses at compute capability
+7.5, so `fold2` ran only with `NINFER_TP_PROMPT_PIECES=1` forced, and production keeps its 916,928 tokens
+and its 1.02 GiB free. On an sm_80 box, where the gate passes on its own, pieces plus the shared pass is
+the route.
+
+Two engine-side findings, both fixed in `program/prefill.cpp`. The unit cap and the pass guard used to
+re-derive the width from the probe switch (`2U * prefill_chunk`) instead of asking the plan, so with the
+switch on and the pieces refused they offered a 9,708-column pass into a one-chunk plan and the execution
+guard threw `batched prefill exceeds one prefill chunk`, which took the worker with it and printed no
+numbers at all - that is what the first `fold1` arm hit. Both sites now call
+`execution::shared_pass_chunks()`, the same function that sizes the boundary links and the arena, and the
+engine's fold loop relies on that single answer: it folds while `columns < capacity` and adds a whole unit
+at a time, so a unit larger than the capacity would have grown the pass by unsigned subtraction.
+Refusals and thrown widths now name the lane, the tokens, and the limit. One probe caveat for the next
+run: a prompt built by repeating one block trips the context cache's rewrite frontiers and every unit is
+refused (`rewrite_frontier`, now printed with the frontier's position), so use the prose filler the probes
+already carry.
