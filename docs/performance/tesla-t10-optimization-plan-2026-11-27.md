@@ -930,19 +930,37 @@ prompt ≥20K 的 471 条请求：prompt 共 33.23M tok，其中真算 4.31M（1
 却只复用了开头 16–32K。全局那 83.6 min prefill 里，浪费集中在 `private_long_anchor` 与
 `shared_stable_prefix` 两条（合 58 条请求，中位实算 37.7% / 56.1%）。
 
-机制边界要写清：复用粒度是 16,384 的整数倍（16,384 的 1/2/3/10 倍），而 hybrid 树本身是 64-token 块
-粒度 —— 所以这个量化来自客户端 cache marker（`translate.cpp:418` 把请求里的 marker 变成
-`PrivateLongAnchor`）或快照梯级，不是块大小。**legacy 的 anchor 旋钮在生产不可用**：hybrid 模式对
-`--auto-long-anchors`、`--long-anchor-spacing`、`--max-long-anchors-per-continuation` 直接
-`throw`（`model_instance.cpp:355-369`，`hybrid-prefix-cache-spec.md` §1393-1394）。所以杠杆在 hybrid
-侧的快照梯级/驻留（`hybrid.device_snapshot_slots = 并发+2`、`max_new_taps`、Host tier），要按规范读
-§7.4 tap 发布与 §9.3 驻留才能定改哪。
+机制边界要写清（这一段是从线上 `server_start` 事件的 `engine.context_cache` 回显里读的实际值，不是猜的，
+也是本条唯一可信的机制根据）：
+
+```
+mode = legacy            automatic_long_anchors = False   endpoint_anchors = True
+max_long_anchors_per_continuation = 2     branch_anchors = False
+progress_anchor_tokens = 16384            long_anchor_min_spacing_tokens = 1024
+max_private_continuations = 16  max_shared_prefixes = 8  device_state_slots = 8
+```
+
+于是两个观察都对上了：**16,384 的量化就是 `progress_anchor_tokens = 16384`**（长 prefill 每 16,384 token 落
+一个进度 anchor，所以深分叉的复用只能是它的整数倍）；**卡住深复用的是 `max_long_anchors_per_continuation
+= 2`** —— 一个 165K 的长会话只留两个长 anchor，分叉点一旦落在留下的 anchor 之下，就要从那里重算 130K+。
+
+> **纠正本条初稿**：我先前根据 `hybrid-prefix-cache-spec.md` 推断生产跑 hybrid，并说
+> `--auto-long-anchors`/`--long-anchor-spacing`/`--max-long-anchors-per-continuation` 会被 `throw`。
+> 那个推断错了：线上实例跑的是 **legacy** 目录缓存（`mode = legacy`，启动自述
+> `private 16 | shared 8 | anchors 2`），这三个旋钮不但可用，而且正是本条的杠杆面。hybrid 侧的
+> `--cache-tap-ladder`、`--cache-taps-per-request` 在这里反而不相干。教训：模式这种事要去读线上
+> `server_start` 的回显，文档里的"the default"指的是 CLI 开关的默认，不等于这个部署的实际值。
+
+**可试的旋钮（都是 flag，零代码）**：`--max-long-anchors-per-continuation` 2 → 8/12（留下长会话每轮末尾的
+anchor，深分叉才能复用到最近的一个）；`--branch-anchors`（分叉分支各留 anchor，深改历史就是一条分支）；
+`--progress-anchor-tokens` 16384 → 4096（把浪费粒度从 16K 削到 4K，但上面看到的浪费是 130K 量级，估计不是
+主因）。代价都一样：每留一个 anchor 就钉住它路径上的 KV 页，挤压 decode 的 KV 余量（这正是 ngram 那次
+KV 容量 −22% 换吞吐的同一种交易），所以必须同时看 C8 轮频与 KV 容量。
 
 **为什么值得读**：这不是吞吐的微秒级优化，而是 83.6 min prefill 里能整段砍掉的重复功，以及那批用户
 200 s → 9 s 的 TTFT。顺带纠正一个直觉：`engine_timing.queue_wait_seconds` 实测 p50 0.015 s、p90 0.1 s、
 p99 8.0 s、max 39.7 s（n=711）——**TTFT 里没有排队什么事**，就是 prefill 本身在算。所以砍掉重复 prefill
 就是直接砍 TTFT，不用经过队列这一层。
 
-**未证的部分**（别当结论）：anchor 深度浅究竟是快照被驱逐、梯级只到 16K、还是客户端 marker 本来就只
-埋在那里。上面 11 条里 99% 与 10% 交替出现（99% 之后又掉回 10%），这偏向"留不住"而不是"逐轮累积"，
-但 n=11 且没有驻留计数，必须补测。
+**未证的部分**（别当结论）：anchor 留不住是 cap=2 的直接后果还是驱逐，得用受控重放才知道。上面 11 条里
+99% 与 10% 交替出现（99% 之后又掉回 10%），这偏向"留不住"而不是"逐轮累积"，但 n=11 且没有驻留计数。

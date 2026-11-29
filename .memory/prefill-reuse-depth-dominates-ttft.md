@@ -29,15 +29,25 @@ is the prefill work itself. Cutting duplicated prefill cuts TTFT directly.
 
 **How to apply:** before touching prefill kernels (`p1-1a-closed-prefill-mmq-local-optimum`,
 `prefill-cublas-needs-row-split` both say the kernel routes are at a local optimum), read the reuse-path
-breakdown out of the request log; that is free and it prices the whole direction. When investigating why
-`private_long_anchor` reuses shallowly, remember the knobs I first reached for are unavailable: Hybrid
-(the alt prefix cache production runs) throws on `--auto-long-anchors`, `--long-anchor-spacing` and
-`--max-long-anchors-per-continuation` (`model_instance.cpp:355-369`,
-`hybrid-prefix-cache-spec.md` 1393-1394) — those are Legacy checkpoint-catalog options. The live surface
-is Hybrid's own: `hybrid.device_snapshot_slots` (default concurrency + 2), `max_new_taps`, the Host tier,
-tap publication (spec §7.4) and snapshot residency (§9.3). The 16,384 quantization is not the 64-token
-tree block size: it comes from client cache markers (`translate.cpp:418` maps a request marker to
-`PrivateLongAnchor`) or from the snapshot ladder.
+breakdown out of the request log; that is free and it prices the whole direction.
+
+The config that explains it is in the log itself — the `server_start` event echoes
+`engine.context_cache`, and for this deployment it reads: `mode = legacy`,
+`automatic_long_anchors = false`, `max_long_anchors_per_continuation = 2`, `branch_anchors = false`,
+`endpoint_anchors = true`, `progress_anchor_tokens = 16384`, `long_anchor_min_spacing_tokens = 1024`,
+`max_private_continuations = 16`, `max_shared_prefixes = 8`. So the 16,384 quantization is
+`progress_anchor_tokens` (long prefills drop a progress anchor every 16,384 tokens), and the thing capping
+reuse depth is `max_long_anchors_per_continuation = 2` — a 165K-token conversation keeps two long anchors,
+so a divergence below them re-prefills 130K+. The candidate levers are one flag each:
+`--max-long-anchors-per-continuation 8..12`, `--branch-anchors`, `--progress-anchor-tokens 4096`. Their
+cost is KV residency (each retained anchor pins the pages on its path), the same trade that made the ngram
+experiment lose 22% of KV capacity — so measure C8 cadence and KV capacity next to reuse.
+
+**Read the live `server_start` echo, not the docs, for cache mode.** I first concluded from
+`hybrid-prefix-cache-spec.md` (which says the hybrid cache is "the default" and rejects the legacy anchor
+options) that this box ran Hybrid and the anchor knobs were unavailable. That was wrong — the deployment
+is Legacy; "the default" there describes a CLI switch, not this instance. The Hybrid knobs
+(`--cache-tap-ladder`, `--cache-taps-per-request`) are irrelevant here.
 
 **Not proven:** whether shallow anchors mean evicted snapshots, a ladder that stops at 16K, or a client
 that only marks there. 99% and 10% alternate for the same prompt (99% then back to 10%), which points at
