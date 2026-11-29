@@ -385,8 +385,15 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                      .backend        = plan.speculative_backend,
                      .causal_scoring = plan.causal_scoring,
                      .logits_dtype = execution::target_logits_dtype(parameters.text.output_head)});
+    // The buffer a prefill pass writes its columns into, sized for the widest pass the scheduler may
+    // fold: one chunk, or two chunks when the shared-prefill probe is on (execution/text.h). Doubling it
+    // costs hidden × chunk × 2 bytes per rank (5120 × 4096 × 2 = 40 MiB here) and changes no layout -
+    // every other writer uses at most a chunk's columns.
+    const std::int32_t prefill_columns = execution::prefill_batch_probe_enabled()
+                                             ? 2 * effective_prefill_chunk
+                                             : effective_prefill_chunk;
     out.prefill_hidden =
-        add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
+        add_tensor(builder, DType::BF16, {dimension(config.hidden_size), prefill_columns},
                    "step prefill hidden");
     if (plan.causal_scoring) {
         const auto tile = static_cast<std::int32_t>(

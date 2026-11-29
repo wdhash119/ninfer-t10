@@ -94,5 +94,24 @@ concurrency points must use the `context` suite, which honours the fixture and s
 measurement into a reuse measurement (a re-sent 164,901-token prompt hits 99% of its prefix and prefills
 in 2.1 s). It now prepends a per-lane session marker when `concurrency > 1`.
 
+**Widening unit capacity to two chunks hits a chain of "one chunk" invariants — the last one is the P2P
+link slot.** Behind the same switch, `prefill_batch_capacity()`, the unit guard and `prefill_hidden` were
+widened, and the pass then refused in this order (each fixed, probe-gated): `prefill_final_batch`'s column
+assertion → `advance_prefill_batch`'s `columns > prefill_chunk` → **`a tensor-parallel pass exceeds its
+links`** (`execution/text.cpp:2423`: `x.bytes() > runtime.forward.front().slot_bytes()`). A single-lane
+4096-column chunk passes on the same links because at T ≥ 768 it streams as pieces
+(`kTensorParallelPieceColumns = 384`); **the batched pass has no pieces**, so one pass presses all its
+columns into one slot. Measured acceptance: 1792 columns fold fine, 4094 columns 500. And capacity alone is
+not a free win: two 8K prompts folded *zero* times at capacity 2 chunks, because tokenized 8312 > 8192
+refuses both lanes — a prompt must land in the `(N-1)·chunk < len ≤ N·chunk` band for an N-chunk unit to
+mean anything.
+
+**Ceiling, measured:** at the merge width the links accept today the win is single-digit (change 32: pair
++2.5%, late lane +5%, running lane −12%). Reaching the ~2× needs three things in three other subsystems:
+pieces in the batched pass (or larger prefill P2P forward slots), per-lane captures inside a batched step
+(no knob removes the capture), and MTP coexistence (`initial_mtp_extent` in the guard, `mtp_enabled()` in
+the pass assertion).
+
 **Related:** [[prefill-reuse-depth-dominates-ttft]], [[p1-1a-closed-prefill-mmq-local-optimum]],
-[[prefill-cublas-needs-row-split]], [[c8-decode-is-gpu-bound-not-launch-bound]]
+[[prefill-cublas-needs-row-split]], [[c8-decode-is-gpu-bound-not-launch-bound]],
+[[tp-exchange-protocol-floor]], [[manual-server-probe-recipe]]

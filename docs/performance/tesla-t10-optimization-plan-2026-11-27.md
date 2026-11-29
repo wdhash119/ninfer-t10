@@ -1244,3 +1244,40 @@ A 的第二段里：折叠**真的发生了**，同时这条断言当场把请�
 
 探针留在代码里，默认全关：`NINFER_PREFILL_BATCH_STAGED=1` 同时放行 `prefill_batch_unit` 的 stage 报价与
 `prefill_final_batch` 的分片断言；`NINFER_PREFILL_BATCH_WHY=1` 打印首个拒绝原因。
+
+**变更 33 — unit 容量放宽到 2 chunk 撞上一串"一个 chunk"不变量，最后一串是 TP 链路 slot（2026-11-29 19:1x–19:3x）**
+
+按变更 32 的结论去试 capacity = 2 chunk（`prefill_batch_capacity()`、unit 守卫、`prefill_hidden` 尺寸三处
+一起放宽，仍在同一开关后面）。结果是一路撞不变量，每撞一个就改一个，顺序记下免得下次重走：
+
+1. `TextContext::prefill_final_batch` 的列数断言 `columns + ids > prefill_chunk_` ⇒ 放宽（已改）。
+2. `ProgramImpl::advance_prefill_batch`：`columns > prefill_chunk` ⇒ `batched prefill exceeds one prefill
+   chunk` ⇒ 放宽（已改）。
+3. 再往下是 **`a tensor-parallel pass exceeds its links`**（`execution/text.cpp:2423`）：
+
+   ```cpp
+   if (control_bytes > runtime.control.front().slot_bytes() ||
+       x.bytes() > runtime.forward.front().slot_bytes() || partial_bytes > exchange.slot_bytes()) {
+       throw std::runtime_error("a tensor-parallel pass exceeds its links");
+   ```
+
+   即 **P2P 链路 forward slot 的字节上限**。单 lane 的 4096 列 chunk 在同一条链路上没事，因为 T ≥ 768 时它会切成
+   pieces 流水（`kTensorParallelPieceColumns = 384`）逐片占链路；**batch 前向没有 pieces**，一趟把全部列压进一个
+   slot 就超。实测边界落在 1792 列（能过）与 4094 列（500）之间。
+
+**这一步顺便把 P2-5 的上限定住了**：今天能折的列数受链路 slot 限制，而在那个宽度上实测收益是个位数
+（变更 32：一对请求 +2.5%、晚到 lane +5%、在跑的 lane −12%）。要达到 block AA 的 ~2×，前置是三件事，
+每件都在别的子系统里：
+
+1. **batch 前向支持 pieces**，或者把 prefill 的 P2P forward slot 按 2 chunk 放大（后者是链路显存的事，
+   见变更 22 的 partials/slot 定价）；
+2. **capture**：legacy cache 每个新 prompt 末端一个 capture，`captures_pending` 会拒（无旋钮可关，变更 31）；
+3. **MTP**：`initial_mtp_extent` / `mtp_enabled()` 两处都拒带 drafter 的 lane。
+
+**没做但已经排除的**：容量本身不是免费午餐 —— 8K/8K 在 capacity 2 chunk 下**一条都没折**（tokenize 后 8312
+> 8192，两条 lane 都被 `remaining_gt_chunk` 拒），两臂数字完全相同。放宽容量还要求 prompt 长度落在
+"(N-1)·chunk < 长度 ≤ N·chunk" 这种带里才有意义。
+
+探针开关仍是同一组，默认全关（线上进程环境里已确认没有任何一个）：`NINFER_PREFILL_BATCH_STAGED=1`
+现在放行四处（unit 报价、batch 前向断言、unit 与 pass 的列数上限、`prefill_hidden` 尺寸），
+`NINFER_PREFILL_BATCH_WHY=1` 打印首个拒绝原因。

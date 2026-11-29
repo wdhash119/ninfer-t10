@@ -118,6 +118,13 @@ struct PrefillSegment {
     std::span<const std::int32_t> readout;
 };
 
+// The shared prefill pass probe (NINFER_PREFILL_BATCH_STAGED=1). One switch opens every place that
+// refuses a shared pass on a model dealt across devices: the batched pass's own precondition, the
+// columns one pass may carry, the unit capacity the scheduler folds against, and the hidden buffer a
+// pass writes. Measured results and what is still missing: 变更 30-32 in
+// docs/performance/tesla-t10-optimization-plan-2026-11-27.md. Default off, which is production.
+[[nodiscard]] bool prefill_batch_probe_enabled() noexcept;
+
 // Host destinations of a batched prefill, one row per segment with output, in segment order: its
 // token, kLogprobTopK logprob ids and values (written when logprobs are armed), and
 // kReadoutLogprobsMaximum readout values, of which a row's first readout.size() are written.

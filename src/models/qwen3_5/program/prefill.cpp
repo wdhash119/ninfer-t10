@@ -1845,7 +1845,7 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
     // dealt across devices is a shape this deployment has never run. It stays behind a probe switch
     // until a run's output text matches the serialized runs (see 变更 30 in
     // docs/performance/tesla-t10-optimization-plan-2026-11-27.md).
-    const bool staged_batches = std::getenv("NINFER_PREFILL_BATCH_STAGED") != nullptr;
+    const bool staged_batches = execution::prefill_batch_probe_enabled();
     if (lane >= max_concurrency) { return refuse("lane"); }
     if (stage_runtime && !staged_batches) { return refuse("stage_runtime"); }
     if (prefill_hidden.data == nullptr) { return refuse("prefill_hidden"); }
@@ -1872,7 +1872,11 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
     if (staged.vision) { return refuse("vision"); }
     if (staged.prompt.has_media()) { return refuse("media"); }
     if (sequence.rope_delta != 0) { return refuse("rope_delta"); }
-    if (remaining > prefill_chunk) { return refuse("remaining_gt_chunk"); }
+    // A unit is one lane's remaining prompt, capped at what one pass can carry: a chunk, or two chunks
+    // when the probe widened the pass (execution/text.h, Program::prefill_batch_capacity).
+    if (remaining > (staged_batches ? 2U * prefill_chunk : prefill_chunk)) {
+        return refuse("remaining_gt_chunk");
+    }
     if (remaining == 0 && !branched) { return refuse("empty_chunk"); }
     if (captures_left != 0 && !frontier_capture_only) {
         const CaptureGroup& next = staged.capture_groups[staged.next_capture];
@@ -1957,7 +1961,11 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
         columns += unit->tokens;
         segments += unit->segments;
     }
-    if (columns > prefill_chunk || segments > execution::kMaximumPrefillSegments) {
+    // The columns one batched pass may carry, the same bound TextContext::prefill_final_batch checks
+    // and the same width prefill_hidden was allocated for (planning/startup.cpp): a chunk, or two chunks
+    // under the shared-prefill probe.
+    if (columns > (execution::prefill_batch_probe_enabled() ? 2U * prefill_chunk : prefill_chunk) ||
+        segments > execution::kMaximumPrefillSegments) {
         throw std::logic_error("batched prefill exceeds one prefill chunk");
     }
     const auto started = Clock::now();

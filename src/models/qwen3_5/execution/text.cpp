@@ -3269,6 +3269,12 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                               .timing           = timing.finish()};
 }
 
+// Reads the probe switch once per process; see prefill_batch_probe_enabled's declaration in text.h.
+bool prefill_batch_probe_enabled() noexcept {
+    static const bool on = std::getenv("NINFER_PREFILL_BATCH_STAGED") != nullptr;
+    return on;
+}
+
 PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegment> segments,
                                                     PrefillBatchHost host) {
     runtime::ExecutionTimingRecorder timing;
@@ -3277,15 +3283,19 @@ PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegme
         throw std::invalid_argument("batched prefill needs one to 64 segments and host outputs");
     }
     // The batched pass has only ever run on a model that lives on one device: a dealt model needs
-    // every layer to reach all ranks, which the pass gets for free through run_layers, but no run has
-    // confirmed it. NINFER_PREFILL_BATCH_STAGED=1 lets the probe find out; the drafter term stays, as
-    // a batched step carries no drafter work.
-    const bool staged_batches = std::getenv("NINFER_PREFILL_BATCH_STAGED") != nullptr;
+    // every layer to reach all ranks, which the pass gets for free through run_layers, but no run had
+    // confirmed it. The probe switch lets it be confirmed (it has: folded and unfolded runs produce
+    // byte-identical text); the drafter term stays, as a batched step carries no drafter work.
     if (prefill_hidden_.data == nullptr || mtp_enabled() ||
-        (parameters_.text.split_execution() && !staged_batches)) {
+        (parameters_.text.split_execution() && !prefill_batch_probe_enabled())) {
         throw std::logic_error(
             "batched prefill runs without drafter work or stages and needs prefill hidden");
     }
+    // A unit is one lane's remaining prompt, which the guard caps at one chunk; with the probe on the
+    // scheduler may fold two lanes whose columns together reach two chunks, and prefill_hidden is sized
+    // for exactly that (planning/startup.cpp).
+    const std::int64_t pass_columns =
+        prefill_batch_probe_enabled() ? 2LL * prefill_chunk_ : static_cast<std::int64_t>(prefill_chunk_);
     cudaStream_t s          = ctx_.stream;
     const auto count        = static_cast<std::int32_t>(segments.size());
     constexpr auto readouts = static_cast<std::int32_t>(ops::kReadoutLogprobsMaximum);
@@ -3312,7 +3322,7 @@ PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegme
             (segment.output == SegmentOutput::None && !segment.readout.empty()) ||
             (segment.state_destination_slot < 0 && segment.output == SegmentOutput::Sample) ||
             frontier > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) ||
-            std::uint64_t(columns) + segment.ids.size() > prefill_chunk_) {
+            std::uint64_t(columns) + segment.ids.size() > static_cast<std::uint64_t>(pass_columns)) {
             throw std::invalid_argument("batched prefill segment is outside the pass");
         }
         const auto length = static_cast<std::int32_t>(segment.ids.size());
