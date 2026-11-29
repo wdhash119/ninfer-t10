@@ -55,6 +55,19 @@ a production stop/start cycle (~10 min). The recipe below is what finally worked
    "14x short, therefore unaffordable" conclusion out of the cut-off digit. The whole line is in the
    instance's log — `grep -o "exceeds its links[^\"]*" /public/llm/ninfer-qwen3.8-27b.log` — and a
    running instance's log path is `/proc/<pid>/fd/1`.
+10. **A fold that fired is a counter difference between rounds, not a counter read at the end.** One read
+    after the last round reported `shared_prefill_passes: 1` for an arm whose three rounds each folded —
+    the counters lag. Snapshot `/v1/load` before and after every round and print the delta beside that
+    round's timings, or the run cannot tell a fold from its absence.
+11. **A text-identity gate needs something only the prompt can answer.** Prompts made of repeated filler
+    invite a continuation of the filler, so every completion in the run shares one sha and the identity
+    check passes whichever way the engine cut the pass. Hide a needle in the prompt — a named ship a few
+    hundred columns before the end — and ask for it at the end, greedy with `temperature 0`. And do not
+    build a probe prompt by repeating *one block*: the context cache finds matches inside it, every unit
+    comes back `rewrite_frontier`, and the fold under test never fires at all.
+12. **A guard that throws takes the worker with it**, and the arm then looks like an empty or slow run
+    rather than a broken one. When an arm returns nothing while the server stayed up, grep its log window
+    for `worker crash` before believing any number from it.
 
 **Related:** [[production-t10-instance-launch]], [[monitor-start-runs-under-sh-dash]],
 [[prefill-is-exclusive-not-saturated]], [[agentic-ab-runner-t10-adaptation]],

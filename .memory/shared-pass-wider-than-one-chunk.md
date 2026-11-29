@@ -1,6 +1,6 @@
 ---
 name: shared-pass-wider-than-one-chunk
-description: A shared prefill pass may carry two chunks only where the prompt exchange is cut into pieces - the pieces keep each layer's workspace inside the one-chunk arena peak - and the real link cost is 36.7 MB plus 73.4 MB per slot, not the 1.2 GB an earlier note claimed
+description: A shared prefill pass may carry two chunks only where the prompt exchange is cut into pieces - measured at +21.8% prompt throughput and text-identical, for 5.2% of the KV pool - and one function must answer the pass width everywhere
 type: fact
 ---
 
@@ -26,14 +26,33 @@ arena per rank. This matters on these cards specifically: they are compute capab
 where pieces were measured to *lose* to a whole-chunk exchange, so production runs with pieces off and
 the fold stays one chunk wide unless `NINFER_TP_PROMPT_PIECES=1` is added to the arm.
 
+**Measured on 2026-11-29, four arms, two lanes (a two-chunk prompt and a one-chunk prompt 1.2 s behind).**
+With both switches the fold fired in every round and the pair's elapsed fell **17.8%** with 240-token
+answers (**11.8%** with 12-token ones), prompt throughput rose **21.8%** (1,400 to 1,705 tok/s) against the
+serialized-with-pieces control, against the +2.5% the one-chunk fold moved. Greedy `temperature 0` answers
+were byte-identical to the control - including a needle named 900 characters before the prompt's end, on
+the lane that started at pass column 1,788, which is not 64-aligned. With the shared pass on and pieces
+refused, nothing folds at these widths and the arm just pays the pieces loss. The two-chunk plan keeps
+869,120 KV tokens where the rest keep 916,928: **47,808 tokens, 5.2% per card**. Read
+[[manual-server-probe-recipe]] for how to tell a fold from a lagging counter.
+
+**One function answers the width, everywhere.** The unit cap, the execution guard, `stage_boundary_columns
+`, the workspace roots and `prefill_batch_capacity` all call `shared_pass_chunks()`. They used to
+re-derive it from the probe switch, and with the switch on and pieces refused they offered a 9,708-column
+pass into a one-chunk plan: the guard threw, the worker died, and the message carried no numbers. The
+engine's fold loop depends on that agreement too - it folds while `columns < capacity` adding whole units,
+so an unit larger than the capacity grows the pass by unsigned subtraction.
+
 **How to apply**:
 * An A/B of the two-chunk fold needs `NINFER_PREFILL_BATCH_STAGED=1 NINFER_TP_PROMPT_PIECES=1`; with
   pieces off the scheduler will not fold past one chunk, which is the arm that measured +2.5%.
 * Price the sizing change from the startup line `capacity | … | free X` of the on arm against the off
   arm's — that is where the doubled slots and the wider roots actually land (KV pages and free bytes).
-* Byte identity between a folded run and the serialized runs holds only for 64-aligned segments: the piece
-  step is a multiple of 64 **pass** columns, while the Gated DeltaNet cuts its 64-token chunks from the
-  start of the call it is given. A 3584 + 3584 pair is aligned; two lanes of odd remainders are not.
+* Byte identity between a folded run and the serialized runs was measured to hold even for a segment
+  starting at a non-multiple of 64 (pass column 1,788), so the alignment rule below is a bound on what may
+  differ, not a cost that was seen: the piece step is a multiple of 64 **pass** columns, while the Gated
+  DeltaNet cuts its 64-token chunks from the start of the call it is given. A 3584 + 3584 pair is aligned;
+  two lanes of odd remainders are not, and may differ in the last bits.
 * The pieces' per-segment views (envelope pushed back per segment, state continued from the segment's own
   destination slot) are refused for a segment whose destination slot is negative (a branch block): its
   state lives in per-layer scratch, so the next piece would have nothing to read.
