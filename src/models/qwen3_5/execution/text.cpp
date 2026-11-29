@@ -48,6 +48,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <initializer_list>
@@ -2422,7 +2423,17 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
     const std::size_t partial_bytes = static_cast<std::size_t>(values) * sizeof(float);
     if (control_bytes > runtime.control.front().slot_bytes() ||
         x.bytes() > runtime.forward.front().slot_bytes() || partial_bytes > exchange.slot_bytes()) {
-        throw std::runtime_error("a tensor-parallel pass exceeds its links");
+        // Which bound was crossed, with the widths involved: a pass that carries more columns than the
+        // links were planned for is a sizing question (planning/startup.cpp stage_boundary_columns),
+        // while a pass whose buffer is wider than its own columns is a slicing question.
+        char detail[256];
+        std::snprintf(detail, sizeof(detail),
+                      "a tensor-parallel pass exceeds its links: x %lld columns %zu bytes, "
+                      "forward slot %zu; control %zu bytes, slot %zu; partial %zu bytes, slot %zu",
+                      static_cast<long long>(x.ne[1]), x.bytes(),
+                      runtime.forward.front().slot_bytes(), control_bytes,
+                      runtime.control.front().slot_bytes(), partial_bytes, exchange.slot_bytes());
+        throw std::runtime_error(detail);
     }
 
     const cudaStream_t entry_stream = ctx_.stream_for_rank(0);

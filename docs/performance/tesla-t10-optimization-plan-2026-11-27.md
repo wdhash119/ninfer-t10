@@ -1281,3 +1281,35 @@ A 的第二段里：折叠**真的发生了**，同时这条断言当场把请�
 探针开关仍是同一组，默认全关（线上进程环境里已确认没有任何一个）：`NINFER_PREFILL_BATCH_STAGED=1`
 现在放行四处（unit 报价、batch 前向断言、unit 与 pass 的列数上限、`prefill_hidden` 尺寸），
 `NINFER_PREFILL_BATCH_WHY=1` 打印首个拒绝原因。
+
+**变更 34 — 链路 slot 的实测数字，以及"放大 slot"这条路被显存算死；顺带纠正：生产的 prefill chunk 实际是 3584（2026-11-29 19:4x）**
+
+把 `a tensor-parallel pass exceeds its links` 的抛出改成带宽度自述（`text.cpp:2423`），一次重启就从 500 里读到：
+
+```
+x 5088 列 = 52,101,120 B   forward slot = 36,700,160 B
+control 40,720 B            control slot = 114,752 B
+partial 104,202,240 B       exchange slot = 7,340,032 B
+```
+
+**纠正一个用了几天的数字**：`effective_prefill_chunk = min(plan.prefill_chunk, plan.capacity)`
+（`planning/startup.cpp:145`），这台盒子上 `plan.capacity = 3584`，所以 **`--prefill-chunk 4096` 实际跑的是
+3584 列一趟**。forward slot 36,700,160 ÷ (5120 × 2 B/列) = **正好 3584 列** —— 链路就是按一个有效 chunk 定的。
+连带否掉一个待做实验：`--prefill-chunk 8192/16384` 都会被同一夹子夹回 3584，**chunk 向上扫描在这台盒子上没有意义**
+（只有向下有意义）。
+
+**"把链路 slot 放大到两个 chunk"这条路当场算死**：
+
+- forward slot 要 ≥ 7168 列 bf16 ⇒ 73.4 MB（现 36.7 MB，翻倍）。每 rank 对 3 条链路、`round_slots = 4`
+  ⇒ 约 +440 MB/rank。
+- fp32 partial 要 ≥ 5088 列 × 5120 × 4 B = 104 MB，而 exchange slot 现在 **7.34 MB** —— 要 **14×**，
+  按 slot 数与链路数摊下来 ≈ +1.2 GB/rank。
+- 这台盒子 KV 之后每卡只剩 1.54 GiB（`capacity` 日志），**买不起**。
+
+⇒ **唯一负担得起的路径是 pieces**：单 lane 的 3584 列 chunk 之所以没事，是因为 T ≥ 768 时 prefill 会切成
+pieces 逐片过链路（`kTensorParallelPieceColumns = 384`，`kPieces = 4`），pieces 不吃显存。batch 前向过不去
+pieces 的门（`text.cpp:2576-2580` 要 `!positions`，piece 的 `envelope`/`behind` 也只描述**一段**连续列），
+所以 P2-5 的实现工作是：**让 pieces 循环接受逐段 positions 与逐段 causal envelope**。这是设计活，不是改断言。
+
+顺带记下探针里看到的折叠实际尺寸：A(10496 tok) 与 B(2784 tok) 折叠出 **5088 列**一趟（3328 的余下部分 2304 + 2784），
+说明引擎在 capacity 7168 下确实会凑两 lane 的列，只是过不了链路。
