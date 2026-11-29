@@ -1,4 +1,7 @@
 #include "runtime/contract/lookup_draft.h"
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
@@ -1794,13 +1797,63 @@ runtime::PrefillStepResult ProgramImpl::complete_prefill_step(
     };
 }
 
-std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t lane) const {
-    if (lane >= max_concurrency || stage_runtime || prefill_hidden.data == nullptr ||
-        !round_host) {
-        return std::nullopt;
+namespace {
+
+// Which refusal kept a lane out of a shared prefill pass, reported once per reason. The pass refuses
+// for many reasons by design - each one names a feature that cannot ride a batched step - so "the
+// requests did not batch" is not a diagnosis and the reason is. NINFER_PREFILL_BATCH_WHY=1 prints it.
+void report_batch_refusal(const char* why) noexcept {
+    static const bool on = std::getenv("NINFER_PREFILL_BATCH_WHY") != nullptr;
+    if (!on) { return; }
+    static const char* seen[32] = {};
+    for (const char* known : seen) {
+        if (known != nullptr && std::string_view(known) == why) { return; }
     }
+    for (const char*& slot : seen) {
+        if (slot == nullptr) {
+            slot = why;
+            break;
+        }
+    }
+    std::fprintf(stderr, "prefill batch unit refused: %s\n", why);
+}
+
+[[nodiscard]] std::optional<PrefillBatchUnit> refuse(const char* why) noexcept {
+    report_batch_refusal(why);
+    return std::nullopt;
+}
+
+// The same refusal with the state that caused it, because "a capture is pending" only becomes a
+// diagnosis when it says which capture: its frontier and which kind (rewrite checkpoint, shared
+// prefix publication, or long anchor) each answer to a different knob.
+[[nodiscard]] std::optional<PrefillBatchUnit> refuse_detail(const char* why,
+                                                            std::string_view detail) noexcept {
+    static thread_local std::string text;
+    text.assign(why);
+    text += " (";
+    text += detail;
+    text += ")";
+    report_batch_refusal(text.c_str());
+    return std::nullopt;
+}
+
+} // namespace
+
+std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t lane) const {
+    // The batch route runs the same tensor-parallel layers as any other pass now that prefill_batch
+    // installs the stage runtime, but pushing two segments of different prompt lengths through a model
+    // dealt across devices is a shape this deployment has never run. It stays behind a probe switch
+    // until a run's output text matches the serialized runs (see 变更 30 in
+    // docs/performance/tesla-t10-optimization-plan-2026-11-27.md).
+    const bool staged_batches = std::getenv("NINFER_PREFILL_BATCH_STAGED") != nullptr;
+    if (lane >= max_concurrency) { return refuse("lane"); }
+    if (stage_runtime && !staged_batches) { return refuse("stage_runtime"); }
+    if (prefill_hidden.data == nullptr) { return refuse("prefill_hidden"); }
+    if (!round_host) { return refuse("round_host"); }
     const RequestControl& request = requests[lane];
-    if (request.lifecycle != Lifecycle::Prefilling || !request.prefill) { return std::nullopt; }
+    if (request.lifecycle != Lifecycle::Prefilling || !request.prefill) {
+        return refuse("lifecycle");
+    }
     const RequestControl::Prefill& staged = *request.prefill;
     const SequenceState& sequence         = active_sequence(lane);
     const bool branched                   = request.branches != nullptr;
@@ -1814,19 +1867,32 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
     // Only a text prompt's last chunk with nothing that splits or extends the pass: no capture,
     // bridge, drafter work or exact tap ahead of the cursor. A grammar's first mask is already in
     // the lane's sampling record (install_sampling), which the pass samples its row with.
-    if (staged.batched || staged.pending_capture_offer != 0 || staged.vision ||
-        staged.prompt.has_media() || sequence.rope_delta != 0 || remaining > prefill_chunk ||
-        (remaining == 0 && !branched) || (captures_left != 0 && !frontier_capture_only) ||
-        staged.initial_mtp_extent != 0) {
-        return std::nullopt;
+    if (staged.batched) { return refuse("already_batched"); }
+    if (staged.pending_capture_offer != 0) { return refuse("pending_capture_offer"); }
+    if (staged.vision) { return refuse("vision"); }
+    if (staged.prompt.has_media()) { return refuse("media"); }
+    if (sequence.rope_delta != 0) { return refuse("rope_delta"); }
+    if (remaining > prefill_chunk) { return refuse("remaining_gt_chunk"); }
+    if (remaining == 0 && !branched) { return refuse("empty_chunk"); }
+    if (captures_left != 0 && !frontier_capture_only) {
+        const CaptureGroup& next = staged.capture_groups[staged.next_capture];
+        char detail[160];
+        std::snprintf(detail, sizeof(detail),
+                      "%zu left; next frontier %u of %u, rewrite=%d shared=%d long_anchor=%d",
+                      captures_left, next.frontier, staged.prompt_tokens,
+                      next.rewrite ? 1 : 0, next.shared ? 1 : 0, next.long_anchor ? 1 : 0);
+        return refuse_detail("captures_pending", detail);
     }
+    if (staged.initial_mtp_extent != 0) { return refuse("initial_mtp_extent"); }
     if (remaining != 0) {
         const bool drafter = !staged.drafter_frontier || staged.cursor < *staged.drafter_frontier;
-        if (drafter && speculative_backend != SpeculativeBackend::None) { return std::nullopt; }
+        if (drafter && speculative_backend != SpeculativeBackend::None) {
+            return refuse("drafter_frontier");
+        }
         if (staged.mtp_bridge != MtpBridgeMode::None &&
             !(staged.mtp_bridge == MtpBridgeMode::BeforeSuffix && staged.drafter_frontier &&
               staged.base >= *staged.drafter_frontier)) {
-            return std::nullopt;
+            return refuse("mtp_bridge");
         }
         const HybridLaneState* hybrid_lane = hybrid_ ? &hybrid_lanes_[lane] : nullptr;
         if (hybrid_lane != nullptr && hybrid_lane->active) {
@@ -1837,7 +1903,7 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
                     if (planned.placement == runtime::prefix_cache::TapPlacement::Exact &&
                         planned.position > staged.cursor &&
                         planned.position < staged.prompt_tokens) {
-                        return std::nullopt;
+                        return refuse("hybrid_exact_tap");
                     }
                 }
             }
@@ -1846,7 +1912,7 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
             const auto rewrite_split =
                 std::upper_bound(rewrite_frontiers.begin(), rewrite_frontiers.end(), staged.cursor);
             if (rewrite_split != rewrite_frontiers.end() && *rewrite_split < staged.prompt_tokens) {
-                return std::nullopt;
+                return refuse("rewrite_frontier");
             }
         }
     }
@@ -1864,7 +1930,7 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
             unit.tokens += length;
             ++unit.segments;
         }
-        if (unit.segments == 0) { return std::nullopt; }
+        if (unit.segments == 0) { return refuse("branch_rows_full"); }
     }
     return unit;
 }
@@ -2007,6 +2073,11 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
                                     pass_segments.front().begin, qwen3_5::PagedKVCacheView{},
                                     &decoder->text_kv, nullptr);
         card.set_expert_runtime(experts.get());
+        // Every other execution site carries the stage runtime here, and run_layers refuses a split
+        // model without it ("a split model needs its stage runtime",
+        // execution/text.cpp:2868) — which is why the shared prefill pass had no route at all on a
+        // model whose layers are dealt across the cards.
+        card.set_stage_runtime(stage_runtime.get());
         card.set_steering(steering.get());
         card.set_rope_yarn(rope_yarn);
         card.set_fast_prefill_kernel(fast_prefill_kernel);

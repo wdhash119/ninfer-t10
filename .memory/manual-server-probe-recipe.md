@@ -28,10 +28,27 @@ a production stop/start cycle (~10 min). The recipe below is what finally worked
 4. **Send a warmup request before timing anything.** The first real request pays CUDA graph capture and
    the route self-test: two 1.5K-token prompts took 4.5 minutes on a cold server and 1.3 s warm.
 5. Read the counters into a **file**, not only stdout: monitor stdout is matched on a sentinel and is not
-   fully retained, so a printed answer can be lost while the run itself succeeded.
+   fully retained, so a printed answer can be lost while the run itself succeeded. Twice today a monitor
+   was dropped at a context-compaction boundary and its whole output with it — so `bash run.sh 2>&1 |
+   tee /tmp/result.txt`, and if a monitor ends suspiciously fast, check `ps` for the run's processes
+   before believing it finished.
 6. Kill the server, wait for GPU memory again, then restore production
    (`setsid nohup bash /public/llm/ninfer-qwen3.8-27b.sh >> .../ninfer-qwen3.8-27b.log &`) and poll
    `/health` to 200 before declaring success.
+7. **A flag the server rejects costs the whole health timeout (240 s), silently.** `--spec none` is
+   incompatible with the launch script's `--mtp-attention-window` (`requires --spec mtp ...`) and
+   `--max-private-continuations 0` is refused because the private-continuation catalog must cover every
+   active request (`--max-concurrency`). Both print either a usage block or
+   `startup failed | starting engine` + the reason. When `/health` never reaches 200, grep the log for
+   `ninfer-serve:` / `startup failed` before waiting; check `build/apps/ninfer-serve --help` for a flag's
+   spelling and companions before launching an arm.
+8. **API details that wasted probes:** the request body's `model` must be the served id (`/v1/models`
+   → `Qwen3.8-27B`) — an unknown model returns **404**, not 400, and looks like a missing route (both
+   `/v1/completions` and `/v1/chat/completions` exist). The load counters are nested: `/v1/load` keeps
+   them under `counters.` (`shared_prefill_passes`, `computed_prefill_tokens`, `reused_prompt_tokens`),
+   and per-request numbers are already in the response: `timings.prompt_ms`,
+   `usage.prompt_tokens_details.cached_tokens`. Poll `/v1/load` **during** a concurrent phase (a
+   between-phases sample cannot show whether two lanes were ever in prefill at once).
 
 **Related:** [[production-t10-instance-launch]], [[monitor-start-runs-under-sh-dash]],
 [[prefill-is-exclusive-not-saturated]], [[agentic-ab-runner-t10-adaptation]]

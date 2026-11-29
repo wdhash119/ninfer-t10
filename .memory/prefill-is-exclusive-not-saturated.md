@@ -17,16 +17,38 @@ Two concurrent prefills buy exactly one prefill's throughput, and four are 6% wo
 serialization. The TTFT ladder (139.5 / 217.2 / 405.1) matches strict serialization
 (140, (140+280)/2, (140+280+420+560)/4), not "overlap with contention".
 
-**Confirmed at runtime, and how to check it in one grep.** The startup log now prints
-`prefill batch | shared pass on|off` (`src/serve/operational_log.cpp`, from
-`GenerationService::batches_prefill()` → `Engine::runs_branches()` → `Program::runs_branched_reads()`,
-which is exactly the first guard of `prefill_batch_unit`). The production instance reads **`shared pass
-off`**, and the failing term is `stage_runtime`: `round_host` is only empty when
-`plan.causal_scoring` (i.e. `purpose == EnginePurpose::CausalScoring`, `planning/startup.cpp:1985`) which a
-generation server is not, and `prefill_hidden` is allocated unconditionally
-(`planning/startup.cpp:388`). `stage_runtime` exists because multi-device loading deals layers into one
-stage per device (`load.cpp:296-377` → `text.rank_count = w.text.stages.stages()` →
-`split_execution() == rank_count > 1`), which is how a 20 GB model fits four 16 GB cards.
+**Why it never shares, measured guard by guard (2026-11-29).** `prefill_batch_unit()` now names its
+refusals (`refuse("...")`); `NINFER_PREFILL_BATCH_WHY=1` prints the first one, `NINFER_PREFILL_BATCH_STAGED=1`
+lets a TP-dealt model offer units at all (a batch card that never calls `set_stage_runtime` makes
+`run_layers` throw "a split model needs its stage runtime", `execution/text.cpp:2868`). On production:
+
+1. Stage route allowed → the only refusal is `captures_pending (1 left; next frontier 1627 of 1628,
+   rewrite=0 shared=0 long_anchor=1)`: every fresh prompt schedules a capture one token before its end.
+2. `--no-endpoint-anchors` → same refusal. `--max-long-anchors-per-continuation 0` → same refusal.
+   `--max-private-continuations 0` → the server will not start (`context cache max_private_continuations
+   must cover every active request`, it must be ≥ `--max-concurrency`). **The prompt-end capture is
+   structural in legacy cache mode; no knob removes it.**
+3. `--no-prefix-reuse` (captures gone, units offered, nothing printed) → `shared_prefill_passes` is *still*
+   0, but the shape changes: each lane's own 1.6K chunk takes its usual ~1.37 s instead of one lane paying
+   2.77 s. The fold needs a second lane already staged when a lane's step is taken; with 1.6K one-chunk
+   prompts that moment never arrives. Admission is not the blocker — `/v1/load` polled during the overlap
+   shows `requests.prefilling` reaching 2.
+
+MTP (`drafter_frontier`) and the chat-template `rewrite_frontier` are checked *after* `captures_pending` and
+never became the first refusal in any arm.
+
+**So P2-5 is two changes, not one:** (a) a batched prefill step must be able to publish its lanes'
+captures (the capture is what gives production its 87.3% prefix hit rate, so it cannot just be dropped -
+see [[prefill-reuse-depth-dominates-ttft]]); and (b) the overlap window must be made real - either stage
+the second request before the first lane reaches its last chunk, or allow a unit longer than one chunk
+(`prefill_batch_capacity()` equals exactly one chunk and `remaining > prefill_chunk` therefore refuses every
+middle chunk of a long prompt). Activation memory for two chunks (4096 × hidden 5120) and attention over
+two key lengths in one forward stay the known engineering risks.
+
+**Startup readout:** the log prints `prefill batch | one-pass route on|off` (`src/serve/operational_log.cpp`,
+from `GenerationService::batches_prefill()` → `Engine::runs_branches()` → `Program::runs_branched_reads()`).
+That line is the *route test* only; whether lanes are actually offered units is decided by
+`prefill_batch_unit`, whose reasons come from `NINFER_PREFILL_BATCH_WHY=1`.
 
 **Why:** it is not a saturated GPU. A single 128K prefill at 933 tok/s is ~50 TFLOP/s aggregate for a 27B
 model, about **19% of 4×T10 FP16 tensor-core peak**, and it is nowhere near the weight-bandwidth wall
@@ -39,12 +61,6 @@ staged_prefills_share)`), i.e. with it on other requests can be admitted while a
 never puts two prefill chunks in one forward. The shared-pass path does exist but only for
 `staged_prefills_share`: every staged prefill has only its last chunk left, and those short tails share
 one pass — which is also why C4 measured 6% worse than perfect serialization (extra admission/handoff).
-
-**So P2-5 is not a new mechanism to invent:** the shared-pass path exists; the work is to widen it from
-"last chunks only" to two full prefill chunks in one unit. Known risks: activation memory for two chunks
-(chunk 4096 × hidden 5120 already dominates — halve each chunk or add memory) and attention over two key
-lengths in one forward (the same shape problem the decode-lane mixed batch already handles in
-`causal_attention_*`).
 
 **How to apply:** any prefill throughput proposal must say which wall it moves. Kernel scheduling (P2-1)
 chases the 80% idle compute and is the hard road (QPN regressed three times). P2-5 (put two requests'

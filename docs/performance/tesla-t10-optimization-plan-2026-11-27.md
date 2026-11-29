@@ -1163,3 +1163,39 @@ prefill batch | shared pass off
 
 **顺带一条给未来会话的捷径**：想知道这台盒子有没有共享 prefill pass，grep 启动日志里的
 `prefill batch |`，不用读代码也不用跑探针。
+
+**变更 31 — "共享 prefill pass"为什么从来不跑：拒绝链逐级实测（2026-11-29 18:0x–18:3x）**
+
+`shared_prefill_passes: 0` 之前只有"大概因为 stage"的猜测。这轮把守卫链改成**每个拒绝分支带原因名**
+（`prefill_batch_unit()` 里 `refuse("...")`，`NINFER_PREFILL_BATCH_WHY=1` 打印一次），并在 batch 的 card 上补
+`card.set_stage_runtime(stage_runtime.get())`——这是其余每个执行点都有的那一行；没有它 `run_layers` 在分片
+模型上直接 `throw "a split model needs its stage runtime"`（`execution/text.cpp:2868`），这正是当年守卫拒绝
+的理由本身。逐级结果：
+
+1. **生产配置 + 放行 stage**：唯一打印是
+   `captures_pending (1 left; next frontier 1627 of 1628, rewrite=0 shared=0 long_anchor=1)`。
+   即每个新 prompt 都在**倒数第一个 token** 处排了一个 `long_anchor` capture。
+2. **再加 `--no-endpoint-anchors`**：同一条、同样的 frontier。**不是 endpoint anchor 排的。**
+3. **再加 `--max-long-anchors-per-continuation 0`**：还是同一条。**也不是 long-anchor 旋钮排的。**
+4. **`--max-private-continuations 0`：服务起不来** —— `context cache max_private_continuations must cover
+   every active request`。私有续写目录不能小于 `--max-concurrency`。⇒ **这个 prompt 末端 capture 在 legacy
+   cache 下是结构性的，没有旋钮能关掉。**
+5. **`--no-prefix-reuse`（capture 没了、unit 被报价、一条拒绝都不打印）**：`shared_prefill_passes` 仍然 0，
+   但两 lane 的并发形态变了：各自 `prompt_ms` ~1370（不再是一个 2770 一个 1330），合计 2745 ≈ 串行合计 2691。
+   说明**折叠还差第二个条件：取某个 lane 那一步时，另一 lane 尚未 staged**（`prefill_lane_mask` 里只有一个
+   lane），所以 `batch_size` 永远是 1。
+
+顺带否证两件当时以为相关的事：MTP（`drafter_frontier`）与 chat 模板 rewrite 前沿都排在 `captures_pending`
+**之后**，本轮从未成为第一拒绝；`prefilling` 峰值实测到过 2（`/v1/load` 轮询 55 个样本），**准入不是瓶颈**。
+
+**P2-5 因此是两件事，不是一件事**：
+(a) **让批处理的 prefill step 能发布各 lane 的 capture**（或让被批的 lane 不排 capture）——这是 `--no-prefix-reuse`
+那条臂暴露的门槛，而且代价明确：那个 capture 就是生产 87.3% 前缀命中率的来源，不能简单砍掉；
+(b) **把重叠窗口变成真的**：折叠要求"某 lane 只剩末段 ≤ chunk" 且"另一 lane 已经 staged 且剩余 ≤ chunk"
+同时成立。1.6K 单段 prompt 下第二个条件永远来不及；128K 下只有 A 的最后 ~4K 那一瞬可能撞见 B。要放宽，
+要么在 A 的末段之前就把 B admit/stage，要么允许 unit 跨多个 chunk（`prefill_batch_capacity()` 现在正好等于
+一个 chunk，`prefill.cpp` 的 `remaining > prefill_chunk` 也因此必然拒绝长 prompt 的中间段）。
+
+**开关与判据留在代码里**（默认全关，行为与推广版一致）：`NINFER_PREFILL_BATCH_STAGED=1` 放行 stage 路线，
+`NINFER_PREFILL_BATCH_WHY=1` 打印首个拒绝原因。启动自述改名为 `prefill batch | one-pass route on|off`，
+注释写明它只是路线测试，报价由 `prefill_batch_unit` 决定。
