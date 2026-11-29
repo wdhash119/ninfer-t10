@@ -20,9 +20,20 @@ serialization. The TTFT ladder (139.5 / 217.2 / 405.1) matches strict serializat
 **Why:** it is not a saturated GPU. A single 128K prefill at 933 tok/s is ~50 TFLOP/s aggregate for a 27B
 model, about **19% of 4×T10 FP16 tensor-core peak**, and it is nowhere near the weight-bandwidth wall
 either (chunk 4096 amortises weights to ~10.6 GB/s against ~1,320 GB/s of aggregate capability). The wall
-is structural: the scheduler runs one prefill at a time on the whole TP group. `--concurrent-prefill`
-(which production runs) overlaps **prefill with decode lanes**, not prefill with prefill — do not describe
-it as "concurrent prefill is already on".
+is the execution shape, stated in `src/runtime/engine/scheduler.h:235-252` (a family-agnostic scheduler):
+"prefill units are interleaved one chunk per worker boundary" — different requests' prefill chunks take
+turns, they do not batch. Reading the flag surface precisely: `concurrent_prefill_` only gates
+*admission* (`should_attempt_admission` → `(concurrent_prefill_ || prefill_lanes_ == 0 ||
+staged_prefills_share)`), i.e. with it on other requests can be admitted while a prefill is in flight; it
+never puts two prefill chunks in one forward. The shared-pass path does exist but only for
+`staged_prefills_share`: every staged prefill has only its last chunk left, and those short tails share
+one pass — which is also why C4 measured 6% worse than perfect serialization (extra admission/handoff).
+
+**So P2-5 is not a new mechanism to invent:** the shared-pass path exists; the work is to widen it from
+"last chunks only" to two full prefill chunks in one unit. Known risks: activation memory for two chunks
+(chunk 4096 × hidden 5120 already dominates — halve each chunk or add memory) and attention over two key
+lengths in one forward (the same shape problem the decode-lane mixed batch already handles in
+`causal_attention_*`).
 
 **How to apply:** any prefill throughput proposal must say which wall it moves. Kernel scheduling (P2-1)
 chases the 80% idle compute and is the hard road (QPN regressed three times). P2-5 (put two requests'

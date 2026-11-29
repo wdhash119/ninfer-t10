@@ -1063,6 +1063,21 @@ prompt 流量的 TTFT 直接砍半），C4 更有 2× 以上余地，余量就�
 **命名要纠正一处**：`--concurrent-prefill`（生产在跑）做的是 prefill 与 decode lanes 重叠，**不是**
 prefill 与 prefill 重叠。文档里别再把它当"并发 prefill 已开启"。
 
+**机制读到了确切那一层**（`src/runtime/engine/scheduler.h:235-252`，家族无关的调度器）：
+- `concurrent_prefill_` 只门控**准入**：`should_attempt_admission(...)` 里
+  `(concurrent_prefill_ || prefill_lanes_ == 0 || staged_prefills_share)` —— 开着它，别的请求能在有
+  prefill 在飞时被 admit，但它不管两个 prefill 能不能进同一个前向。
+- 注释把执行形状写死了："**prefill units are interleaved one chunk per worker boundary**" —— 不同请求的
+  prefill chunk 是**一个接一个**轮流，不是同批。
+- **但共享 pass 的机制已经存在**：`staged_prefills_share` 的定义是"每个 staged prefill 只剩最后一块，
+  那块能和别人的末块共用一次 pass"。所以短尾请求已经在合批了，只是满尺寸 chunk 不行。这正好解释 AA 的
+  C4 比完美串行还差 6%：准入与末块共享带来的额外交接开销。
+
+于是 P2-5 的工作面比我原来假设的小而具体：**不是发明 mixed batch，而是把已经存在的共享 pass 路径从
+"只剩末块"放宽到允许两个满 chunk**。已知的两处风险：两路 chunk 的激活内存（chunk 4096 × hidden 5120
+已占大头，要么各自减半 chunk，要么加内存），以及一个前向里两段不同 key 长度的 attention（与 decode
+lanes 合批时同一类问题，`causal_attention_*` 已有分形状处理）。
+
 **下一步（要写代码，不是 flag）**：mixed batch —— prefill chunk 与另一条请求的 prefill chunk 同批。
 先做最便宜的可行性探针：同一前向内两个不同 prompt 的 chunk 在计划层能不能共存（`--concurrent-prefill`
 与 `--decode-rounds-per-prefill` 已在调度层管 prefill 窗口，入口应在 `qwen3_5` 的 planning/startup 与
