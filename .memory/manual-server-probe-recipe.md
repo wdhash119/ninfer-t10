@@ -65,7 +65,18 @@ a production stop/start cycle (~10 min). The recipe below is what finally worked
     hundred columns before the end — and ask for it at the end, greedy with `temperature 0`. And do not
     build a probe prompt by repeating *one block*: the context cache finds matches inside it, every unit
     comes back `rewrite_frontier`, and the fold under test never fires at all.
-12. **A guard that throws takes the worker with it**, and the arm then looks like an empty or slow run
+12. **For a fold, the arrival delay is part of the fixture, not noise.** The partner must be pending when
+    the scheduler picks the first lane's last unit, so compute that instant from the lane's own chunk cost
+    (a 3,584-column chunk is ~2.2 s with the pieces on a T10) and sweep the delay across it. A probe that
+    reports "the fold did not fire" after one delay measured the delay, not the feature.
+13. **Size a probe prompt against the server, never against an estimate.** `usage.prompt_tokens` from a
+    `max_tokens=1` request is the only token count that matters, and the filler's cost per repeat has to be
+    measured too: one filler repeat here is ~28 tokens and one leading digit is ~2, so a calibration that
+    assumes one token per digit oscillates past its target forever. Fit both slopes from two or three
+    measurements, enumerate the candidates, verify each with a request. And build per-round prompts from a
+    *copy* of the calibrated template - rewriting the template in place made round 2 substitute into round
+    1's text, find nothing, and silently re-run round 1's needle.
+14. **A guard that throws takes the worker with it**, and the arm then looks like an empty or slow run
     rather than a broken one. When an arm returns nothing while the server stayed up, grep its log window
     for `worker crash` before believing any number from it.
 

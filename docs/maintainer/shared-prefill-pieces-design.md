@@ -235,3 +235,41 @@ Refusals and thrown widths now name the lane, the tokens, and the limit. One pro
 run: a prompt built by repeating one block trips the context cache's rewrite frontiers and every unit is
 refused (`rewrite_frontier`, now printed with the frontier's position), so use the prose filler the probes
 already carry.
+
+### 对齐 / The aligned width the acceptance named, measured the same evening
+
+The arms above folded an odd remainder (1,788 + 4,392), so the second segment began at pass column 1,788 -
+not a multiple of 64 - and its identity with the serialized run, while real, was not something the code
+owed. What the alignment rule actually asks for is multiples of 64, not an exact token count, so
+`/tmp/probe_fold_aligned.py` sizes its prompts against the server (a `max_tokens=1` request whose
+`usage.prompt_tokens` is read back) to the largest 64-divisible count that fits: **A = 10,752 prompt tokens
+(= three full chunks), B = 3,584 (= one)**. A's last unit and B's unit are then both 3,584, so the folded
+pass is **exactly 7,168 columns** - segments starting at pass columns 0 and 3,584, piece edges at 1,792,
+3,584 and 5,376, every boundary a multiple of 64.
+
+It fired, and both lanes came back with the serialized control's sha (`52a6c4df7dde`) and the right ship
+(`Zephyr-107`). So the byte-identity claim now rests on the shape where it is owed, not on a lucky
+remainder.
+
+The win at that width was smaller, and the reason is arithmetic rather than disappointing: a pair of 10,752
++ 3,584 computes four chunks of prompt and can fold one of them, where the 8,956 + 4,392 pair computes
+three and folds one.
+
+| pair | chunks computed | folded | folded pass | pair elapsed vs control | prompt tok/s vs control |
+|---|---|---|---|---|---|
+| 10,752 + 3,584 | 4 | 1 | 7,168 | 9.53 s against 10.20 s: **−6.6%** | 1,505 against 1,406: **+7.0%** |
+| 8,956 + 4,392 | 3 | 1 | 6,180 | 7.83 s against 9.53 s: **−17.8%** | 1,705 against 1,400: **+21.8%** |
+
+Read the two rows together and the fold's value is `a share of the passes the pair would otherwise run`,
+not a fixed percentage and not a function of the pass width: the wider fold bought *less* here because it
+covered a smaller share. Block AA's ~2x would need every pass of both requests inside one pass, which on a
+two-chunk-per-pass plan means two lanes of one chunk each - and that shape was not measured, because it is
+the shape where folding saves one pass out of two rather than one out of four.
+
+One fragility to know before this goes near production traffic: the fold needs the second lane pending at
+the moment the scheduler selects the first lane's last unit. With a three-chunk lane on the pieces, that
+moment sits about 4.5 s into its prefill, and of the delays tried (4.6, 5.2, 5.8 s) only the first folded -
+at 5.2 s and 5.8 s lane B arrived after A's final unit had been picked and ran by itself, which cost about
+1 s against the serialized control rather than saving anything. A production scheduler cannot rely on
+arrival times landing in a 200 ms window; if the fold is to be always-on, the scheduler has to hold a lane
+back while a partner is reachable, and that is an engine change, not a probe.

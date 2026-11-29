@@ -43,16 +43,30 @@ pass into a one-chunk plan: the guard threw, the worker died, and the message ca
 engine's fold loop depends on that agreement too - it folds while `columns < capacity` adding whole units,
 so an unit larger than the capacity grows the pass by unsigned subtraction.
 
+**Measured at the aligned width too, where identity is owed rather than lucky.** A = 10,752 prompt tokens
+(three full chunks) and B = 3,584 (one) makes both lanes' shared units exactly 3,584, so the folded pass is
+exactly 7,168 columns with every segment start and piece edge on a multiple of 64. It fired, and both lanes
+returned the serialized control's sha and the right needle answer. What that run also settled is what the
+fold is *worth*: it removes one pass from however many the pair would run - one of three (8,956 + 4,392)
+bought +21.8%, one of four (10,752 + 3,584) bought +7.0%. The width is not the lever; the share is.
+
+**The fold is arrival-sensitive, which is a scheduler problem, not a probe problem.** The second lane has to
+be pending at the instant the scheduler picks the first lane's last unit. For a three-chunk lane on the
+pieces that instant is about 4.5 s in, and of the arrival delays 4.6 / 5.2 / 5.8 s only 4.6 folded; the
+other two let lane B run by itself and cost about a second against the serialized control. Production
+arrivals will not hit a 200 ms window, so an always-on fold needs the engine to hold a lane back while a
+partner is reachable.
+
 **How to apply**:
 * An A/B of the two-chunk fold needs `NINFER_PREFILL_BATCH_STAGED=1 NINFER_TP_PROMPT_PIECES=1`; with
   pieces off the scheduler will not fold past one chunk, which is the arm that measured +2.5%.
 * Price the sizing change from the startup line `capacity | … | free X` of the on arm against the off
   arm's — that is where the doubled slots and the wider roots actually land (KV pages and free bytes).
-* Byte identity between a folded run and the serialized runs was measured to hold even for a segment
-  starting at a non-multiple of 64 (pass column 1,788), so the alignment rule below is a bound on what may
-  differ, not a cost that was seen: the piece step is a multiple of 64 **pass** columns, while the Gated
-  DeltaNet cuts its 64-token chunks from the start of the call it is given. A 3584 + 3584 pair is aligned;
-  two lanes of odd remainders are not, and may differ in the last bits.
+* Byte identity was measured at both shapes: an unaligned one (a segment starting at pass column 1,788) and
+  the aligned one the rule asks for (3,584 + 3,584). Neither differed from the serialized run, so the
+  alignment rule below is a bound on what may differ, not a cost that was seen: the piece step is a
+  multiple of 64 **pass** columns, while the Gated DeltaNet cuts its 64-token chunks from the start of the
+  call it is given.
 * The pieces' per-segment views (envelope pushed back per segment, state continued from the segment's own
   destination slot) are refused for a segment whose destination slot is negative (a branch block): its
   state lives in per-layer scratch, so the next piece would have nothing to read.
