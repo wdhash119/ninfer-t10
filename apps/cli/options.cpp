@@ -771,8 +771,6 @@ Options parse_arguments(const std::vector<std::string>& arguments,
     ninfer::product::check_tensor_parallel_partials(options.tensor_parallel_decode_partials,
                                                     options.tensor_parallel,
                                                     "tensor-parallel-decode-partials");
-    ninfer::product::check_tensor_parallel_partials_pair(
-        options.tensor_parallel_prompt_partials, options.tensor_parallel_decode_partials);
     if (kv_headroom_mib.has_value()) {
         if (options.kv_capacity.mode != KvCapacityMode::Automatic) {
             throw product::OptionConflict({"kv-headroom-mib", "kv-capacity"},

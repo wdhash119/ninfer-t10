@@ -147,18 +147,21 @@ inline void check_tensor_parallel_partials(TensorParallelPartials partials, bool
     }
 }
 
-// An exchange holds one rounded copy of each of its slots, sized for one format, so a prompt chunk
-// and a decode round may both round their partials but not to different formats.
-inline void check_tensor_parallel_partials_pair(TensorParallelPartials prompt,
-                                                TensorParallelPartials decode) {
-    if (prompt != TensorParallelPartials::Fp32 && decode != TensorParallelPartials::Fp32 &&
-        prompt != decode) {
-        throw OptionConflict({"tensor-parallel-prompt-partials",
-                              "tensor-parallel-decode-partials"},
-                             "--tensor-parallel-prompt-partials and "
-                             "--tensor-parallel-decode-partials must round to the same format "
-                             "(or leave one of them fp32)");
-    }
+// A prompt chunk and a decode round may round their partials to different formats: the exchange
+// holds one rounded copy per slot, but `rounded_bytes` sizes it for whichever of BF16 and Int8 is
+// wider, and each pass rounds at its own format. The only real constraint is that both fit that
+// copy, which every format except FP32 does (FP32 means "do not round at all", so it needs no copy).
+// What mixed formats do cost is calibration accuracy: the bands are timed for the format the
+// exchange was built with, and the other pass routes on those times at its own byte count.
+inline TensorParallelPartials tensor_parallel_rounded_calibration(
+    TensorParallelPartials prompt, TensorParallelPartials decode) noexcept {
+    // Bytes one value costs rounded; FP32 means "not rounded", so it needs no calibration at all.
+    const auto width = [](TensorParallelPartials partials) noexcept {
+        return partials == TensorParallelPartials::Bf16 ? 2
+               : partials == TensorParallelPartials::Int8 ? 1
+                                                          : 0;
+    };
+    return width(prompt) >= width(decode) ? prompt : decode;
 }
 
 } // namespace ninfer::product

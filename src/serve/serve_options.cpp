@@ -2012,8 +2012,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     product::check_tensor_parallel_partials(options.tensor_parallel_decode_partials,
                                             options.tensor_parallel,
                                             "tensor-parallel-decode-partials");
-    product::check_tensor_parallel_partials_pair(options.tensor_parallel_prompt_partials,
-                                                 options.tensor_parallel_decode_partials);
     if (options.request_log_max_mib != 0 && options.request_log_jsonl.empty()) {
         throw product::OptionConflict({"request-log-max-mib", "request-log-jsonl"},
                                       "--request-log-max-mib requires --request-log-jsonl");

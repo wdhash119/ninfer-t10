@@ -62,8 +62,15 @@ pays for the exchange after that is 9.8% of decode GPU busy = 0.68 ms per 6.9 ms
 131 exchange points per card per round (`exchange_share_within_rounds.py`, counted only inside the
 engine's own round ranges). So the remaining axis is bytes only: fusion (producer epilogue push +
 consumer prologue await) could take the ~0.1 ms, and block O had already shown by wall clock that
-halving the protocol round trips does not move the round at all, so **3b is closed**; what is left is
-int4 partials (~+5%) or sequence-parallel exchange (~+6-8%, a much bigger surgery). Two calibrations
+halving the protocol round trips does not move the round at all, so **3b is closed**. Block Y then
+closed the other half of the sentence: the exchange payload went 640 KiB (FP32, 7.7 ms) -> 320 KiB
+(BF16, 6.4 ms) -> 160 KiB (int8, 6.2-6.9 ms), i.e. **halving below 320 KiB buys 0.3%**, so int4 was
+cancelled before it cost a format. The exchange line is now closed in four directions, each with a
+wall-clock measurement behind it: protocol form (block O), launch/submission (block G), fusion
+(3b), bytes (block Y). Read the route tables before crediting bytes: the whole-route threshold is
+format-dependent (152 KiB for int8, 56 KiB for bf16), so a payload change usually moves the route
+with it, and busy percentages from profiles have been wrong here three times now — always price with
+`round_cadence.py` aggregate or a wall-clock A/B. Two calibrations
 come with the measurement. The
 exchange's *share* is a function of what the rest of the round costs: on AIME26 thinking runs, where a
 request's own decode rounds cost tens of ms, the same saving moved per-stream decode only +2.6%.

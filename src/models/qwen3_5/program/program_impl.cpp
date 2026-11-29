@@ -6,6 +6,7 @@
 #include "models/qwen3_5/execution/linear.h"
 #include "models/qwen3_5/execution/dspine_head.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
+#include "product/tensor_split_options.h"
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/linear_topk.h"
 #include "ninfer/ops/speculative_round.h"
@@ -182,13 +183,13 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
                 qwen3_5::tensor_parallel_share(parameters.model.config().text, share));
         }
         tp.prompt_partials = plan.features.tensor_parallel_prompt_partials;
-        // One exchange holds one rounded copy of each slot, sized for one format, and the serve
-        // layer refuses the two passes rounding to different formats: a prompt chunk and a decode
-        // round may both round, but only to the same format, so one rounded copy serves both.
-        const TensorParallelPartials rounded =
-            plan.features.tensor_parallel_decode_partials != TensorParallelPartials::Fp32
-                ? plan.features.tensor_parallel_decode_partials
-                : plan.features.tensor_parallel_prompt_partials;
+        // One exchange holds one rounded copy of each slot, sized by `rounded_bytes` for whichever
+        // rounded format is wider, so the two passes may round differently and each rounds at its
+        // own. The format named below only says which payload the route bands get timed for, and it
+        // takes the wider of the two so the calibration describes the more expensive case.
+        const TensorParallelPartials rounded = ninfer::product::tensor_parallel_rounded_calibration(
+            plan.features.tensor_parallel_prompt_partials,
+            plan.features.tensor_parallel_decode_partials);
         tp.exchange        = std::make_unique<TensorParallelExchange>(
             device,
             TensorParallelExchangeOptions{.slot_bytes = tensor_parallel_slot_bytes(plan),

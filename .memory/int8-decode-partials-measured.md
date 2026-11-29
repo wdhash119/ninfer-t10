@@ -53,6 +53,21 @@ both arms while measuring nothing. Gate it with a decode-heavy suite. Reproduce 
 `NINFER_GGUF_MARLIN=0 bash` around the run — the harness environment does not carry it, and the whole
 night's absolute cadence numbers shift with the kernel choice.
 
+**Follow-up (block Y, 2026-11-29): the byte axis is exhausted, so do not build int4.** Measuring the
+middle point needed a format change and did not: `rounded_bytes()` already sizes the exchange's rounded
+copy for whichever of BF16 and Int8 is wider and each pass rounds at its own format, so the only thing
+stopping a per-phase format was `check_tensor_parallel_partials_pair`; that check is gone (bands are
+now calibrated for the wider of the two formats via `tensor_parallel_rounded_calibration`). Three points
+on the payload axis at the cadence shape: 640 KiB/FP32 = 7.7 ms per round and 322 aggregate, 320 KiB/
+BF16 = 6.4 ms and 369, 160 KiB/int8 = 6.2-6.9 ms and 368. **Halving below 320 KiB buys nothing** (0.3%,
+inside noise), so int4 was cancelled before it cost a quantization format. Two things to keep from this:
+the arms sit on different routes (int8's whole threshold is 152 KiB against a 160 KiB payload, so it
+gets peer-write-whole at 30.0 us; bf16's whole threshold is 56 KiB against a 320 KiB payload, so it
+shares FP32's slower scatter route) — bytes and route are entangled here and cannot be cleanly split;
+and the prize is gone either way, since no sub-320 KiB configuration beats the 320 KiB one. Also
+measured: this lever's own `ms/round` jittered 6.9 vs 6.2 across two rounds while its aggregate held
+within 0.3% — at that resolution read the aggregate.
+
 Status: **promoted to the production launch line 2026-11-29 02:37**. Rollback is one flag plus a
 restart — `/public/llm/ninfer-qwen3.8-27b.sh.bak-20261129-pre-int8partials` is the previous line
 (diff-verified: one switch). Verified after the restart by the running process's argv (both partials
