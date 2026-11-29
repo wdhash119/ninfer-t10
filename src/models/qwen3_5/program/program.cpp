@@ -468,12 +468,15 @@ Program::prefill_batch_unit(SequenceHandle sequence) const noexcept {
 
 std::uint32_t Program::prefill_chunk() const noexcept { return impl_->prefill_chunk; }
 
-// One pass carries a chunk's columns, so a lane's unit is capped at a chunk and the fold sums units up to
-// that. The probe pass carries two chunks' columns (execution/text.h), which is why the capacity the
-// scheduler folds against moves with the same switch. Engine::branch_token_limit() reads this too: under
-// the probe a branched read's one pass may hold twice the tokens, which is what the probe measures.
+// A lane's unit is capped at a chunk, and the fold sums units up to what one pass carries here: two
+// chunks only where a wide pass fits the plan (execution/text.h, shared_pass_chunks - the probe, a
+// dealt model, and a prompt exchange cut into pieces, which is what keeps a wide pass inside the
+// one-chunk workspace peak). Engine::branch_token_limit() reads this too: under those conditions a
+// branched read's one pass may hold twice the tokens, which is what the probe measures.
 std::uint32_t Program::prefill_batch_capacity() const noexcept {
-    return execution::prefill_batch_probe_enabled() ? 2U * impl_->prefill_chunk : impl_->prefill_chunk;
+    return static_cast<std::uint32_t>(execution::shared_pass_chunks(
+               impl_->parameters.text.tensor_parallel(), impl_->device.device)) *
+           impl_->prefill_chunk;
 }
 
 std::uint32_t Program::prefill_batch_segments() const noexcept {

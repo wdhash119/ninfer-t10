@@ -386,12 +386,12 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                      .causal_scoring = plan.causal_scoring,
                      .logits_dtype = execution::target_logits_dtype(parameters.text.output_head)});
     // The buffer a prefill pass writes its columns into, sized for the widest pass the scheduler may
-    // fold: one chunk, or two chunks when the shared-prefill probe is on (execution/text.h). Doubling it
-    // costs hidden × chunk × 2 bytes per rank (5120 × 4096 × 2 = 40 MiB here) and changes no layout -
-    // every other writer uses at most a chunk's columns.
-    const std::int32_t prefill_columns = execution::prefill_batch_probe_enabled()
-                                             ? 2 * effective_prefill_chunk
-                                             : effective_prefill_chunk;
+    // fold: as many chunks as one pass may carry here (execution/text.h, shared_pass_chunks). Doubling
+    // it costs hidden × chunk × 2 bytes per rank (5120 × 3584 × 2 = 35 MiB here) and changes no
+    // layout - every other writer uses at most a chunk's columns.
+    const std::int32_t prefill_columns =
+        execution::shared_pass_chunks(plan.parameters->text.tensor_parallel(), plan.device) *
+        effective_prefill_chunk;
     out.prefill_hidden =
         add_tensor(builder, DType::BF16, {dimension(config.hidden_size), prefill_columns},
                    "step prefill hidden");
@@ -931,7 +931,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
 
     WorkspacePlan out;
     WorkspaceLayoutBuilder text_prefill;
-    text_common_root(text_prefill, chunk);
+    // A shared pass carries its segments in one residual buffer, so the roots - the buffer first of
+    // all - are sized for the folded pass. The layer bodies below stay one chunk wide because the
+    // pass exchanges in pieces, each narrower than a chunk.
+    text_common_root(text_prefill,
+                     execution::shared_pass_chunks(parameters.text.tensor_parallel(), plan.device) *
+                         chunk);
     if (!plan.causal_scoring && config.gdn) {
         // A branch block's convolution window and recurrent state, held while its layer runs
         // (TextContext::prefill_final_batch).
@@ -1846,6 +1851,22 @@ std::size_t divided_head_link_bytes(const SequencePlanImpl& plan) {
                        static_cast<std::size_t>(plan.max_concurrency) *
                            (widest_verify_window(plan) + 1U),
                        "divided head link");
+}
+
+// The widest pass a stage boundary carries. A shared prefill pass folds two lanes' last chunks into
+// one pass (execution/text.h, prefill_batch_probe_enabled), so under that probe a boundary is sized
+// for two chunks: the residual link holds hidden x columns x 2 bytes, the exchange's FP32 partial
+// slot hidden x columns x 4 bytes, and the control block 8 words per column. On the 4xT10 box with a
+// 3584-column chunk that is 36.7 MB and 73.4 MB per slot for the second chunk. What a folded pass
+// does not pay for is the layers' own workspace: a prompt pass exchanges in pieces, and a piece of
+// two chunks is still narrower than a chunk, so the arena's body peak stays one chunk wide.
+std::uint64_t stage_boundary_columns(const SequencePlanImpl& plan) noexcept {
+    const std::uint64_t chunk = std::min(plan.prefill_chunk, plan.capacity);
+    return std::max<std::uint64_t>(
+        static_cast<std::uint64_t>(
+            execution::shared_pass_chunks(plan.parameters->text.tensor_parallel(), plan.device)) *
+            chunk,
+        static_cast<std::uint64_t>(plan.max_concurrency) * (widest_verify_window(plan) + 1U));
 }
 
 std::size_t tensor_parallel_slot_bytes(const SequencePlanImpl& plan) {

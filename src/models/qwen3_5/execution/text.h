@@ -125,6 +125,18 @@ struct PrefillSegment {
 // docs/performance/tesla-t10-optimization-plan-2026-11-27.md. Default off, which is production.
 [[nodiscard]] bool prefill_batch_probe_enabled() noexcept;
 
+// Whether a tensor-parallel prompt pass exchanges its partials in pieces (execution/text.cpp,
+// Pieces). Pieces cost no device memory but lose to a whole-chunk exchange on Turing, so the tier of
+// `device` decides unless NINFER_TP_PROMPT_PIECES says otherwise. Read once per process.
+[[nodiscard]] bool tensor_parallel_prompt_pieces_enabled(int device) noexcept;
+
+// How many prompt chunks one shared prefill pass may carry: two only where the probe is on, the model
+// is dealt across devices, and the prompt exchange runs in pieces. The pieces are what make a second
+// chunk affordable in more than links: every layer's workspace is planned for one chunk, and a piece
+// of a two-chunk pass is narrower than a chunk, while a pass that exchanges whole would need twice
+// the arena. One everywhere else.
+[[nodiscard]] std::int32_t shared_pass_chunks(bool tensor_parallel_dealt, int device) noexcept;
+
 // Host destinations of a batched prefill, one row per segment with output, in segment order: its
 // token, kLogprobTopK logprob ids and values (written when logprobs are armed), and
 // kReadoutLogprobsMaximum readout values, of which a row's first readout.size() are written.

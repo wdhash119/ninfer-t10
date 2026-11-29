@@ -218,11 +218,9 @@ struct SequencePlanImpl {
 
 // The widest forward pass a pipeline stage boundary carries: prefill columns, or every lane's
 // verification columns. Sizes the boundary links and the scratch each stage needs around its layers.
-[[nodiscard]] inline std::uint64_t stage_boundary_columns(const SequencePlanImpl& plan) noexcept {
-    return std::max<std::uint64_t>(std::min(plan.prefill_chunk, plan.capacity),
-                                   static_cast<std::uint64_t>(plan.max_concurrency) *
-                                       (widest_verify_window(plan) + 1U));
-}
+// Defined in startup.cpp, where the shared-prefill probe decides whether one pass carries a chunk or
+// two.
+[[nodiscard]] std::uint64_t stage_boundary_columns(const SequencePlanImpl& plan) noexcept;
 
 // One slot of a tensor-parallel exchange: an FP32 partial of the widest pass's residual, or of its
 // position-split attention outputs where those are wider (they go through the same slots).

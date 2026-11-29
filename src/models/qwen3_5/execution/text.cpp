@@ -2569,6 +2569,10 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
         ops::CausalAttentionExecutionEnvelope envelope{};
         std::vector<std::array<Tensor, 2>> positions;
         std::vector<std::array<const Tensor*, kControlTensors>> control;
+        // A shared pass's view of the piece: every segment the piece overlaps, sliced to it, held
+        // per rank because each rank reads its own copy of the packed positions. Empty for a pass
+        // that carries one sequence, which uses the piece's envelope and control alone.
+        std::vector<std::vector<SegmentBinding>> segments;
     };
     const std::int32_t T = x.ne[1];
     std::vector<Piece> pieces;
@@ -2577,15 +2581,23 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
     const bool dense = std::all_of(
         parameters_.text.layers.begin(), parameters_.text.layers.end(),
         [](const BlockParameters& block) { return std::holds_alternative<DenseParameters>(block.ffn); });
-    // Turing's narrow projection tiles and side-stream synchronization lose to a whole-chunk
-    // exchange. NINFER_TP_PROMPT_PIECES=1 restores the upstream schedule for A/B; other tiers keep it.
-    static const bool prompt_pieces_enabled = [] {
-        const char* value = std::getenv("NINFER_TP_PROMPT_PIECES");
-        if (value != nullptr) { return value[0] != '0'; }
-        return ops::current_device_tier() != ops::DeviceTier::Turing;
-    }();
+    // Whether this deployment cuts a prompt exchange into pieces at all (NINFER_TP_PROMPT_PIECES,
+    // and the tier of the device that issues the pass).
+    const bool prompt_pieces_enabled = tensor_parallel_prompt_pieces_enabled(ctx_.device);
+    // A shared pass can be cut into pieces too, but only where every lane's columns can be cut with
+    // it: a segment whose Gated DeltaNet state goes to scratch (a branch block, a negative
+    // destination slot) would leave the next piece with nothing to continue from, and a segment
+    // that is not a contiguous run of the pass's columns has no view of a piece at all. The pass
+    // keeps its own bindings for the layers in between.
+    const bool segments_slicable =
+        prefill_batch_probe_enabled() && !active_segments_.empty() && active_sequence_batch_ == 0 &&
+        std::all_of(active_segments_.begin(), active_segments_.end(),
+                    [](const SegmentBinding& segment) {
+                        return segment.state_destination_slot >= 0 && segment.columns > 0;
+                    });
     if (prompt_pieces_enabled && ph == Phase::Prefill && !Tap::enabled && dense && !positions &&
-        steering_ == nullptr && active_segments_.empty() && active_sequence_batch_ == 0 &&
+        steering_ == nullptr &&
+        (active_segments_.empty() || segments_slicable) && active_sequence_batch_ == 0 &&
         active_causal_attention_envelope_ != nullptr && current[0] != nullptr &&
         current[0]->numel() == T && current[1] != nullptr && current[1]->numel() == T &&
         current[3] == nullptr && T >= 2 * kTensorParallelPieceColumns) {
@@ -2594,14 +2606,13 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
             T / kTensorParallelPieceColumns);
         const std::int32_t width = (T + count - 1) / count;
         const std::int32_t step  = (width + 63) / 64 * 64;
+        // Which piece first carries each segment's columns: the pieces after it continue the state
+        // the earlier ones wrote, as the loop below does for a pass that owns its two slots.
+        std::vector<bool> segment_started(active_segments_.size(), false);
         for (std::int32_t column = 0; column < T; column += step) {
             Piece piece;
             piece.column   = column;
             piece.columns  = std::min(step, T - column);
-            piece.envelope = *active_causal_attention_envelope_;
-            const auto behind = static_cast<std::uint32_t>(T - piece.column - piece.columns);
-            piece.envelope.min_visible_keys -= behind;
-            piece.envelope.max_visible_keys -= behind;
             piece.positions.resize(ranks);
             piece.control.resize(ranks);
             for (std::size_t rank = 0; rank < ranks; ++rank) {
@@ -2609,6 +2620,56 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
                 for (std::size_t i = 0; i < 2; ++i) {
                     piece.positions[rank][i] =
                         piece.control[rank][i]->slice(0, piece.column, piece.columns);
+                }
+            }
+            if (active_segments_.empty()) {
+                piece.envelope = *active_causal_attention_envelope_;
+                const auto behind = static_cast<std::uint32_t>(T - piece.column - piece.columns);
+                piece.envelope.min_visible_keys -= behind;
+                piece.envelope.max_visible_keys -= behind;
+            } else {
+                // Each segment sees the piece as its own columns, with its own count of the keys
+                // behind them: a piece ending before a segment does attends to everything that
+                // segment holds by then, exactly as the segment alone would at that column. A
+                // piece after the one that starts a segment continues its state from the slot the
+                // earlier piece wrote, which is why a branch block's scratch-backed state is
+                // refused above.
+                std::vector<bool> touched(active_segments_.size(), false);
+                bool widest_known = false;
+                for (std::size_t rank = 0; rank < ranks; ++rank) {
+                    auto& views = piece.segments.emplace_back();
+                    for (std::size_t which = 0; which < active_segments_.size(); ++which) {
+                        const SegmentBinding& segment = active_segments_[which];
+                        const std::int32_t last = std::min(piece.column + piece.columns,
+                                                           segment.column + segment.columns);
+                        const std::int32_t first = std::max(piece.column, segment.column);
+                        if (first >= last) { continue; }
+                        touched[which]         = true;
+                        SegmentBinding view    = segment;
+                        view.column            = first - piece.column;
+                        view.columns           = last - first;
+                        view.positions =
+                            piece.positions[rank][0].slice(0, view.column, view.columns);
+                        const auto behind = static_cast<std::uint32_t>(
+                            segment.column + segment.columns - last);
+                        view.envelope.min_visible_keys -= behind;
+                        view.envelope.max_visible_keys -= behind;
+                        if (segment_started[which]) {
+                            view.state_source_slot = segment.state_destination_slot;
+                        }
+                        // Token-wise work reads the widest of the piece's segments, as the pass
+                        // itself does between the per-segment calls.
+                        if (rank == 0 &&
+                            (!widest_known || view.envelope.max_visible_keys >
+                                                 piece.envelope.max_visible_keys)) {
+                            piece.envelope = view.envelope;
+                            widest_known   = true;
+                        }
+                        views.push_back(std::move(view));
+                    }
+                }
+                for (std::size_t which = 0; which < touched.size(); ++which) {
+                    if (touched[which]) { segment_started[which] = true; }
                 }
             }
             pieces.push_back(std::move(piece));
@@ -2644,6 +2705,15 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
                 ScopedControl control_guard(current, piece.control[rank], slots);
                 ScopedValue<const ops::CausalAttentionExecutionEnvelope*> envelope_guard(
                     active_causal_attention_envelope_, &piece.envelope);
+                // A shared pass runs its layers over the piece's own view of its segments, so the
+                // per-segment attention, convolution and recurrent update see the piece's columns
+                // and the piece's keys behind, not the pass's.
+                std::optional<ScopedValue<std::span<const SegmentBinding>>> segments_guard;
+                if (!piece.segments.empty()) {
+                    const auto& views = piece.segments[rank];
+                    segments_guard.emplace(active_segments_, std::span<const SegmentBinding>(
+                                                                 views.data(), views.size()));
+                }
                 // Later pieces continue the Gated DeltaNet state the earlier ones wrote.
                 ScopedValue<std::int32_t> state_guard(
                     linear_state_source_slot_,
@@ -2760,6 +2830,12 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
                 ScopedControl control_guard(current, piece.control[rank], slots);
                 ScopedValue<const ops::CausalAttentionExecutionEnvelope*> envelope_guard(
                     active_causal_attention_envelope_, &piece.envelope);
+                std::optional<ScopedValue<std::span<const SegmentBinding>>> segments_guard;
+                if (!piece.segments.empty()) {
+                    const auto& views = piece.segments[rank];
+                    segments_guard.emplace(active_segments_, std::span<const SegmentBinding>(
+                                                                 views.data(), views.size()));
+                }
                 if (!first_piece_step) {
                     CUDA_CHECK(
                         cudaStreamWaitEvent(ctx_.stream, exchange.piece_done(rank, index), 0));
@@ -3286,6 +3362,26 @@ bool prefill_batch_probe_enabled() noexcept {
     return on;
 }
 
+// Turing's narrow projection tiles and side-stream synchronization lose to a whole-chunk exchange,
+// so the tier decides; NINFER_TP_PROMPT_PIECES=1 restores the piece schedule for an A/B on a Turing
+// card, and =0 takes it away elsewhere. Rank 0's device answers for the pass: an exchange is
+// collective, so all ranks cut it the same way whatever the other cards run.
+bool tensor_parallel_prompt_pieces_enabled(int device) noexcept {
+    static const bool on = [device] {
+        const char* value = std::getenv("NINFER_TP_PROMPT_PIECES");
+        if (value != nullptr) { return value[0] != '0'; }
+        return ops::device_tier(device) != ops::DeviceTier::Turing;
+    }();
+    return on;
+}
+
+std::int32_t shared_pass_chunks(bool tensor_parallel_dealt, int device) noexcept {
+    return prefill_batch_probe_enabled() && tensor_parallel_dealt &&
+                   tensor_parallel_prompt_pieces_enabled(device)
+               ? 2
+               : 1;
+}
+
 PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegment> segments,
                                                     PrefillBatchHost host) {
     runtime::ExecutionTimingRecorder timing;
@@ -3302,11 +3398,12 @@ PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegme
         throw std::logic_error(
             "batched prefill runs without drafter work or stages and needs prefill hidden");
     }
-    // A unit is one lane's remaining prompt, which the guard caps at one chunk; with the probe on the
-    // scheduler may fold two lanes whose columns together reach two chunks, and prefill_hidden is sized
-    // for exactly that (planning/startup.cpp).
-    const std::int64_t pass_columns =
-        prefill_batch_probe_enabled() ? 2LL * prefill_chunk_ : static_cast<std::int64_t>(prefill_chunk_);
+    // A unit is one lane's remaining prompt, which the guard caps at one chunk; the scheduler may
+    // fold lanes whose columns together reach the pass's width, and prefill_hidden is sized for
+    // exactly that (planning/startup.cpp).
+    const std::int64_t pass_columns = static_cast<std::int64_t>(
+        shared_pass_chunks(parameters_.text.tensor_parallel(), ctx_.device)) *
+        prefill_chunk_;
     cudaStream_t s          = ctx_.stream;
     const auto count        = static_cast<std::int32_t>(segments.size());
     constexpr auto readouts = static_cast<std::int32_t>(ops::kReadoutLogprobsMaximum);
