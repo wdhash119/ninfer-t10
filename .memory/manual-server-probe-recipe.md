@@ -1,6 +1,6 @@
 ---
 name: manual-server-probe-recipe
-description: Recipe for a hand-rolled ninfer-serve probe on the T10 box (stop production, wait for GPU memory not just compute-apps, warm up before timing, read /v1/load counters, restore production) plus the three ways this went wrong today
+description: Recipe for a hand-rolled ninfer-serve probe on the T10 box (stop production, wait for GPU memory not just compute-apps, warm up before timing, read /v1/load counters, restore production) plus the ways this has gone wrong, including reading a thrown message from a truncated client echo
 type: feedback
 ---
 
@@ -49,6 +49,13 @@ a production stop/start cycle (~10 min). The recipe below is what finally worked
    and per-request numbers are already in the response: `timings.prompt_ms`,
    `usage.prompt_tokens_details.cached_tokens`. Poll `/v1/load` **during** a concurrent phase (a
    between-phases sample cannot show whether two lanes were ever in prefill at once).
+9. **Read a thrown message from the server log, not from the client echo.** The probe client prints
+   `r.text[:200]`, and a sizing message is longer than that: the fold probe's
+   `partial 104202240 bytes, slot 7340032` is the *head* of `73400320`, and the design note built a
+   "14x short, therefore unaffordable" conclusion out of the cut-off digit. The whole line is in the
+   instance's log — `grep -o "exceeds its links[^\"]*" /public/llm/ninfer-qwen3.8-27b.log` — and a
+   running instance's log path is `/proc/<pid>/fd/1`.
 
 **Related:** [[production-t10-instance-launch]], [[monitor-start-runs-under-sh-dash]],
-[[prefill-is-exclusive-not-saturated]], [[agentic-ab-runner-t10-adaptation]]
+[[prefill-is-exclusive-not-saturated]], [[agentic-ab-runner-t10-adaptation]],
+[[shared-pass-wider-than-one-chunk]]
