@@ -128,6 +128,11 @@ chunks ride the same links because at T ≥ 768 prefill streams as pieces (`kTen
 requires `!positions`, and a piece's `envelope`/`behind` describe one contiguous segment), so P2-5's
 implementation work is **teaching the pieces loop per-segment positions and per-segment causal envelopes**.
 
+**The design for the pieces work is written:** `docs/maintainer/shared-prefill-pieces-design.md`
+(gate conditions, the per-(piece, segment) envelope formula, the GDN state-boundary trap, and the
+acceptance probes). The artifact is dense-FFN on all 64 layers, so the pieces gate's `dense` condition
+holds for this model.
+
 **Related:** [[prefill-reuse-depth-dominates-ttft]], [[p1-1a-closed-prefill-mmq-local-optimum]],
 [[prefill-cublas-needs-row-split]], [[c8-decode-is-gpu-bound-not-launch-bound]],
 [[tp-exchange-protocol-floor]], [[manual-server-probe-recipe]]

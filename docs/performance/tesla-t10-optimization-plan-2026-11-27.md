@@ -1313,3 +1313,11 @@ pieces 的门（`text.cpp:2576-2580` 要 `!positions`，piece 的 `envelope`/`be
 
 顺带记下探针里看到的折叠实际尺寸：A(10496 tok) 与 B(2784 tok) 折叠出 **5088 列**一趟（3328 的余下部分 2304 + 2784），
 说明引擎在 capacity 7168 下确实会凑两 lane 的列，只是过不了链路。
+
+**变更 35 — pieces 设计落文（2026-11-29 20:0x）**
+
+上一步的结论落成可动手的设计：**`docs/maintainer/shared-prefill-pieces-design.md`**。里面写清了 pieces 今天的
+六道门（含文件行号）、为什么 batch 过不去（`active_segments_`/`active_sequence_batch_`/显式 `positions`，
+以及一件 piece 只有一个 causal envelope）、要改成"每个 (piece, 段) 一个 envelope"的具体式子，以及 GDN 层在
+piece 边界上不能重放段状态这条最容易踩的坑。**一个此前怀疑的门槛被 artifact 自己否证**：它 64 层全是
+`mlp/gate|up|down` 稠密 MLP、没有任何专家张量，所以 pieces 的 `dense` 门在这个模型上是成立的。
