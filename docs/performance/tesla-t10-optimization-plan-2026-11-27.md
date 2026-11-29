@@ -1031,3 +1031,40 @@ default/2/4，其余与 block Q 同形：BASE + MTP3、decode 64）。
 - **真正还没试过的结构性一条：P2-5 跨请求 prefill 合批**。它要解释的反常现象是"64K 下 C2/C4/C8 聚合
   prefill 恒定 ~1,005"——即两个并发 prefill 换不出 2× 吞吐，prefill 在 GPU 上是独占的。这条是新功能面
   （prefill chunk 与 decode lanes 同批），不是 flag。
+
+**变更 27 — P2-5 的前提在 128K 上复现了：prefill 是独占的，两条并发只换 1× 吞吐，而单条只用 ~19% 算力（block AA，2026-11-29 10:40）**
+
+P2-5（跨请求 prefill 合批）挂在天花板普查的一个数上："64K 下 C2/C4/C8 聚合 prefill 恒定 ~1,005"。那个数
+是在 8K/64K 配普查自己的 flag 读到的，所以按生产的痛点长度（128K）重测一遍才敢投新功能面。
+
+先修两处夹具陷阱，否则测出来的不是这件事：`concurrency` suite **忽略 fixture**（它固定发 AIME 长解码夹具，
+第一轮 0.71 s 就跑完就是这个原因）；而 `context` suite 认夹具、并按 concurrency 起线程池，但它给 N 条
+**完全相同**的 prompt —— 引擎若串行，后一条会复用前一条的块（生产上重发 164,901 的 prompt 命中 99%、
+2.1 s 就算完），"聚合 prefill"会被复用灌成 2×。于是给 bench_v2 加了 per-lane 会话前缀（仅当
+concurrency > 1，单流点与历史逐字节可比），前缀在第一段就分叉，每条都得自己算一遍。
+
+`matrix-aa2-c128`（C1/C2/C4 × 128K、decode 32、其余生产同形）：
+
+| 点 | 并发 | 每条真算 | 聚合 prefill | TTFT 均值 | wall |
+|---|---:|---:|---:|---:|---:|
+| AA0 | 1 | 130,048 | 931 tok/s | 139.5 s | 139.7 s |
+| AA1 | 2 | 130,060 | **922 tok/s = 1.0×** | 217.2 s | 282.1 s |
+| AA2 | 4 | 130,060 | **873 tok/s = 0.94×** | 405.1 s | 595.9 s |
+
+三条的 `computed_prefill_tokens` 都等于 `prompt_tokens`（marker 生效，无复用），所以聚合数是真的：
+**两条并发 prefill 恰好换 1×，四条比完美串行还差 6%**。TTFT 阶梯 139.5 / 217.2 / 405.1 正好落在
+140 / (140+280)/2 / (140+280+420+560)/4 附近 —— 这是**严格串行**的形状，不是"并发但互相抢带宽"的形状。
+
+**结论的关键一分**：这不是 GPU 满了。单条 128K prefill 是 933 tok/s ≈ 50 TFLOP/s 聚合 ≈ 4×T10 FP16 TC
+峰值的 ~19%（见变更 26 的账）。**墙是"整个 TP 组一次只跑一个 prefill"的结构**，不是算力也不是权重带宽。
+所以 P2-5 的上限很实在：C2 合批若把两条 prefill 塞进同一个前向，聚合 prefill 有望 922 → ~1,800（长
+prompt 流量的 TTFT 直接砍半），C4 更有 2× 以上余地，余量就是那 80% 的闲置算力。
+
+**命名要纠正一处**：`--concurrent-prefill`（生产在跑）做的是 prefill 与 decode lanes 重叠，**不是**
+prefill 与 prefill 重叠。文档里别再把它当"并发 prefill 已开启"。
+
+**下一步（要写代码，不是 flag）**：mixed batch —— prefill chunk 与另一条请求的 prefill chunk 同批。
+先做最便宜的可行性探针：同一前向内两个不同 prompt 的 chunk 在计划层能不能共存（`--concurrent-prefill`
+与 `--decode-rounds-per-prefill` 已在调度层管 prefill 窗口，入口应在 `qwen3_5` 的 planning/startup 与
+`ops/speculative_round.h` 的批形状处）。风险：27B 的激活内存（chunk 4096 × hidden 5120 已占大头，两路
+chunk 要么减半 chunk 要么加内存）、以及 TP 组内两路的 batch 形状不同会让 kernel 退路。
