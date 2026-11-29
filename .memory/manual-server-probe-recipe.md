@@ -1,0 +1,37 @@
+---
+name: manual-server-probe-recipe
+description: Recipe for a hand-rolled ninfer-serve probe on the T10 box (stop production, wait for GPU memory not just compute-apps, warm up before timing, read /v1/load counters, restore production) plus the three ways this went wrong today
+type: feedback
+---
+
+When the harness cannot answer a question (a counter it never reads, a code path it never reaches),
+start a server yourself with an arm's recorded `command.json` argv and query the server while it is
+alive. Useful endpoints: **`/v1/load`** and **`/stats`** (no separate admin port; the api key works as
+`Authorization: Bearer ...`). `/v1/load` carries `counters.shared_prefill_passes`,
+`shared_prefill_requests`, `computed_prefill_tokens`, `reused_prompt_tokens` — enough to tell "the path
+never ran" from "it ran and gained nothing".
+
+**Why:** today three probes in a row produced nothing, each for a different silent reason, and each cost
+a production stop/start cycle (~10 min). The recipe below is what finally worked.
+
+**How to apply — the order matters:**
+1. Stop `:8123`, then **wait for GPU memory, not process exit**: `nvidia-smi --query-compute-apps=pid`
+   returning empty is *not* enough — the memory has not been released yet, and starting inside that
+   window fails with `minimum Engine runtime reservation requires ... only ... bytes are available`.
+   Poll `nvidia-smi --query-gpu=memory.used` down, or sleep ~10 s after compute-apps empties. This bit
+   twice in one day.
+2. Start the arm's exact argv, but **append the overrides inside the command file**, not on the shell
+   command: `sh cmd.txt --port N` passes them as `"$@"` to a script that never reads them, so the flags
+   vanish silently (a probe server kept listening on the recorded 18080 while every request hit a
+   closed 18099).
+3. Readiness: poll `/health` for HTTP 200, not for "curl succeeded".
+4. **Send a warmup request before timing anything.** The first real request pays CUDA graph capture and
+   the route self-test: two 1.5K-token prompts took 4.5 minutes on a cold server and 1.3 s warm.
+5. Read the counters into a **file**, not only stdout: monitor stdout is matched on a sentinel and is not
+   fully retained, so a printed answer can be lost while the run itself succeeded.
+6. Kill the server, wait for GPU memory again, then restore production
+   (`setsid nohup bash /public/llm/ninfer-qwen3.8-27b.sh >> .../ninfer-qwen3.8-27b.log &`) and poll
+   `/health` to 200 before declaring success.
+
+**Related:** [[production-t10-instance-launch]], [[monitor-start-runs-under-sh-dash]],
+[[prefill-is-exclusive-not-saturated]], [[agentic-ab-runner-t10-adaptation]]

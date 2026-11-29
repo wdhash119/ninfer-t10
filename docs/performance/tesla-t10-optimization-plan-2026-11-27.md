@@ -1083,3 +1083,47 @@ lanes 合批时同一类问题，`causal_attention_*` 已有分形状处理）�
 与 `--decode-rounds-per-prefill` 已在调度层管 prefill 窗口，入口应在 `qwen3_5` 的 planning/startup 与
 `ops/speculative_round.h` 的批形状处）。风险：27B 的激活内存（chunk 4096 × hidden 5120 已占大头，两路
 chunk 要么减半 chunk 要么加内存）、以及 TP 组内两路的 batch 形状不同会让 kernel 退路。
+
+**变更 28 — 共享 prefill pass 从未运行过（引擎自己数出来的）：P2-5 的活是"让它可达"，不是"放宽容量"（block AB/AC + 四次手工探针，2026-11-29 13:20）**
+
+引擎里有计数器 `cumulative_stats_.shared_prefill_passes`，并在 **`/v1/load`** 上给出（`load_report.cpp:75`、
+`http_server.cpp:665`）。用它就能分辨"没走这条路"与"走了但没省"——前者是 sizing，后者直接关掉这条线。
+
+先把夹具陷阱修干净（两处都会静默改变结论）：
+- **bench 的 `context` suite 以前给 N 条 lane 发同一份 prompt**，串行会退化成"第二条复用第一条"，测不出独占。
+  已给 `bench_v2.py` 加 per-lane 会话前缀（仅当 concurrency > 1，单流点仍与历史逐字节可比）。
+- **`concurrency` suite 忽略 fixture**（固定发 AIME 长解码夹具）。第一轮 AB 因此 0.71 s 就跑完，什么都没测到。
+
+block AB（两条 ~1.5K prompt，C2）：每条耗时 [2.660, 1.353]、wall 2.661 = **2.00×**；AB3（MTP3 同形）
+[2.763, 1.421] 同样 2.0×。block AC（加 `--no-prefix-reuse`）[2.661, 1.354] —— 与 AB1 逐位相同，**否证了
+"prompt 末端的 cache capture 挡住了入批"**。更硬的一条来自 AB1 自己的 stats 行：两条 lane 都在 prefill
+（`running 2 (prefill 2)`）时 **批因子始终是 `batch 1.00`**。
+
+手工探针（`/v1/load` 计数器）把这件事钉死：
+| 探针 | 协议 | spec | 每 lane 耗时 | `shared_prefill_passes` |
+|---|---|---|---|---:|
+| v3 | chat | none | [1.343, 2.647] | **0**（`computed_prefill_tokens 3,186` 证明确实算了两遍） |
+| v4 | `/v1/completions` 原始 prompt（无 chat 模板、无 rewrite frontier） | none | [1.791, 2.711] | **0** |
+
+于是三条可能原因各被否掉一条、收窄到最后一条：capture 不是（AC）、chat 模板 rewrite frontier 不是（v4）、
+drafter/MTP 条件不是（AB3 与 AB1 同形）。剩下的是 `prefill_batch_unit()` 顶层守卫
+（`prefill.cpp:1805`：`stage_runtime || prefill_hidden.data == nullptr || !round_host`）里的 **`stage_runtime`**。
+理由：`prefill_hidden` 在 `startup.cpp:388` 是无条件分配的；`stage_runtime` 只在
+`parameters.text.split_execution()` 时创建（`program_impl.cpp:500-502`），而 `split_execution()` 就是
+`rank_count > 1`，`text.rank_count = w.text.stages.stages()`（`parameters.cpp:740`），多设备装载时
+`default_stage_layers`（`load.cpp:296-377`）按每卡可用显存把层装箱成**一个设备一个 stage**。这台盒子永远
+跑 4 张卡，所以 stage_runtime 应当存在，守卫必然命中。**这一条是当日唯一未直接证实的环节**：`/stats`、
+`/v1/load` 与 `server_start` 回显都不暴露 stage 数，要证实得加一行启动自述或一次性打印。
+
+**所以 P2-5 的准确定义变了**：不是把 `prefill_batch_capacity()`（现在等于一个 chunk 的总 token）调大，而是
+**让共享 pass 在 split-execution（多设备 stage）路线下可用**。好消息是共享 pass 的执行体本身是现成的
+（`engine_core.h:2578 run_prefill_batch` → `program->prefill_batch(...)`，之后每 lane 再 `advance_prefill`
+记账）；要做的是让程序侧在 stage 路线下也能 Offer 一个 batch unit。要处理的东西：stage 之间怎么把两段不同
+prompt 的 chunk 一起往前推（stage runtime 是按层流水的，两段不同长度的列要一起过每一层）、两段的 attention
+形状、以及 `prefill_batch_capacity` 从"一 chunk"放宽到"N chunk"时的激活内存（`startup.cpp:388` 的
+`prefill_hidden` 是 hidden × effective_prefill_chunk，容量翻倍这块也翻倍）。
+
+**探针学的三条操作教训**（都已进 `manual-server-probe-recipe` 记忆）：`sh 文件.sh --flag x` 会把 flag 丢掉
+（文件里没有 `"$@"`）；第一次真实请求要付 CUDA graph 捕获与路由自测（4.5 分钟），任何手工探针必须先
+warmup；`nvidia-smi --query-compute-apps` 空不代表显存已落下，今天就因此连撞两次 `startup failed`
+（要再等 memory.used 落下）。
