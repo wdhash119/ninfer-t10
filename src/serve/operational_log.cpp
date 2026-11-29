@@ -608,6 +608,13 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
         logger_->info("embedding | pinned host memory, read in place");
     }
 
+    // Whether more than one request's prefill chunk can be computed by one pass. A "no" is not an
+    // error: it means prefill chunks take turns, so aggregate prefill stays flat however many
+    // requests are admitted. Measured on this shape (4xT10, 128K prompts): 931 / 922 / 873 tok/s at
+    // C1 / C2 / C4, with the TTFT ladder of strict serialization, while a single prefill runs at
+    // ~19% of tensor-core peak (profiles/bench/t10-plan-20261127 block AA, 2026-11-29).
+    logger_->info("prefill batch | shared pass {}", service.batches_prefill() ? "on" : "off");
+
     const std::string& architecture = service.load_summary().architecture;
     const bool own_cache = architecture == "Gemma4ForCausalLM" ||
                            architecture == "FlintForCausalLM" ||

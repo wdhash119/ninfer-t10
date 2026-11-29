@@ -1127,3 +1127,39 @@ prompt 的 chunk 一起往前推（stage runtime 是按层流水的，两段不�
 （文件里没有 `"$@"`）；第一次真实请求要付 CUDA graph 捕获与路由自测（4.5 分钟），任何手工探针必须先
 warmup；`nvidia-smi --query-compute-apps` 空不代表显存已落下，今天就因此连撞两次 `startup failed`
 （要再等 memory.used 落下）。
+
+**变更 29 — 证实：生产实例上 `prefill batch | shared pass off`，不成立的那一项是 `stage_runtime`（新增启动自述，2026-11-29 13:30）**
+
+`/stats`、`/v1/load`、`server_start` 回显都不暴露 stage 数，所以补了一行启动自述（不是临时打印，留着当
+永久诊断）：`GenerationService::batches_prefill()` → `Engine::runs_branches()` → 对 qwen3_5 就是
+`Program::runs_branched_reads()`，而它返回的正是 `prefill_batch_unit()` 顶层守卫那三项
+（`program.cpp:477-480`）。落点：`src/serve/generation_service.h`（访问器）、
+`src/serve/operational_log.cpp`（`engine_capacity()` 里那条 `prefill batch | shared pass on|off`，注释里带
+block AA 的数）。改动只读不改行为，编译 149 s。
+
+线上实例（重启后 13:30:31）读出：
+
+```
+prefill batch | shared pass off
+```
+
+**再把"是哪一项"钉死**（三项守卫只剩一项能假）：
+- `round_host`：`program_impl.cpp:310` 只在 `plan.causal_scoring` 为真时才是 `nullopt`，而
+  `causal_scoring = options.purpose == EnginePurpose::CausalScoring`（`planning/startup.cpp:1985`）。生产是
+  Generation 实例 → **有值** ✓
+- `prefill_hidden`：`planning/startup.cpp:388` 无条件 `add_tensor(...)`（尺寸 hidden × effective_prefill_chunk，
+  生产 chunk 4096）→ **非空** ✓
+- 于是不成立的只能是 **`stage_runtime`**：多设备装载时 `default_stage_layers`（`load.cpp:296-377`）按每卡
+  可用显存把层装箱成**一设备一 stage**，`text.rank_count = w.text.stages.stages()`（`parameters.cpp:740`），
+  `split_execution() = rank_count > 1`（`execution/parameters.h:116`）→ `program_impl.cpp:500-502` 创建
+  `stage_runtime`。这台盒子 20 GB 模型放 4 张 16 GB 卡，必然走这条路。
+
+**P2-5 因此定形**：共享 pass 的执行体是现成的（`engine_core.h:2578 run_prefill_batch` →
+`program->prefill_batch(...)`，再逐 lane `advance_prefill` 记账），缺的是**让 split-execution 路线也能 offer
+一个 batch unit**。要处理的三件事：(1) 两段不同长度、不同 prompt 的列要一起过 stage 流水的每一层；(2)
+`prefill_batch_capacity()` 现在等于一个 chunk 的总 token（`program.cpp:471`），放宽时
+`prefill_hidden` 那块 hidden × chunk 的缓冲按比例跟着涨；(3) attention 一次前向里两段不同 key 长度。
+风险最高的就是 (1)——它决定这件事是"给守卫放行"还是"重做 stage 流水的批形状"。
+
+**顺带一条给未来会话的捷径**：想知道这台盒子有没有共享 prefill pass，grep 启动日志里的
+`prefill batch |`，不用读代码也不用跑探针。

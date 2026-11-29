@@ -17,6 +17,17 @@ Two concurrent prefills buy exactly one prefill's throughput, and four are 6% wo
 serialization. The TTFT ladder (139.5 / 217.2 / 405.1) matches strict serialization
 (140, (140+280)/2, (140+280+420+560)/4), not "overlap with contention".
 
+**Confirmed at runtime, and how to check it in one grep.** The startup log now prints
+`prefill batch | shared pass on|off` (`src/serve/operational_log.cpp`, from
+`GenerationService::batches_prefill()` → `Engine::runs_branches()` → `Program::runs_branched_reads()`,
+which is exactly the first guard of `prefill_batch_unit`). The production instance reads **`shared pass
+off`**, and the failing term is `stage_runtime`: `round_host` is only empty when
+`plan.causal_scoring` (i.e. `purpose == EnginePurpose::CausalScoring`, `planning/startup.cpp:1985`) which a
+generation server is not, and `prefill_hidden` is allocated unconditionally
+(`planning/startup.cpp:388`). `stage_runtime` exists because multi-device loading deals layers into one
+stage per device (`load.cpp:296-377` → `text.rank_count = w.text.stages.stages()` →
+`split_execution() == rank_count > 1`), which is how a 20 GB model fits four 16 GB cards.
+
 **Why:** it is not a saturated GPU. A single 128K prefill at 933 tok/s is ~50 TFLOP/s aggregate for a 27B
 model, about **19% of 4×T10 FP16 tensor-core peak**, and it is nowhere near the weight-bandwidth wall
 either (chunk 4096 amortises weights to ~10.6 GB/s against ~1,320 GB/s of aggregate capability). The wall

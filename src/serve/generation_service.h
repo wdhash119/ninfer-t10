@@ -202,6 +202,12 @@ public:
 
     [[nodiscard]] ninfer::MemorySummary memory_summary() const { return engine_->memory_summary(); }
 
+    // Whether this Program can share one prefill pass across the chunks of several lanes. The Engine
+    // gates the shared prefill batch pass on the same Program test that answers for branched reads,
+    // so "no" means prefill chunks from different requests take turns and aggregate prefill cannot
+    // grow with concurrency. Startup logs it, because the scheduler itself is silent about it.
+    [[nodiscard]] bool batches_prefill() const { return engine_->runs_branches(); }
+
     [[nodiscard]] ninfer::RuntimeStats runtime_stats() const { return engine_->runtime_stats(); }
 
     [[nodiscard]] bool is_available() const { return engine_->is_available(); }
