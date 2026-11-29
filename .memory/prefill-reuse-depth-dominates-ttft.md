@@ -1,6 +1,6 @@
 ---
 name: prefill-reuse-depth-dominates-ttft
-description: On production traffic TTFT is set by prefix-reuse depth, not kernel speed — the same 164,901-token prompt costs 2.1 s of prefill at 10 anchors and 188 s at 1; queue wait is irrelevant (p90 0.1 s)
+description: Production TTFT is prefill work, not queueing (queue p90 0.1 s); read computed_prefill_tokens and prefix_reuse_path from request_done to price it — but reuse depth tracks the true shared prefix, so only re-sent prompts are cheap
 type: project-fact
 ---
 
@@ -26,6 +26,27 @@ anchors -> 1,061 tokens computed, 2.1 s prefill, 8.9 s TTFT; 2 anchors -> 132,13
 TTFT. Reuse depth, not kernel speed, is what those users feel. `engine_timing.queue_wait_seconds` is
 p50 0.015 s / p90 0.1 s / p99 8.0 s / max 39.7 s (n=711), so there is no queueing term to blame — TTFT
 is the prefill work itself. Cutting duplicated prefill cuts TTFT directly.
+
+**Correction (same session, measured right after): the causal reading above is wrong; the measurement
+method is right.**
+The 12 requests with prompt 164,901 are `message_count = 1, tool_count = 0, has_tool_history = false` — a
+long-context *eval* sending one giant message, not agent conversations. Three findings follow, each
+killing a candidate lever:
+
+1. `materialization.best_reuse_prompt_tokens` equals `prefix_cache_hit_tokens` on every one of them, so the
+   engine found the real shared prefix: hits of 16,384 / 32,768 / 163,840 are the haystack's block
+   boundaries (needle in block 1 / 2 / 10). The cache did not fail; `max_long_anchors_per_continuation = 2`
+   is not the binding constraint and the anchor knobs are not the lever.
+2. They run **serialized** (the next arrives ~200 s after the previous completes), so cross-request prefill
+   batching (P2-5) and duplicate coalescing have nothing to work on — the three 99% hits were re-sends of
+   the prompt that had just finished, and the cache already caught them.
+3. What is left is the honest wall: 148,517 tokens in 190 s = **780 tok/s of long-prompt prefill**.
+
+So keep the method (the three log fields price any TTFT direction for free, and the queue-wait numbers
+stand) and drop the "reuse depth is being starved" conclusion. The untested variable is the one block Q
+never covered at this length: `NINFER_PROMPT_SPLITS` was only swept at 64K/128K, where it got monotonically
+worse, while the attention share of a prefill grows quadratically (19% at 64K, ~37% at 164K by the
+attention×6.6 / GEMM×2.6 scaling) — see block Z.
 
 **How to apply:** before touching prefill kernels (`p1-1a-closed-prefill-mmq-local-optimum`,
 `prefill-cublas-needs-row-split` both say the kernel routes are at a local optimum), read the reuse-path
