@@ -900,3 +900,49 @@ scatter 慢路）。也就是说"字节"和"路由"在这里是缠在一起的�
   `tp-exchange-protocol-floor` 早就把它判了（合并要拿 45 KiB 换 6.85 µs 的 barrier，净亏）。
 - 新落地的能力：**prompt 与 decode 可以按相位用不同 partials 格式**。它本身不是性能杠杆，但它把
   "给 decode 单独换格式"的实验成本降成一条 flag，这次就是靠它 20 分钟测完字节弹性的。
+
+**变更 23 — prefill/TTFT 的主矛盾不是 kernel，是长会话复用深度：同一个 164,901 token 的 prompt，命中 10 个 anchor 时 prefill 2.1 s，只命中 1–2 个时 188 s（`request_done` 真实流量，2026-11-29 04:40）**
+
+decode 四个方向实测到底之后转 prefill。零 GPU 先读线上 `qwen3.8-27b-ninfer.jsonl` 的 `request_done`
+事件，里面有 `result.computed_prefill_tokens`（复用之后真正算的 token）和 `timings_seconds.prefill`
+—— 这两把尺子直接把"复用深度"换成 GPU 秒，不用猜。
+
+prompt ≥20K 的 471 条请求：prompt 共 33.23M tok，其中真算 4.31M（13.0%），prefill 墙钟 83.6 min。按
+`result.prefix_reuse_path` 分组：
+
+| 复用路径 | n | 实算/prompt p50 | prompt p50 | prefill s p50 | TTFT p50 |
+|---|---:|---:|---:|---:|---:|
+| `private_endpoint` | 347 | 0.8% | 68,376 | 0.8 | 1.2 |
+| `private_long_anchor` | 39 | **37.7%** | 80,393 | **17.6** | 17.6 |
+| `private_response_replay` | 21 | 2.3% | 44,639 | 1.3 | 1.3 |
+| `shared_stable_prefix` | 19 | **56.1%** | 64,548 | **54.0** | 60.1 |
+| `root`（真·首次触碰） | 18 | 100% | 39,175 | 34.2 | 42.6 |
+
+同一长度家族（prompt 164,901，出现 11 次）按 anchor 深度切开才可比：
+
+| anchor 数 | n | 实算 token | prefill | TTFT |
+|---:|---:|---:|---:|---:|
+| 10（=163,840 tok，99.4%） | 3 | 1,061 | 2.1 s | 8.9 s |
+| 2（=32,768） | 3 | 132,133 | 188.3 s | 200.3 s |
+| 1（=16,384） | 5 | 148,517 | 187.1 s | 205.9 s |
+
+**同一个 prompt 的 prefill 代价差 90 倍**，而 200 s 的 TTFT 根本不是硬件慢，是引擎明明见过这个 prompt
+却只复用了开头 16–32K。全局那 83.6 min prefill 里，浪费集中在 `private_long_anchor` 与
+`shared_stable_prefix` 两条（合 58 条请求，中位实算 37.7% / 56.1%）。
+
+机制边界要写清：复用粒度是 16,384 的整数倍（16,384 的 1/2/3/10 倍），而 hybrid 树本身是 64-token 块
+粒度 —— 所以这个量化来自客户端 cache marker（`translate.cpp:418` 把请求里的 marker 变成
+`PrivateLongAnchor`）或快照梯级，不是块大小。**legacy 的 anchor 旋钮在生产不可用**：hybrid 模式对
+`--auto-long-anchors`、`--long-anchor-spacing`、`--max-long-anchors-per-continuation` 直接
+`throw`（`model_instance.cpp:355-369`，`hybrid-prefix-cache-spec.md` §1393-1394）。所以杠杆在 hybrid
+侧的快照梯级/驻留（`hybrid.device_snapshot_slots = 并发+2`、`max_new_taps`、Host tier），要按规范读
+§7.4 tap 发布与 §9.3 驻留才能定改哪。
+
+**为什么值得读**：这不是吞吐的微秒级优化，而是 83.6 min prefill 里能整段砍掉的重复功，以及那批用户
+200 s → 9 s 的 TTFT。顺带纠正一个直觉：`engine_timing.queue_wait_seconds` 实测 p50 0.015 s、p90 0.1 s、
+p99 8.0 s、max 39.7 s（n=711）——**TTFT 里没有排队什么事**，就是 prefill 本身在算。所以砍掉重复 prefill
+就是直接砍 TTFT，不用经过队列这一层。
+
+**未证的部分**（别当结论）：anchor 深度浅究竟是快照被驱逐、梯级只到 16K、还是客户端 marker 本来就只
+埋在那里。上面 11 条里 99% 与 10% 交替出现（99% 之后又掉回 10%），这偏向"留不住"而不是"逐轮累积"，
+但 n=11 且没有驻留计数，必须补测。
