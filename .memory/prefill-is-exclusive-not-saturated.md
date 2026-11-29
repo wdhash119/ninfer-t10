@@ -112,6 +112,22 @@ pieces in the batched pass (or larger prefill P2P forward slots), per-lane captu
 (no knob removes the capture), and MTP coexistence (`initial_mtp_extent` in the guard, `mtp_enabled()` in
 the pass assertion).
 
+**A prefill pass on this deployment is 3584 columns wide, not 4096.**
+`effective_prefill_chunk = min(plan.prefill_chunk, plan.capacity)` (`planning/startup.cpp:145`) and
+`plan.capacity` is 3584 here, so `--prefill-chunk 4096` runs 3584-column chunks and **sweeping the chunk
+size upward (8192, 16384) is inert** — only values below capacity do anything. The P2P forward slot is
+sized to exactly one effective chunk (36,700,160 B = 3584 × 5120 × 2), measured from the throw at
+`execution/text.cpp:2423`, which now prints the widths (x columns/bytes vs forward slot, control, partial
+vs exchange slot).
+
+**Widening the links to two chunks is not affordable; pieces are.** A two-chunk fold needs the forward
+slot doubled (~73 MB, ≈ +440 MB per rank over three links × 4 slots) and the fp32 partial slot raised 14×
+(7.34 MB → 104 MB, ≈ +1.2 GB per rank), against 1.54 GiB free per card after KV. Single-lane 3584-column
+chunks ride the same links because at T ≥ 768 prefill streams as pieces (`kTensorParallelPieceColumns =
+384`, `kPieces = 4`), which costs no memory. The batched pass fails the pieces gate (`text.cpp:2576-2580`
+requires `!positions`, and a piece's `envelope`/`behind` describe one contiguous segment), so P2-5's
+implementation work is **teaching the pieces loop per-segment positions and per-segment causal envelopes**.
+
 **Related:** [[prefill-reuse-depth-dominates-ttft]], [[p1-1a-closed-prefill-mmq-local-optimum]],
 [[prefill-cublas-needs-row-split]], [[c8-decode-is-gpu-bound-not-launch-bound]],
 [[tp-exchange-protocol-floor]], [[manual-server-probe-recipe]]
