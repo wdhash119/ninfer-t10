@@ -72,3 +72,23 @@ broken server but is not.
 
 **Related**: [[prefill-cublas-needs-row-split]], [[dflash2-verify-row-cap]],
 [the plan's runbook](../docs/performance/tesla-t10-optimization-plan-2026-11-27.md)
+
+### The artifact moved under the probes (seen 2026-12-01)
+
+`MODEL_PATH` in the launcher is now
+`/public/llm/models/qwen/ninfer-qwen3.8-27b/qwen3.8-27b-coder390-q4lynnstyle-q8mtp.ninfer` and
+**`/public/llm/models/Qwen3.8-27B` no longer exists**. Probe scripts that hand-rolled the old env-var launch
+against that directory now start nothing at all - the server exits on a missing model and, if its output went
+to `/dev/null`, leaves no trace. Three consequences for anyone restarting this box:
+
+* **Launch through the launcher, not around it.** It `exec`s `"${@:2}"`, so a probe arm is
+  `bash /public/llm/ninfer-qwen3.8-27b.sh dummy --probe-flags` with the probe's `NINFER_*` variables
+  exported. The first argument is discarded; everything after it lands in production's argv, which keeps
+  flags this file does not own (`--concurrent-prefill`, MTP3, `--prefill-stall-budget-ms 25`) intact instead
+  of duplicating a list that drifts.
+* **There is no pid file.** The launcher `exec`s, so stop it by the listener's own argv
+  (`pgrep -f 'ninfer-serve .*--port 8123'`), and confirm what came up from `ss -ltnp` for the pid plus
+  `ps -o lstart,args` for that pid - see [[manual-server-probe-recipe]].
+* **The capacity line is the proof of the plan.** Production reads `capacity | KV 701,888 tokens ... free
+  1.54 GiB`. With the shared-prefill probe switches on the same artifact it reads **656,960** - the two-chunk
+  plan's cost, about 6.4% of the pool - so a one-line grep says whether a restart took the switches.
