@@ -64,6 +64,19 @@ the unit was in flight - and holding cannot wait for a request that does not exi
 the shape it was written for (a partner queued behind page-free, membership or the share test); no claim is
 made about how often that happens. Covering arrivals needs a rule about the chunk *before* the last one.
 
+**On the configuration production runs now, the blocker is the drafter, and pieces alone are worth +24-27%.**
+Measured through the launcher with each arm's listener identified (pid, age, argv, `environ`) and its plan
+read from the capacity line: production as it stands 1,170/1,165 columns/s at concurrency 2/4; pieces on
+**1,484/1,443 (+26.9% / +23.9%)** with zero shared passes; the hold changed nothing. The reason no shared
+pass forms is not arrival timing - `NINFER_PREFILL_BATCH_WHY=1` prints each refusal reason once, and it
+printed one: `prefill batch unit refused: initial_mtp_extent`. `prefill_batch_unit` refuses any lane whose
+staged prefill carries initial speculative work, and production runs `--spec mtp --draft-tokens 3`, so **the
+shared pass and MTP are mutually exclusive as coded**: a batched pass has no way to carry a segment's initial
+drafter state. With speculation off the pass does form on the new artifact (one folded pair at level 4, that
+batch 12.97 s against its unfolded twin's 14.21 s - the predicted ~9%), so the work is not dead; it needs
+per-segment `initial_mtp_extent` continuation, the same shape the pieces already carry for GDN state.
+Production takes pieces with MTP3 and leaves the fold off.
+
 **Read the fragility as an artifact of the stagger, not as the feature's limit.** Those arms sent the second
 request 4.6 / 5.2 / 5.8 s after the first by hand. In the two-lanes-of-one-chunk arms, where both requests
 were submitted together, the fold fired in 6 of 9 rounds, and under load a busy box has partner lanes

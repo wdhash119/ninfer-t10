@@ -366,3 +366,50 @@ owns the device, and production now overlaps prefill with decode on purpose.
 
 One figure did carry over. With the probe switches on the new artifact the pool read **656,960 KV tokens**,
 against **701,888** with them off - the two-chunk plan costs about 6.4% of the pool there as well.
+
+## 并发 / At concurrency, on the configuration production runs now
+
+Three arms, launched through `/public/llm/ninfer-qwen3.8-27b.sh` so production's own argv stays intact
+(`--prefill-chunk 4096`, `--max-concurrency 8`, `--concurrent-prefill`, MTP3), each arm's listener identified
+by pid, age, command line and `environ`, and its plan read back from the capacity line. Lanes are one chunk
+of prompt each - 4,032 tokens, so a pair is 8,064 columns inside the 8,192-column pass - submitted together,
+and every lane asks after its own ship. `/tmp/probe_concur2_arms.sh`, `/tmp/probe_concur2*.run.log`.
+
+| arm | level 2 | level 4 | shared passes | KV tokens |
+|---|---|---|---|---|
+| production as it stands | 1,170 columns/s | 1,165 | 0 of 6 | 701,888 |
+| pieces on, no fold | **1,484** (+26.9%) | **1,443** (+23.9%) | 0 of 6 | 656,960 |
+| pieces on, hold 500 ms | 1,479 | 1,435 | 0 of 6 | 656,960 |
+
+**The pieces are worth a quarter of the box's prefill throughput at concurrency 2 and 4, with no help from
+the shared pass.** That is the production-relevant number, and it arrives exactly as the single-prompt
+measurement predicted - the piece schedule is a prefill speedup on its own, and the wide pass is a separate
+feature that has to be earned separately. The hold changed nothing (it never engaged), and the two-chunk plan
+still costs the pool: 656,960 against 701,888.
+
+**Why the shared pass does not form here, from the engine's own mouth.** `NINFER_PREFILL_BATCH_WHY=1` prints
+each refusal reason once, and with production's argv it printed exactly one:
+
+```text
+prefill batch unit refused: initial_mtp_extent
+```
+
+`ProgramImpl::prefill_batch_unit` refuses a lane whose staged prefill carries initial speculative work, and
+production runs `--spec mtp --draft-tokens 3`. So the shared pass and MTP are mutually exclusive as coded -
+not by a policy choice at the scheduler, but because a batched pass has no way to carry a segment's initial
+drafter state. Nothing in the arrival timing above mattered, because nothing was ever eligible.
+
+Turn speculation off (`--spec none --no-adaptive-mtp --mtp-attention-window 0 --draft-tokens 0` - the engine
+rejects `--spec none` while the other MTP flags remain, correctly: they would describe a backend that is
+gone) and the pass forms: at level 4 a pair folded, and that batch took **12.97 s against 14.21 s** for its
+unfolded twin, about the 9-10% the pass-level arithmetic predicts. At level 2 the pair still did not fold -
+this arm ran with hold 0, and a lane's only unit is picked within a scheduler tick of its admission, so a
+few milliseconds of admission skew is enough to miss the partner. Two batches is too few to put a rate on
+that; what it does establish is that the mechanism is alive on the new artifact, and that the reason it is
+dark in production is the drafter, not the arrival pattern.
+
+**What production can take today**: pieces with MTP3 (a quarter more prefill), shared pass off. Reconciling
+the two means teaching a batched pass to carry `initial_mtp_extent` per segment - the same per-segment
+continuation the pieces already carry for Gated DeltaNet state - and until then a fold has to be measured
+against a box without speculation, where decode is slower and the wall-clock numbers are not comparable to
+production's.
