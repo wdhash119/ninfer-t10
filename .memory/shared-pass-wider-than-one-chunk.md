@@ -57,6 +57,28 @@ other two let lane B run by itself and cost about a second against the serialize
 arrivals will not hit a 200 ms window, so an always-on fold needs the engine to hold a lane back while a
 partner is reachable.
 
+**The fold is arrival-sensitive, and a hold on the last chunk does not fix it.** The second lane has to be
+pending at the instant the scheduler picks the first lane's last unit. For a three-chunk lane on the
+pieces that instant is about 4.5 s in, and of the arrival delays 4.6 / 5.2 / 5.8 s only 4.6 folded; the
+other two let lane B run by itself and cost about a second against the serialized control. Across two runs
+the aligned 7,168-column shape folded in 1 round of 6.
+
+`--prefill-fold-hold-ms` (default 0) was built for that and measured a **negative**: 0 holds and 0 folds in
+9 rounds at 0 / 150 / 500 ms. The reason is a distinction to keep: the window in which a **queued** request
+is waiting for admission is not the window in which a **not-yet-arrived** request would have folded. At the
+moment the chunk was picked the queue was empty - the partner either had not arrived or had arrived after
+the unit was in flight - and holding cannot wait for a request that does not exist. The option still covers
+the shape it was written for (a partner queued behind page-free, membership or the share test); no claim is
+made about how often that happens. Covering arrivals needs a rule about the chunk *before* the last one.
+
+**Order a tuning option's checks cheapest-first, and build a control to see the cost.** The first version
+asked the Program (`staged_prefills_share`, which calls per staged lane) on every boundary a prefill lane
+was runnable. A lone 10,752-column prompt with nothing queued - a control built for exactly that purpose -
+went 6,523 ms to 6,665 / 6,739 ms at holds of 150 / 500 ms (+2.1% / +3.3%). Scanning the queue first and
+answering `nothing queued` before the Program is touched brought it to 6,541 ms (+0.3%). An option that is
+off by default must not tax the path it is off on, and the tax is invisible unless an arm exists to measure
+it.
+
 **How to apply**:
 * An A/B of the two-chunk fold needs `NINFER_PREFILL_BATCH_STAGED=1 NINFER_TP_PROMPT_PIECES=1`; with
   pieces off the scheduler will not fold past one chunk, which is the arm that measured +2.5%.

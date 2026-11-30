@@ -273,3 +273,41 @@ at 5.2 s and 5.8 s lane B arrived after A's final unit had been picked and ran b
 1 s against the serialized control rather than saving anything. A production scheduler cannot rely on
 arrival times landing in a 200 ms window; if the fold is to be always-on, the scheduler has to hold a lane
 back while a partner is reachable, and that is an engine change, not a probe.
+
+### 等待 / A hold on the last chunk: what it bought, and what it did not
+
+The fragility above was attacked with `--prefill-fold-hold-ms N` (default `0`): a prompt's last chunk, if
+a **queued** request's whole prompt fits the room the chunk leaves in one shared pass, waits up to N ms for
+that request to be admitted instead of running alone. The window is the one admission already uses -
+`staged_prefills_share()` in `runtime/engine/engine_core.h`, true only while every staged prefill is down to
+a shareable last chunk - and the loop's existing millisecond wait is the sleep, so no timer or new thread
+appears. `prefill_fold_holds` in `/v1/load` counts a held chunk once, so a probe can tell held from folded.
+
+It did not fire. Three arms (0 / 150 / 500 ms), the three-chunk lane and the one-chunk lane arriving at
+4.6 / 5.2 / 5.8 s: **0 folds and 0 holds in 9 rounds.** The reason is a distinction worth writing down: the
+window in which a *queued* request is waiting for admission is not the window in which a *not yet arrived*
+request would have folded. At the moment A's last chunk was picked, `pending_` was empty - B had not
+arrived yet (4.6 s) or had arrived after the chunk was already in flight (5.2 s, 5.8 s). Nothing was
+queued, so there was nothing for the hold to wait for, and holding longer cannot help a request that does
+not exist yet. The mechanism is still correct for the case it covers - a partner queued behind page-free,
+membership or the share test while the chunk is runnable - which is a real production shape, but this probe
+does not construct it, and no claim is made about its size.
+
+Covering the case the probe *did* construct needs a rule about the chunk before the last one - run less of
+A so that a partner can still join what remains - not a rule about waiting at the last one. Untested.
+
+The hold's cost, and a fix found by measuring it. The first version asked the Program (`staged_prefills_share`,
+which calls into the Program per staged lane) on every boundary a prefill lane was runnable, and the cost
+showed on the control built for exactly that purpose - a prompt with nothing queued behind it, 10,752
+columns:
+
+| arm | lone prompt |
+|---|---|
+| hold off (`0`) | 6,523 ms |
+| hold 150 / 500, Program asked first | 6,665 / 6,739 ms (+2.1% / +3.3%) |
+| hold 500, cheap queued-request test first | 6,541 ms (+0.3%) |
+
+A tuning option must not tax the path it is off on, so the checks are now ordered cheapest-first: the
+queue is scanned under `queue_mutex_` and the common `nothing queued` answer returns before the Program is
+touched. Recorded because the version that was wrong looked free: the cost was invisible unless a control
+arm was built to see it, and the fold itself never fired to pay for it.
