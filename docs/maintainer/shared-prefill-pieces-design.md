@@ -263,16 +263,17 @@ three and folds one.
 Read the two rows together and the fold's value is `a share of the passes the pair would otherwise run`,
 not a fixed percentage and not a function of the pass width: the wider fold bought *less* here because it
 covered a smaller share. Block AA's ~2x would need every pass of both requests inside one pass, which on a
-two-chunk-per-pass plan means two lanes of one chunk each - and that shape was not measured, because it is
-the shape where folding saves one pass out of two rather than one out of four.
+two-chunk-per-pass plan means two lanes of one chunk each - measured in the last section of this note,
+where it closes the ~2x question and turns up a pair win of a different origin.
 
 One fragility to know before this goes near production traffic: the fold needs the second lane pending at
 the moment the scheduler selects the first lane's last unit. With a three-chunk lane on the pieces, that
 moment sits about 4.5 s into its prefill, and of the delays tried (4.6, 5.2, 5.8 s) only the first folded -
 at 5.2 s and 5.8 s lane B arrived after A's final unit had been picked and ran by itself, which cost about
-1 s against the serialized control rather than saving anything. A production scheduler cannot rely on
-arrival times landing in a 200 ms window; if the fold is to be always-on, the scheduler has to hold a lane
-back while a partner is reachable, and that is an engine change, not a probe.
+1 s against the serialized control rather than saving anything. The obvious remedy - hold the lane back
+until a partner is reachable - was then built, measured, and never fired (等待 below). Read together with
+the simultaneous-arrival arms at the end of this note, what these staggered arms actually measured was their
+own stagger.
 
 ### 等待 / A hold on the last chunk: what it bought, and what it did not
 
@@ -311,3 +312,44 @@ A tuning option must not tax the path it is off on, so the checks are now ordere
 queue is scanned under `queue_mutex_` and the common `nothing queued` answer returns before the Program is
 touched. Recorded because the version that was wrong looked free: the cost was invisible unless a control
 arm was built to see it, and the fold itself never fired to pay for it.
+
+### block AA 的形状 / Two lanes of one chunk each: the ~2x reading, measured and closed
+
+Everything above folded a *fraction* of a pair's work, so its win tracked that share. This is the shape the
+block-AA argument actually counts on: both lanes are exactly one 3,584-token chunk, so serialized the pair
+runs **two passes** and folded it runs **one pass of 7,168 columns that computes everything either lane has
+to compute** - the folded pass carries 100% of the pair's prompt work, segments at pass columns 0 and 3,584,
+piece edges at 1,792 / 3,584 / 5,376, every boundary 64-aligned. `/tmp/probe_pair_onechunk.py` alternates,
+inside one arm, a serialized round (B two seconds behind, nothing can fold) with a simultaneous one (both
+submitted together), so both sides of the comparison share a process and a warm state.
+
+3,584 columns per lane, pieces on, three arms (hold 0 / 150 / 500 ms), six rounds each:
+
+| | pair elapsed | prompt tok/s | one lane's prefill |
+|---|---|---|---|
+| serialized (folded = 0, 9 of 18 rounds) | 5.57 - 5.59 s | 1,279 - 1,288 | 2.08 - 2.11 s |
+| folded (7,168 columns, 6 of 18 rounds) | **4.01 - 4.04 s** | **1,776 - 1,786** | 3.83 - 3.86 s both lanes |
+
+Pair elapsed **-28%**, prompt throughput **+38.7%**. The two lanes' prefill times are identical in a folded
+round (3.83 s and 3.84 s), which is what one shared pass looks like from the client side.
+
+**The ~2x is dead, and the pass-level numbers are the execution.** A 3,584-column pass runs at
+2.08 s = 1,723 columns/s; the 7,168-column pass at 3.77 s = 1,901 columns/s. Widening a pass from one chunk
+to two therefore buys **+10.3% throughput**, and a two-chunk pass costs **91% of two one-chunk passes**,
+not the ~50% the exchange argument needs. The prompt exchange is not half a prefill on this hardware; it
+never was, and the pieces have now been measured at both ends - they are what makes a wider pass *possible*
+and they are not what makes one *cheap*.
+
+Which raises the question of where a 28% pair win comes from if the pass itself only got 10% cheaper. The
+answer is in the serialized row: lane B's prefill is 3.30 s for a 2.08 s of work, because a prefill pass
+does not overlap another one - B waited behind A's pass before starting its own. Two chunk-sized prefills
+serialized cost 2 passes **plus the queue between them**; folded they cost one pass and no queue. Roughly
+a tenth of the win is the cheaper pass and the rest is the queueing that disappears, so the fold is a
+scheduling win first and an efficiency win second.
+
+That also reframes the arrival fragility recorded above. It came from staggering the two requests by hand.
+Under load the scheduler has other lanes pending already, and a lane picked for a last chunk folds whenever
+a partner's unit fits the room - which is the ordinary state of a busy box, not a coincidence. What this
+run does not show, and what decides whether any of it reaches production, is the aggregate under
+concurrency: 18 rounds contained 6 folds, all of them from requests submitted together, so a burst of
+chunk-sized prefills should fold often and a trickle never. That has not been measured.

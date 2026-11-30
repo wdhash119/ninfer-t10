@@ -1,6 +1,6 @@
 ---
 name: shared-pass-wider-than-one-chunk
-description: A shared prefill pass may carry two chunks only where the prompt exchange is cut into pieces - measured at +21.8% prompt throughput and text-identical, for 5.2% of the KV pool - and one function must answer the pass width everywhere
+description: A shared prefill pass may carry two chunks only where the prompt exchange is cut into pieces; measured, a two-chunk pass costs 91% of two one-chunk passes (so block AA's ~2x is closed) while the pair still gains 28% because folding deletes the queue between prefills - and one function must answer the pass width everywhere
 type: fact
 ---
 
@@ -50,13 +50,6 @@ returned the serialized control's sha and the right needle answer. What that run
 fold is *worth*: it removes one pass from however many the pair would run - one of three (8,956 + 4,392)
 bought +21.8%, one of four (10,752 + 3,584) bought +7.0%. The width is not the lever; the share is.
 
-**The fold is arrival-sensitive, which is a scheduler problem, not a probe problem.** The second lane has to
-be pending at the instant the scheduler picks the first lane's last unit. For a three-chunk lane on the
-pieces that instant is about 4.5 s in, and of the arrival delays 4.6 / 5.2 / 5.8 s only 4.6 folded; the
-other two let lane B run by itself and cost about a second against the serialized control. Production
-arrivals will not hit a 200 ms window, so an always-on fold needs the engine to hold a lane back while a
-partner is reachable.
-
 **The fold is arrival-sensitive, and a hold on the last chunk does not fix it.** The second lane has to be
 pending at the instant the scheduler picks the first lane's last unit. For a three-chunk lane on the
 pieces that instant is about 4.5 s in, and of the arrival delays 4.6 / 5.2 / 5.8 s only 4.6 folded; the
@@ -71,6 +64,12 @@ the unit was in flight - and holding cannot wait for a request that does not exi
 the shape it was written for (a partner queued behind page-free, membership or the share test); no claim is
 made about how often that happens. Covering arrivals needs a rule about the chunk *before* the last one.
 
+**Read the fragility as an artifact of the stagger, not as the feature's limit.** Those arms sent the second
+request 4.6 / 5.2 / 5.8 s after the first by hand. In the two-lanes-of-one-chunk arms, where both requests
+were submitted together, the fold fired in 6 of 9 rounds, and under load a busy box has partner lanes
+pending as its normal state. The open question is therefore aggregate behaviour at concurrency >= 2 - how
+often lanes fold when nothing is staged by hand - not whether a 200 ms arrival window can be hit.
+
 **Order a tuning option's checks cheapest-first, and build a control to see the cost.** The first version
 asked the Program (`staged_prefills_share`, which calls per staged lane) on every boundary a prefill lane
 was runnable. A lone 10,752-column prompt with nothing queued - a control built for exactly that purpose -
@@ -78,6 +77,17 @@ went 6,523 ms to 6,665 / 6,739 ms at holds of 150 / 500 ms (+2.1% / +3.3%). Scan
 answering `nothing queued` before the Program is touched brought it to 6,541 ms (+0.3%). An option that is
 off by default must not tax the path it is off on, and the tax is invisible unless an arm exists to measure
 it.
+
+**block AA's ~2x is closed, at the shape that gives the fold its best case.** Two lanes of exactly one
+3,584-token chunk: serialized they run two passes, folded one pass of 7,168 columns carries 100% of the
+pair's prompt work. Measured (pieces on, serialized and folded rounds inside the same arms): a 3,584-column
+pass is 2.08 s = **1,723 columns/s**, the 7,168-column pass is 3.77 s = **1,901 columns/s** - widening a
+pass one chunk to two buys **+10.3%**, and a two-chunk pass costs **91% of two one-chunk passes**, not the
+~50% an exchange-is-half-the-pass reading needs. The pair still improves a lot - **5.58 s → 4.01 s**
+(-28%) and 1,284 → 1,781 prompt tok/s (**+38.7%**) - but the pass-level numbers say where that came from:
+a serialized lane waits behind the other lane's pass (B's 2.08 s of work measured 3.30 s), and a fold deletes
+that queue as well as shrinking the pass. **The shared pass is a scheduling win first and an efficiency win
+second.**
 
 **How to apply**:
 * An A/B of the two-chunk fold needs `NINFER_PREFILL_BATCH_STAGED=1 NINFER_TP_PROMPT_PIECES=1`; with
