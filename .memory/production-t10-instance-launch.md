@@ -92,3 +92,23 @@ to `/dev/null`, leaves no trace. Three consequences for anyone restarting this b
 * **The capacity line is the proof of the plan.** Production reads `capacity | KV 701,888 tokens ... free
   1.54 GiB`. With the shared-prefill probe switches on the same artifact it reads **656,960** - the two-chunk
   plan's cost, about 6.4% of the pool - so a one-line grep says whether a restart took the switches.
+
+### The tuned launch script (2026-12-01): one addition, and one switch deliberately left off
+
+`/public/llm/ninfer-qwen3.8-27b-tuned.sh` is the baseline launcher plus **`NINFER_TP_PROMPT_PIECES=1`** and
+nothing else, and it takes `start|stop|status|restart` (it starts detached with `setsid`, and proves the
+start from the capacity line and the process's own `environ`). Measured at concurrency 2 and 4 with lanes of
+one chunk - production as it stands 1,170 / 1,165 columns/s; with pieces **1,391 / 1,359** - and live on the
+tuned server a single 8,444-token prompt ran at 1,645 prompt tok/s against the ~1,200 the launcher's own
+header records for this artifact.
+
+`NINFER_PREFILL_BATCH_STAGED` is **not** set, on purpose: it is what asks the pool for the two-chunk plan
+(701,888 -> 656,960 KV tokens), and the shared pass it buys is unreachable while `--spec mtp` runs
+(`prefill batch unit refused: initial_mtp_extent`), so the pool would be paid for nothing. Measured: pieces
+alone 1,391 / 1,359, pieces plus staged batch 1,385 / 1,354 - within noise, at 6.4% of the pool. The capacity
+line is the check: a tuned start must print **701,888**; `656,960` means the staged switch crept in.
+
+**Expect about 7% run-to-run spread on these throughput numbers.** The same pieces+staged configuration
+measured 1,484 / 1,443 in one run and 1,385 / 1,354 in another, hours apart, with the same lanes and the same
+argv. A single-arm comparison under ~10% is not a result here; repeat it or interleave the arms in one
+process.
