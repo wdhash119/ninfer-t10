@@ -18,3 +18,14 @@ CompileFlags:
     - -rdc=true
   # The two CUDA flags that used to live here (sm_120a and a /usr/local/cuda-13.1 path) are now
   # removed above: they described one specific box and broke parsing on every other one.
+  #
+  # The include roots, added rather than left to discovery. compile_commands.json carries them for
+  # translation units, but a header opened on its own - or any file clangd has no command for - is
+  # otherwise parsed with no -I at all, and its first #include fails and everything below cascades:
+  # "ninfer/observability/resources.h file not found", then "Unknown type name 'namespace'" on the
+  # first namespace line, which reads as two blocking errors in a header that compiles clean. Same
+  # shape as the CUDA flags above, opposite direction: there the flags named one machine and broke
+  # parsing, here the missing ones do.
+  Add:
+    - -I${workspaceRoot}/include
+    - -I${workspaceRoot}/src
