@@ -83,3 +83,27 @@ a production stop/start cycle (~10 min). The recipe below is what finally worked
 **Related:** [[production-t10-instance-launch]], [[monitor-start-runs-under-sh-dash]],
 [[prefill-is-exclusive-not-saturated]], [[agentic-ab-runner-t10-adaptation]],
 [[shared-pass-wider-than-one-chunk]]
+
+**Verify the listener's identity, not just `health=200`.** A probe run of three arms measured the live
+production server three times: the pid file was stale, `stop_server` killed a process that did not exist, and
+`wait_health` saw the port answering immediately and called it a successful restart. The tell was
+`health=200 after 0s` - a cold start on this box takes ~45 s. A restart is only proven by the listener's
+command line and start time (`ss -ltnp` for the pid, `ps -o lstart,args` against what the arm intended), and
+a probe server that cannot bind the port exits without leaving anything in the arm's log. Related: read the
+port as free (`curl` returning `000`) before launching, and never send a restart's output to `/dev/null` -
+one died inside a minute and took its reason with it.
+
+**The launcher is the config, and it passes flags through.** `/public/llm/ninfer-qwen3.8-27b.sh` now holds
+production's whole configuration as CLI flags and no longer matches the env-var launch that probe scripts used
+to hand-roll; `models/Qwen3.8-27B` is gone, replaced by
+`/public/llm/models/qwen/ninfer-qwen3.8-27b/qwen3.8-27b-coder390-q4lynnstyle-q8mtp.ninfer` with
+`--prefill-chunk 4096`, `--max-concurrency 8`, `--concurrent-prefill`, `--prefill-stall-budget-ms 25` and
+MTP3. It `exec`s with `"${@:2}"` appended, so an arm is `bash launcher.sh dummy --probe-flags` with probe env
+exported - which keeps every production flag intact instead of duplicating a list that drifts. It manages no
+pid file, so stop by matching the listener's own command line.
+
+**`prefill batch | one-pass route off` is not about tensor-parallel pieces.** That line prints
+`service.batches_prefill()` - whether a whole prompt fits one pass. Pieces have no startup line at all; the
+decision is `tensor_parallel_prompt_pieces_enabled()` in `execution/text.cpp`, which is
+`NINFER_TP_PROMPT_PIECES` if set and otherwise the device tier. Reading "route off" as "pieces refused" sent
+a probe chasing a refusal that had not happened.

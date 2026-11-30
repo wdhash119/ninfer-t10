@@ -353,3 +353,16 @@ a partner's unit fits the room - which is the ordinary state of a busy box, not 
 run does not show, and what decides whether any of it reaches production, is the aggregate under
 concurrency: 18 rounds contained 6 folds, all of them from requests submitted together, so a burst of
 chunk-sized prefills should fold often and a trickle never. That has not been measured.
+
+## 现场变动 / What this note's numbers were measured on
+
+Production moved while these arms were being run: the artifact is now
+`qwen3.8-27b-coder390-q4lynnstyle-q8mtp.ninfer`, configured through CLI flags in `/public/llm/ninfer-qwen3.8-27b.sh`
+at `--prefill-chunk 4096`, `--max-concurrency 8`, `--concurrent-prefill`, `--prefill-stall-budget-ms 25` and
+MTP3. Every width above - 3,584-token lanes, 7,168-column passes - belongs to the previous artifact at chunk
+3,584 with exclusive prefill, and a two-chunk pass on the current configuration is 8,192 columns. Whether
+`--concurrent-prefill` and a batched pass coexist has not been tested: the pieces work assumes a prefill pass
+owns the device, and production now overlaps prefill with decode on purpose.
+
+One figure did carry over. With the probe switches on the new artifact the pool read **656,960 KV tokens**,
+against **701,888** with them off - the two-chunk plan costs about 6.4% of the pool there as well.
