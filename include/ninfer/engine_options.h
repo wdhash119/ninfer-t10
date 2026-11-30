@@ -639,6 +639,14 @@ struct EngineOptions {
     // shorter step reads the weights for fewer tokens. 0 runs the planned chunk; at most 60000.
     // Qwen3.5-family models only.
     std::uint32_t prefill_stall_budget_ms = 0;
+    // Hold a prompt's last chunk for up to this many milliseconds beyond the moment it becomes runnable,
+    // when a queued request whose whole prompt fits the room that chunk leaves in the same pass is
+    // waiting. A request can join a prefill already under way only while every staged prefill is down to a
+    // last chunk that can share a pass - the same window that admits it - and that window opens exactly
+    // when the last chunk is what is left, so an arrival a few hundred milliseconds later had nowhere to
+    // go and computed a pass of its own. 0 runs a last chunk as soon as it is runnable; at most 2000.
+    // Nothing is held when no waiting request could fit the pass, so a lone prompt never pays for it.
+    std::uint32_t prefill_fold_hold_ms = 0;
     // Prefill with the fast INT8-KV prompt-attention kernel and round prefill_chunk down to whole
     // prompt-attention waves. Off keeps the default kernel and the requested chunk.
     bool fast_prefill_kernel           = false;

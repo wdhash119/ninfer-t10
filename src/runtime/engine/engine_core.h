@@ -117,6 +117,7 @@ public:
           // charges of cut steps use the unit the service projection counts.
           prefill_chunk_(std::max<std::uint32_t>(instance.program->prefill_chunk(), 1)),
           pacing_(options.prefill_stall_budget_ms, context_cost),
+          prefill_fold_hold_ms_(options.prefill_fold_hold_ms),
           resources_(make_resource_manager(options, std::move(context_cost))),
           suspend_options_(options.suspend) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
@@ -2472,6 +2473,54 @@ private:
         return true;
     }
 
+    // A last prompt chunk that could carry a queued request waits for it, up to prefill_fold_hold_ms.
+    //
+    // A request joins a prefill that is already under way only while every staged prefill is down to a last
+    // chunk able to share a pass - staged_prefills_share above, the same predicate that gates this
+    // request's admission - and that window opens at the moment the last chunk is what is left. Without a
+    // hold the chunk is picked in the same breath the window opens, so a request that is queued but not yet
+    // admitted - admission is gated by page free, membership and the same share test - watches the fold it
+    // could have joined run past it. Waiting costs little: the worker loop already waits a millisecond per
+    // iteration, and admission runs first in each one.
+    //
+    // What it does not reach, measured on the 2026-11-30 arms: a request that arrives *after* the last
+    // chunk was picked. There was nothing queued at the decision then, so no amount of holding could have
+    // known to wait; covering that needs a rule about the chunk before the last one, not this one. The
+    // checks are ordered for the case that dominates in production - nothing queued - so the option costs
+    // the common path one mutex-guarded emptiness test per boundary rather than a Program call; a pass
+    // with no room, a lone prompt, and a chunk nothing could join all return without touching the Program.
+    [[nodiscard]] bool hold_last_chunk_for_partner(std::uint32_t chunk) {
+        if (prefill_fold_hold_ms_ == 0) { return false; }
+        const std::uint32_t capacity = instance_.program->prefill_batch_capacity();
+        if (chunk == 0 || chunk >= capacity) { return false; }
+        const std::uint32_t room = capacity - chunk;
+        if (!queued_request_fits(room)) { return false; }
+        if (fold_hold_started_) {
+            if (Clock::now() - *fold_hold_started_ >=
+                std::chrono::milliseconds(prefill_fold_hold_ms_)) {
+                fold_hold_started_.reset();
+                return false;
+            }
+            return true;
+        }
+        if (!staged_prefills_share()) { return false; }
+        fold_hold_started_ = Clock::now();
+        ++cumulative_stats_.prefill_fold_holds;
+        return true;
+    }
+
+    // A queued request whose whole prompt fits in `room` columns. The whole prompt, not what prefix reuse
+    // may leave of it: a lane joins a pass with the columns it still has to compute, and crediting reuse
+    // here would hold the chunk for a partner that cannot fit once its reuse is spent.
+    [[nodiscard]] bool queued_request_fits(std::uint32_t room) const {
+        std::lock_guard lock(queue_mutex_);
+        for (const auto& queued : pending_) {
+            const std::uint32_t waiting = queued->prompt_summary.prompt_tokens;
+            if (waiting != 0 && waiting <= room) { return true; }
+        }
+        return false;
+    }
+
     [[nodiscard]] std::optional<std::uint32_t> runnable_prefill_lane() const {
         return scheduler_.select_runnable_prefill_lane(
             max_concurrency_, [&](std::uint32_t lane) -> std::optional<std::uint32_t> {
@@ -3679,9 +3728,15 @@ private:
                         throw std::logic_error("prefill owner has no active Engine request");
                     }
                 }
-                const std::optional<std::uint32_t> next_lane = runnable_prefill_lane();
+                // Not const: a held last chunk clears it, so the iteration falls through to admission
+                // and decode and decides again after the loop's millisecond wait.
+                std::optional<std::uint32_t> next_lane = runnable_prefill_lane();
                 std::uint32_t next_unit = next_lane ? remaining_prompt(*next_lane) : 0U;
-                if (next_lane) {
+                if (next_lane && hold_last_chunk_for_partner(next_unit)) {
+                    // Held, so nothing is runnable in this direction: the loop's own millisecond wait is
+                    // the hold, and the next iteration admits the partner before deciding again.
+                    next_lane = std::nullopt;
+                } else if (next_lane) {
                     if (const std::uint32_t cap = paced_prefill_cap(*next_lane)) {
                         next_unit = std::min(next_unit, cap);
                     }
@@ -3836,6 +3891,11 @@ private:
     const std::uint32_t prefill_chunk_;
     // Declared before resources_, which takes the cost model this copies.
     PrefillPacing pacing_;
+    // How long a shareable last prompt chunk may wait for a queued request that could join its pass
+    // (EngineOptions::prefill_fold_hold_ms), and when the current wait started. One wait per chunk, owned
+    // by the worker thread alone.
+    const std::uint32_t prefill_fold_hold_ms_;
+    std::optional<Clock::time_point> fold_hold_started_;
     ResourceManagement resources_;
     std::unique_ptr<NgramArchive> ngram_archive_;
 

@@ -227,6 +227,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                others generate (0: chunk / 64; 1 alternates)\n"
            "  --prefill-stall-budget-ms N   cut a prefill step to about N ms while others\n"
            "                                generate (0: the whole chunk; Qwen3.5 family)\n"
+           "  --prefill-fold-hold-ms N      a prompt's last chunk waits up to N ms for a queued\n"
+           "                                request that could share the pass (0: run it now)\n"
            "  --default-max-tokens N        output limit of a request that sets none\n"
            "                                (default: the largest budget that still lets\n"
            "                                every lane be admitted at once, the remaining\n"
@@ -888,6 +890,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 require_value("--prefill-stall-budget-ms"), "prefill-stall-budget-ms"));
             if (options.prefill_stall_budget_ms > 60000) {
                 throw std::invalid_argument("--prefill-stall-budget-ms must be in [0,60000]");
+            }
+            continue;
+        }
+        if (arg == "--prefill-fold-hold-ms") {
+            options.prefill_fold_hold_ms = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--prefill-fold-hold-ms"), "prefill-fold-hold-ms"));
+            if (options.prefill_fold_hold_ms > 2000) {
+                throw std::invalid_argument("--prefill-fold-hold-ms must be in [0,2000]");
             }
             continue;
         }

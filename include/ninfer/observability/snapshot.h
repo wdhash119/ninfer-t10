@@ -72,6 +72,11 @@ struct RuntimeStats {
     // sum of the requests in them.
     std::uint64_t shared_prefill_passes     = 0;
     std::uint64_t shared_prefill_requests   = 0;
+    // Prompts whose last chunk was held back for a queued request that could have shared the pass
+    // (EngineOptions::prefill_fold_hold_ms). Counted once per held chunk, not once per iteration of the
+    // wait: a hold that ended in a fold shows up here and in shared_prefill_passes, and one that did not
+    // shows up here alone.
+    std::uint64_t prefill_fold_holds        = 0;
     std::uint32_t running_requests          = 0;
     std::uint32_t prefilling_requests       = 0;
     std::uint32_t decode_ready_requests     = 0;

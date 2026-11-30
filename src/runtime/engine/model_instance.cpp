@@ -44,6 +44,10 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 constexpr std::uint32_t kMaximumDecodeRoundsPerPrefill = 4096;
+// A held last chunk delays its own request by at most this much, and the hold is only taken when a
+// waiting request could share the pass. Beyond a couple of seconds a prompt is better off running the
+// chunk it has and letting the arrival compute its own.
+constexpr std::uint32_t kMaximumPrefillFoldHoldMs = 2000;
 
 void validate_options(const EngineOptions& options) {
     if (options.artifact_path.empty()) {
@@ -111,6 +115,9 @@ void validate_options(const EngineOptions& options) {
     }
     if (options.prefill_stall_budget_ms > runtime::kMaximumPrefillStallBudgetMs) {
         throw std::invalid_argument("Engine prefill_stall_budget_ms must be in [0,60000]");
+    }
+    if (options.prefill_fold_hold_ms > kMaximumPrefillFoldHoldMs) {
+        throw std::invalid_argument("Engine prefill_fold_hold_ms must be in [0,2000]");
     }
     if (options.enable_vision && options.media_live_bytes == 0) {
         throw std::invalid_argument(

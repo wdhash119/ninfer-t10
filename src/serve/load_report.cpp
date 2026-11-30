@@ -73,7 +73,8 @@ Json load_report(const LoadCapacity& capacity, const LoadSample& sample) {
                           {"decode_rounds", stats.decode_rounds},
                           {"decode_row_rounds", stats.decode_row_rounds},
                           {"shared_prefill_passes", stats.shared_prefill_passes},
-                          {"shared_prefill_requests", stats.shared_prefill_requests}}},
+                          {"shared_prefill_requests", stats.shared_prefill_requests},
+                          {"prefill_fold_holds", stats.prefill_fold_holds}}},
     };
     return report;
 }
