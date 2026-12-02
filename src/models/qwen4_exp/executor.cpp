@@ -563,19 +563,25 @@ struct MoePlan {
     std::uint32_t expert_begin = 0, expert_end = 0;
     std::uint32_t group_begin = 0, group_end = 0;
     bool iq1m_matrix = true; // ExecutorOptions::iq1m_matrix
+    bool nvfp4_a4    = false; // ExecutorOptions::nvfp4_a4
 
     [[nodiscard]] ops::GgufMoeWeights banks() const {
-        return {gate.view(),
-                up.view(),
-                down.view(),
-                shared_gate_table.view(),
-                shared_up_table.view(),
-                shared_down_table.view(),
-                static_cast<std::int32_t>(gate.pointers.size()),
-                device_resident,
-                shared_gate_table.rows > 0 ? shared_gate_table.rows : 640,
-                iq1m_matrix,
-                static_cast<const float*>(expert_scales.data)};
+        ops::GgufMoeWeights out{gate.view(),
+                                up.view(),
+                                down.view(),
+                                shared_gate_table.view(),
+                                shared_up_table.view(),
+                                shared_down_table.view(),
+                                static_cast<std::int32_t>(gate.pointers.size()),
+                                device_resident,
+                                shared_gate_table.rows > 0 ? shared_gate_table.rows : 640,
+                                iq1m_matrix,
+                                static_cast<const float*>(expert_scales.data)};
+        for (ops::GgufExpertTable* table :
+             {&out.gate, &out.up, &out.down, &out.shared_gate, &out.shared_up, &out.shared_down}) {
+            table->a4 = nvfp4_a4;
+        }
+        return out;
     }
     // The latent call over `routed`'s routed and shared tables (banks(), pooled() or cached()).
     [[nodiscard]] ops::GgufLatentWeights latent_banks(const ops::GgufMoeWeights& routed) const {
@@ -588,6 +594,8 @@ struct MoePlan {
         out.shared_down     = routed.shared_down;
         out.encode          = latent->encode.view();
         out.decode          = latent->decode.view();
+        out.encode.a4       = nvfp4_a4;
+        out.decode.a4       = nvfp4_a4;
         out.labels          = static_cast<const std::int32_t*>(latent->labels.data);
         out.expert_scales   = static_cast<const float*>(latent->expert_scales.data);
         out.column_scale    = static_cast<const float*>(latent->column_scale.data);
@@ -910,6 +918,9 @@ struct Executor::Impl {
     NgramHashConstants ngram;
     std::unique_ptr<NgramTableReader> table;
     std::unique_ptr<NgramDraftPrefetch> draft_prefetch;
+    // A verification's prefetch callback may still read the prefetch's host state until the head
+    // stream passes it: commit() waits for it, settle_verification_prefetch() otherwise.
+    bool verification_prefetch_pending = false;
     // Native host banks use the CPU/GPU scheduler; GGUF banks retain their mapped-host route.
     std::vector<std::size_t> hybrid_layers;
     // The rank of the first PLE layer, whose staging buffer the rows are read into; whether this
@@ -1058,6 +1069,10 @@ struct Executor::Impl {
     // tokens read; wider calls read the rank's staging copy. Zero: every layer resident.
     std::uint32_t stream_slots = 0, stream_width = 0;
     std::uint32_t max_logit_rows = 0;
+    // A verification takes at most kMaximumSpeculativeRows sequences; more decode in plain steps.
+    [[nodiscard]] std::uint32_t speculative_rows() const noexcept {
+        return std::min(options.sequences, kMaximumSpeculativeRows);
+    }
     ExecutorMemory memory;
     std::vector<std::uint64_t> row_ids;
     std::vector<std::uint8_t> row_bytes_host;
@@ -1207,6 +1222,10 @@ struct Executor::Impl {
     // group_workspace_from on) is a cache slot between prompts, as the span's stack is.
     static constexpr std::uint32_t kGroupTokens = 6144;
     static constexpr std::size_t kGroupShare    = 4;
+    // Device experts: the memory a span leaves free at least (allocate_device_span), and the
+    // workspace of a group's expert call, beside the rank's.
+    static constexpr std::size_t kDeviceSpanReserve = 1ULL << 30;
+    std::unique_ptr<DeviceArena> group_arena;
     std::uint32_t span_group = 1;
     std::size_t start_free_bytes                = 0;
     std::size_t group_workspace_from            = 0;
@@ -1278,13 +1297,13 @@ struct Executor::Impl {
                                             "under tensor parallelism, not over pipeline stages");
             }
             verify_width = options.draft_tokens + 1;
-            if (verify_width * options.sequences > options.prefill_chunk) {
+            if (verify_width * speculative_rows() > options.prefill_chunk) {
                 throw std::invalid_argument(
-                    "qwen4_exp: the prefill chunk must hold a verification of every sequence, (" +
-                    std::to_string(verify_width) + " tokens) x " +
-                    std::to_string(options.sequences));
+                    "qwen4_exp: the prefill chunk must hold a verification of every speculative "
+                    "row, (" + std::to_string(verify_width) + " tokens) x " +
+                    std::to_string(speculative_rows()));
             }
-            max_logit_rows = std::max(max_logit_rows, verify_width * options.sequences);
+            max_logit_rows = std::max(max_logit_rows, verify_width * speculative_rows());
             domain         = static_cast<std::int32_t>(model.resources().public_token_count);
         }
         pages          = (options.max_context + kPagedKVPageSize - 1) / kPagedKVPageSize;
@@ -1351,6 +1370,17 @@ struct Executor::Impl {
             (residency != ExpertResidency::Host || native_host)) {
             throw std::invalid_argument("--expert-prefill-buffers needs GGUF host experts");
         }
+        const float route_bias = options.hybrid_experts.route_bias;
+        if (!(route_bias >= 0 && route_bias <= 1)) {
+            throw std::invalid_argument("the expert route bias takes a finite value in 0..1");
+        }
+        if (route_bias > 0 && (residency == ExpertResidency::Device || native_host ||
+                               options.hybrid_experts.mapped_misses || model.tensor_parallel())) {
+            throw std::invalid_argument(
+                "--expert-route-bias needs GGUF host or disk experts with staged misses and no "
+                "--tensor-parallel (native host experts keep their cache's contents on the host, "
+                "and tensor-parallel devices would each route by their own cache)");
+        }
         plan_segments();
         allocate_ranks();
         allocate_exchange();
@@ -1360,6 +1390,7 @@ struct Executor::Impl {
         if (verify_width > 0) { allocate_speculation(); }
         allocate_span();
         if (dflash2_operands || (verify_width > 0 && options.dspine)) { allocate_drafter(); }
+        allocate_device_span();
         allocate_cache();
         require_wide_route();
         memory.streamed_kv = stream_slots != 0;
@@ -1635,7 +1666,7 @@ struct Executor::Impl {
         const std::uint32_t window = drafter_window();
         const std::uint32_t span   = planned_span_tokens();
         const std::uint32_t prompt = std::max(options.prefill_chunk, span);
-        return std::max({verify_width * options.sequences,
+        return std::max({verify_width * speculative_rows(),
                          std::min(prompt, window * options.sequences), std::min(span, 2 * window)});
     }
 
@@ -1713,6 +1744,7 @@ struct Executor::Impl {
         plan.moe.router = direct(model, lw.moe.router, {h, static_cast<std::int32_t>(experts)});
         plan.moe.shared_gate = direct(model, lw.moe.shared_score, {h});
         plan.moe.iq1m_matrix = options.iq1m_matrix;
+        plan.moe.nvfp4_a4    = options.nvfp4_a4;
         if (lw.moe.expert_scales) {
             plan.moe.expert_scales = direct(model, *lw.moe.expert_scales,
                                             {3, static_cast<std::int32_t>(experts)}, DType::FP32);
@@ -2426,7 +2458,7 @@ struct Executor::Impl {
     // projections, the PLE layer's normalised convolution input and scratch states; on the head
     // rank the MTP chain's tokens and positions.
     void allocate_speculation() {
-        const std::uint64_t columns = std::uint64_t(verify_width) * options.sequences;
+        const std::uint64_t columns = std::uint64_t(verify_width) * speculative_rows();
         const std::uint64_t index_rows =
             std::uint64_t(config.indexer_n_heads + 1) * config.indexer_head_dim;
         const std::uint64_t stack_width = std::uint64_t(config.hc_count) * config.hidden_size;
@@ -2447,7 +2479,7 @@ struct Executor::Impl {
                 const auto& pool = rank.gdn->spec();
                 const GdnReplayRecordSpec spec{
                     .layers          = static_cast<std::int32_t>(pool.layers),
-                    .record_capacity = static_cast<std::int32_t>(options.sequences),
+                    .record_capacity = static_cast<std::int32_t>(speculative_rows()),
                     .width           = static_cast<std::int32_t>(verify_width),
                     .conv_channels   = pool.conv_channels,
                     .qk_heads        = static_cast<std::int32_t>(
@@ -2483,7 +2515,7 @@ struct Executor::Impl {
         RankBinding bind(device, head);
         if (mtp) {
             const std::uint64_t cells = std::max<std::uint64_t>(
-                options.prefill_chunk, std::uint64_t(verify_width) * options.sequences);
+                options.prefill_chunk, std::uint64_t(verify_width) * speculative_rows());
             mtp_ids       = DeviceBuffer(cells * 4);
             mtp_positions = DeviceBuffer(cells * 4);
             mtp_rope      = DeviceBuffer(cells * 4);
@@ -2913,7 +2945,8 @@ struct Executor::Impl {
         miss.staging_bytes  = kStagingBytes;
         miss.tail_skip_rank = options.hybrid_experts.tail_skip_rank;
         miss.disk = ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct};
-        const std::uint32_t joint = verify_width * options.sequences;
+        // A verification's tokens, or a plain step's one token per sequence.
+        const std::uint32_t joint = std::max(verify_width * speculative_rows(), options.sequences);
         const bool pooled = std::all_of(layers.begin(), layers.end(), [&](const auto& plan) {
             return plan.rank < slot_pools.size() && slot_pools[plan.rank].slots != 0;
         });
@@ -3825,7 +3858,7 @@ struct Executor::Impl {
         if (!verifying) { return nullptr; }
         const std::uint64_t rows =
             std::uint64_t(config.indexer_n_heads + 1) * config.indexer_head_dim;
-        const std::uint64_t columns = std::uint64_t(verify_width) * options.sequences;
+        const std::uint64_t columns = std::uint64_t(verify_width) * speculative_rows();
         return static_cast<std::byte*>(rank.index_records.p) +
                (qsa_local[index] * columns + std::uint64_t(column)) * rows * 2;
     }
@@ -4313,8 +4346,16 @@ struct Executor::Impl {
         Tensor weights(rank.route_weights, DType::FP32, {top, t});
         Tensor shared(rank.route_shared, DType::FP32, {t});
         auto scope = rank.workspace->scope();
+        // The route bias toward the experts the device holds: a text layer's decode and
+        // verification calls (HybridExpertOptions::route_bias).
+        const float bias = options.hybrid_experts.route_bias;
+        const ExpertRouteBias held =
+            misses && bias > 0 && index < layers.size() &&
+                    (!prompt_pass || options.hybrid_experts.route_bias_prompts)
+                ? misses->route_bias(index, bias)
+                : ExpertRouteBias{};
         ops::moe_route(Tensor(rank.mixed, DType::BF16, {h, t}), m.router, m.shared_gate,
-                       *rank.workspace, ids, weights, shared, rank.stream, route_done(rank));
+                       *rank.workspace, ids, weights, shared, rank.stream, route_done(rank), held);
     }
 
     void run_moe(const LayerPlan& plan, RankState& rank, std::int32_t t, std::size_t index) {
@@ -5363,17 +5404,22 @@ struct Executor::Impl {
         }
     }
 
-    // The tokens a prompt span takes, 0 without spans. Spans need one device and GGUF experts off
-    // the GPU: a host layer's wide calls copy every uncached expert of the layer into the pool,
+    // The tokens a prompt span takes, 0 without spans. Spans need one device and GGUF or latent
+    // experts: a host layer's wide calls copy every uncached expert of the layer into the pool,
     // and a disk layer's read the ones its slots lack, which the chunks before them in the span
-    // left there; per span instead of per chunk.
+    // left there; per span instead of per chunk. Device experts run a span's consecutive chunks
+    // in one expert call (device_groups), so that several prompts read the layer's experts once;
+    // their span is the widest that the memory left beside the caches holds
+    // (allocate_device_span), which may be none.
     [[nodiscard]] std::uint32_t planned_span_tokens() const {
         const bool native = std::any_of(layers.begin(), layers.end(),
                                         [](const LayerPlan& plan) { return plan.moe.native.has_value(); });
-        // One device: its segments split only where the PLE layer's rows arrive.
+        // One device: its segments split only where the PLE layer's rows arrive. A span runs on
+        // rank 0 alone, so tensor parallelism, whose layers keep every rank on rank 0's segments,
+        // feeds a prompt a chunk at a time, as pipeline stages do.
         const bool one_rank = std::all_of(segments.begin(), segments.end(),
                                           [](const Segment& segment) { return segment.rank == 0; });
-        if (model.options().experts == ExpertResidency::Device || native || !one_rank) { return 0; }
+        if (native || !one_rank || model.tensor_parallel()) { return 0; }
         const std::uint32_t tokens =
             std::min<std::uint32_t>(options.max_context, span_chunks * options.prefill_chunk);
         return tokens > options.prefill_chunk ? tokens : 0;
@@ -5390,7 +5436,7 @@ struct Executor::Impl {
         }
         const std::uint64_t further =
             std::uint64_t(kLoneSpanChunks - kSpanChunks) * options.prefill_chunk;
-        if (options.sequences != 1 ||
+        if (options.sequences != 1 || device_groups() ||
             options.max_context <= kSpanChunks * options.prefill_chunk) {
             return;
         }
@@ -5421,6 +5467,12 @@ struct Executor::Impl {
         return least;
     }
 
+    // Whether a span's expert groups run over device banks: any run of consecutive chunks wider
+    // than the decode form, up to the whole span, takes one expert call (group_end).
+    [[nodiscard]] bool device_groups() const {
+        return model.options().experts == ExpertResidency::Device;
+    }
+
     // The most tokens a group of `chunks` chunks holds: a span holds no more than its planes do.
     [[nodiscard]] std::uint32_t group_tokens(std::uint32_t chunks) const {
         return std::min(chunks * options.prefill_chunk, planned_span_tokens());
@@ -5441,9 +5493,57 @@ struct Executor::Impl {
                               : 0;
     }
 
+    // Host and disk experts' span, sized before the expert cache takes the memory left.
     void allocate_span() {
         const std::uint32_t tokens = planned_span_tokens();
-        if (tokens == 0) { return; }
+        if (tokens == 0 || device_groups()) { return; }
+        span_group = planned_group_chunks();
+        allocate_span_planes(tokens, span_group > 1 ? group_tokens(span_group) : 0);
+    }
+
+    // Device experts' span, once the caches and the drafter are in: the widest of kSpanChunks,
+    // half and a quarter as many chunks whose planes, group planes and expert-call workspace fit
+    // the memory free then, less kDeviceSpanReserve or a quarter of it (for the graphs and what
+    // the Engine allocates later). None fits: no span, and every prompt call runs alone as it did.
+    void allocate_device_span() {
+        const std::uint32_t planned = planned_span_tokens();
+        if (planned == 0 || !device_groups()) { return; }
+        RankBinding bind(device, 0);
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const std::size_t reserve = std::max<std::size_t>(kDeviceSpanReserve, free / 4);
+        if (free <= reserve) { return; }
+        for (std::uint32_t chunks = span_chunks; chunks >= 2; chunks /= 2) {
+            const std::uint32_t tokens = std::min(chunks * options.prefill_chunk, planned);
+            if (tokens <= options.prefill_chunk) { return; }
+            const std::uint64_t call = gguf_experts() ? group_workspace(tokens) : 0;
+            if (span_plane_bytes(tokens, tokens) + call > free - reserve) { continue; }
+            allocate_span_planes(tokens, tokens);
+            if (call > 0) {
+                group_arena = std::make_unique<DeviceArena>(call);
+                memory.ranks[0].workspace_bytes += call;
+            }
+            return;
+        }
+    }
+
+    // The bytes allocate_span_planes() takes for a span of `tokens` and groups of `group`.
+    [[nodiscard]] std::uint64_t span_plane_bytes(std::uint32_t tokens, std::uint32_t group) const {
+        const std::uint64_t t = tokens;
+        std::uint64_t bytes   = t * (std::uint64_t(config.hc_count) * config.hidden_size * 4 + 4 +
+                                   4 + std::uint64_t(config.hidden_size) * 2 + config.hc_count * 4);
+        if (vision_context) { bytes += t * 3 * 4; }
+        if (table) {
+            bytes += t * config.ngram_heads() * ops::ngram_row_bytes(options.ngram->format);
+        }
+        bytes += std::uint64_t(group) *
+                 (2 * std::uint64_t(config.num_experts_per_tok) * 4 + 4 + config.hidden_size * 4);
+        return bytes;
+    }
+
+    // A span of `tokens`: its stacks, staged positions and n-gram rows, and with `group` > 0 the
+    // routes and output of an expert group of that many tokens.
+    void allocate_span_planes(std::uint32_t tokens, std::uint32_t group) {
         span_tokens       = tokens;
         const auto width  = std::size_t(config.hc_count) * config.hidden_size;
         RankBinding bind(device, 0);
@@ -5465,14 +5565,12 @@ struct Executor::Impl {
             span_host_rows = std::make_unique<PinnedHostBuffer>(span_rows.bytes);
             bytes += span_rows.bytes;
         }
-        span_group = planned_group_chunks();
-        if (span_group > 1) {
-            const std::size_t group = group_tokens(span_group);
-            const std::size_t pairs = group * config.num_experts_per_tok;
+        if (group > 0) {
+            const std::size_t pairs = std::size_t(group) * config.num_experts_per_tok;
             span_ids     = DeviceBuffer(pairs * 4);
             span_weights = DeviceBuffer(pairs * 4);
-            span_shared  = DeviceBuffer(group * 4);
-            span_y       = DeviceBuffer(group * config.hidden_size * 4);
+            span_shared  = DeviceBuffer(std::size_t(group) * 4);
+            span_y       = DeviceBuffer(std::size_t(group) * config.hidden_size * 4);
             bytes += span_ids.bytes + span_weights.bytes + span_shared.bytes + span_y.bytes;
         }
         memory.ranks[0].workspace_bytes += bytes;
@@ -5493,8 +5591,15 @@ struct Executor::Impl {
     // full pool and kPrefetchTokens or more, so that it runs from the layer's prefetched pool copy;
     // a narrow chunk (narrow_chunk) runs alone, as forward() runs it.
     [[nodiscard]] std::size_t group_end(std::span<const SpanChunk> chunks, std::size_t first) const {
-        if (span_group == 1 || slot_pools.empty() || slot_pools[0].slots < config.num_experts ||
-            narrow_chunk(chunks[first].count)) {
+        if (narrow_chunk(chunks[first].count)) { return first + 1; }
+        if (device_groups()) {
+            // Over device banks every row's products and fixed-point sums are those of its chunk
+            // alone, so a group takes any run of wider chunks the span holds.
+            std::size_t last = first + 1;
+            while (last < chunks.size() && !narrow_chunk(chunks[last].count)) { ++last; }
+            return last;
+        }
+        if (span_group == 1 || slot_pools.empty() || slot_pools[0].slots < config.num_experts) {
             return first + 1;
         }
         std::size_t last = std::min<std::size_t>(chunks.size(), first + span_group);
@@ -5539,6 +5644,21 @@ struct Executor::Impl {
         Tensor ids(ids_p, DType::I32, {top, t});
         Tensor weights(weights_p, DType::FP32, {top, t});
         Tensor shared(shared_p, DType::FP32, {t});
+        if (device_groups()) {
+            // The group's rows over the device banks, as run_moe() runs a chunk's.
+            const Tensor mixed(rank.mixed, DType::BF16, {h, t});
+            Tensor y(span_y.p, DType::FP32, {h, t});
+            if (m.latent) {
+                // In slices of the rank's workspace, as host experts' groups run.
+                auto scope = rank.workspace->scope();
+                ops::moe_latent_gguf(mixed, ids, weights, shared, m.latent_banks(), *rank.workspace,
+                                     y, st);
+                return;
+            }
+            auto scope = group_arena->scope();
+            ops::moe_experts_gguf(mixed, ids, weights, shared, m.banks(), *group_arena, y, st);
+            return;
+        }
         void* const own_y = rank.y;
         rank.y            = span_y.p;
         bool pooled       = false;
@@ -6336,8 +6456,8 @@ struct Executor::Impl {
             }
         }
         // Batches of several sequences run eagerly: their first passes load the kernels of their
-        // widths now, a plain step of every batch size, then a verification of every sequence at
-        // the full width with the drafts before it.
+        // widths now, a plain step of every batch size, then a verification of the widest round
+        // (at most kMaximumSpeculativeRows sequences) at the full width with the drafts before it.
         std::vector<std::uint32_t> batch{sequence};
         for (std::uint32_t s = 1; s < options.sequences; ++s) {
             reset(s);
@@ -6347,15 +6467,19 @@ struct Executor::Impl {
                 decode(batch, std::vector<std::int32_t>(batch.size(), kToken));
             }
         }
-        const bool round = batch.size() > 1 && (mtp || drafter) &&
-                           std::all_of(batch.begin(), batch.end(), [&](std::uint32_t s) {
-                               return can_draft(s) && fits(s, verify_width);
-                           });
+        const std::span<const std::uint32_t> verified_batch =
+            std::span(batch).first(std::min<std::size_t>(batch.size(), speculative_rows()));
+        const bool round = verified_batch.size() > 1 && (mtp || drafter) &&
+                           std::all_of(verified_batch.begin(), verified_batch.end(),
+                                       [&](std::uint32_t s) {
+                                           return can_draft(s) && fits(s, verify_width);
+                                       });
         if (round) {
-            std::vector<std::int32_t> batch_drafts(batch.size() * options.draft_tokens);
-            draft(batch, std::vector<std::int32_t>(batch.size(), kToken), batch_drafts);
-            verify(batch, std::vector<std::int32_t>(batch.size() * verify_width, kToken));
-            commit(batch, std::vector<std::uint32_t>(batch.size(), 1));
+            const std::size_t rows = verified_batch.size();
+            std::vector<std::int32_t> batch_drafts(rows * options.draft_tokens);
+            draft(verified_batch, std::vector<std::int32_t>(rows, kToken), batch_drafts);
+            verify(verified_batch, std::vector<std::int32_t>(rows * verify_width, kToken));
+            commit(verified_batch, std::vector<std::uint32_t>(rows, 1));
         }
         for (const std::uint32_t s : batch) { reset(s); }
         for (auto& rank : ranks) {
@@ -6629,6 +6753,7 @@ struct Executor::Impl {
             for (const auto* sequence : drafting) { contexts.push_back(sequence->context); }
             const std::size_t hinted =
                 extents.empty() ? k : *std::max_element(extents.begin(), extents.end());
+            settle_verification_prefetch();
             draft_prefetch->begin(std::move(contexts), anchors);
             draft_prefetch->hint(std::span<const std::int32_t>(out.data(), out.size()), stride,
                                  hinted);
@@ -7125,6 +7250,7 @@ struct Executor::Impl {
         if (draft_prefetch) {
             std::vector<NgramContext> contexts;
             for (const auto* sequence : drafting) { contexts.push_back(sequence->context); }
+            settle_verification_prefetch();
             draft_prefetch->begin(std::move(contexts), anchors);
         }
         auto* ids        = static_cast<std::int32_t*>(mtp_ids.p);
@@ -7252,6 +7378,17 @@ struct Executor::Impl {
         return static_cast<std::uint32_t>(ran);
     }
 
+    // Waits for a verification's n-gram prefetch callback that no commit() has waited for (a
+    // further verification or a draft before the commit, as the warm-up runs them), so that
+    // begin() and begin_verification() replace no host state the callback still reads.
+    void settle_verification_prefetch() {
+        if (!draft_prefetch || !verification_prefetch_pending) { return; }
+        RankBinding bind(device, model.head_rank());
+        CUDA_CHECK(ninfer::wait_for_stream(ranks[model.head_rank()].stream));
+        verification_prefetch_pending = false;
+        draft_prefetch->check();
+    }
+
     void verify(std::span<const std::uint32_t> batch, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {}) {
         require_drafts("verify");
@@ -7266,12 +7403,13 @@ struct Executor::Impl {
             total += width;
             w = std::max(w, width);
         }
-        if (b == 0 || b > sequences.size() || row_widths.size() != b || w > verify_width ||
+        if (b == 0 || b > speculative_rows() || row_widths.size() != b || w > verify_width ||
             tokens.size() != total ||
             std::find(row_widths.begin(), row_widths.end(), 0U) != row_widths.end()) {
             throw std::invalid_argument("qwen4_exp verify: an anchor and its drafts per sequence");
         }
         check_tokens(tokens, static_cast<std::uint32_t>(tokens.size()));
+        settle_verification_prefetch();
         active_verify_width = w;
         std::vector<Part> parts;
         verified.clear();
@@ -7315,6 +7453,7 @@ struct Executor::Impl {
                 ops::argmax_top2(logits, winners, alternatives, domain, rank.stream);
                 draft_prefetch->enqueue_verification(first, second, rank.stream);
                 draft_prefetch->join(rank.stream);
+                verification_prefetch_pending = true;
             }
         } catch (...) {
             capture   = {};
@@ -7344,12 +7483,13 @@ struct Executor::Impl {
             // Captured events encode graph dependencies; wait on the joined stream before
             // reading host callback state. Host synchronization of a captured event is invalid.
             CUDA_CHECK(ninfer::wait_for_stream(ranks[model.head_rank()].stream));
+            verification_prefetch_pending = false;
             draft_prefetch->check();
         }
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
         const std::uint64_t index_rows =
             std::uint64_t(config.indexer_n_heads + 1) * config.indexer_head_dim;
-        const std::uint64_t columns = std::uint64_t(verify_width) * options.sequences;
+        const std::uint64_t columns = std::uint64_t(verify_width) * speculative_rows();
         const auto stack_width      = std::int32_t(config.hc_count * config.hidden_size);
         const auto advance = [&](std::size_t i, std::size_t r, const LayerPlan& plan,
                                  std::size_t j, LayerState& state) {

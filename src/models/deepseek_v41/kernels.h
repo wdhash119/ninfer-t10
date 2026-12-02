@@ -27,6 +27,9 @@
 #include <cstdint>
 #include <cstring>
 
+#include "core/expert_route_bias.h"
+#include "ops/linear/gguf/ggml_bridge.h"
+
 namespace ninfer::models::deepseek_v41::kernels {
 
 // out[t][m] = sum_k w[m][k] x[t][k] in FP32 for w row-major [m][k] and x [n][k]: up to eight rows
@@ -265,11 +268,13 @@ void attention_output(const __nv_bfloat16* o, int tokens, int heads, int groups,
                       __nv_bfloat16* out, cudaStream_t stream);
 
 // The router: scores s = sqrt(softplus(logits)), the top_k experts by s + bias (lower id first on
-// equal values), each weighted s / (sum of the chosen s + 1e-20) * scale. ids/weights [T][top_k].
-// With `image` (a flag per token), an image token's bias is image_bias.
+// equal values), plus held.bias for an expert the device holds (core/expert_route_bias.h), each
+// weighted s / (sum of the chosen s + 1e-20) * scale. ids/weights [T][top_k]. With `image` (a flag
+// per token), an image token's bias is image_bias.
 void route(const float* logits, const float* bias, int tokens, int experts, int top_k, float scale,
            std::int32_t* ids, float* weights, cudaStream_t stream,
-           const float* image_bias = nullptr, const std::uint8_t* image = nullptr);
+           const float* image_bias = nullptr, const std::uint8_t* image = nullptr,
+           const ExpertRouteBias& held = {});
 
 // out[r][i] = bf16(silu(min(g, limit)) * clamp(u, -limit, limit)) for rows of [g (width);
 // u (width)] FP32 x, `x_stride` apart, g and u first multiplied by scale[r / per_token] (when
@@ -277,6 +282,13 @@ void route(const float* logits, const float* bias, int tokens, int experts, int 
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
                     cudaStream_t stream);
+// The same middles of `pairs` rows (x_stride = 2 width, per_token pairs a token) as the down
+// product's matrix activation `out` of plan `plan` (gguf::moe_matrix_activation of the down type
+// over width): the bytes gguf::quantize_moe_matrix_activation writes from them in `routing`'s
+// order.
+void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
+                           int per_token, const ops::gguf::MoeMatrixActivation& plan,
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
 
 // y[t] += the routed experts' output: sum_k weights[t * top_k + k] rows[t * top_k + k], or the
 // 2^-32 fixed-point sums fixed[t].
@@ -348,6 +360,10 @@ inline constexpr int kMarkovRank = 256;
 [[nodiscard]] std::size_t markov_scratch_bytes();
 void markov_step(const float* logits, const __nv_bfloat16* head, const __nv_bfloat16* embed,
                  int domain, std::int32_t* ids, int step, void* scratch, cudaStream_t stream);
+// A sampled step's scores: scores[v] = logits[v] + sum_r head[v][r] embed[ids[step]][r] for every
+// v < domain, the values markov_step takes the maximum of, for a sampler to draw ids[step + 1].
+void markov_scores(const float* logits, const __nv_bfloat16* head, const __nv_bfloat16* embed,
+                   int domain, const std::int32_t* ids, int step, float* scores, cudaStream_t stream);
 
 // The drafter's confidence of each row t: sigmoid(sum_i x[i] w[i] + sum_r embed[ids[t]][r]
 // w[hidden + r]) for the FP32 collapse x = sum_s pre[t][s] h[t][s] (h [T][S][H], pre [T][S]).

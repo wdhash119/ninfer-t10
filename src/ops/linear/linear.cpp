@@ -111,7 +111,8 @@ const detail::CublasPrefillFamily* t10_cublas_partial_family(std::int32_t rows,
 }
 
 void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-                     WorkspaceArena* workspace, cudaStream_t stream) {
+                     WorkspaceArena* workspace, cudaStream_t stream,
+                     const void* vector_input = nullptr) {
     if (sm70_route(x, w, policy, workspace)) {
         detail::sm70::Destination all{nullptr, w.n, 0, 0, w.n, false};
         if (out.dtype == DType::FP32) {
@@ -133,7 +134,7 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         if (workspace == nullptr) {
             throw std::invalid_argument("linear: a GGUF weight needs the workspace overload");
         }
-        detail::gguf_linear(x, w, out, *workspace, stream);
+        detail::gguf_linear(x, w, out, *workspace, stream, vector_input);
         return;
     }
     if (workspace != nullptr &&
@@ -165,8 +166,8 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         detail::q8_dispatch(x, w, out, policy, stream);
         return;
     case QType::T2_G128_FP16:
-        if (workspace != nullptr && out.dtype == DType::BF16 && detail::t2_a8_admits(policy) &&
-            detail::t2_a8_supported(w, x.ne[1])) {
+        if (workspace != nullptr && (out.dtype == DType::BF16 || out.dtype == DType::FP32) &&
+            detail::t2_a8_admits(policy) && detail::t2_a8_supported(w, x.ne[1])) {
             detail::t2_a8_linear(x, w, out, *workspace, stream);
             return;
         }
@@ -263,9 +264,9 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
 }
 
 void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-            WorkspaceArena& workspace, cudaStream_t stream) {
+            WorkspaceArena& workspace, cudaStream_t stream, const void* vector_input) {
     validate_linear_semantics(x, w, out, policy);
-    dispatch_linear(x, w, out, policy, &workspace, stream);
+    dispatch_linear(x, w, out, policy, &workspace, stream, vector_input);
 }
 
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
@@ -303,6 +304,17 @@ bool linear_writes_fp32(QType format) noexcept {
     default:
         return is_gguf(format);
     }
+}
+
+GgufVectorInput gguf_vector_input(const Weight& w, std::int32_t tokens) {
+    if (!is_gguf(w.qtype) || tokens <= 0 || w.input_columns != nullptr ||
+        detail::sm70::takes(tokens)) {
+        return GgufVectorInput::None;
+    }
+    const gguf::GgmlType type = detail::gguf_type(w.qtype);
+    if (tokens > gguf::vector_columns(type)) { return GgufVectorInput::None; }
+    return gguf::vector_activation_transposed(type, tokens) ? GgufVectorInput::Transposed
+                                                            : GgufVectorInput::Planar;
 }
 
 LinearShareUnits linear_share_units(QType format) noexcept {

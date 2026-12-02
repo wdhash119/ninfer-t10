@@ -44,10 +44,12 @@ struct ExecutionCore {
     StageRuntime* stages = nullptr;
     ops::RopeYarn rope_yarn;
     bool fast_prefill_kernel = false;
-    std::uint32_t mtp_attention_window = 0;
+    MtpAttentionWindow mtp_attention_window;
     NativeExpertRuntime* experts = nullptr;
     // Null without LoRA adapters or control vectors.
     const SteeringView* steering = nullptr;
+    // Null unless an ordinary decode pass reads its experts ahead (ExpertReadAhead).
+    ExpertReadAhead* read_ahead = nullptr;
 };
 
 // The round's logprob gather outputs for a [width, batch] round: I32 and FP32 [kLogprobTopK,
@@ -117,6 +119,8 @@ struct OrdinaryBatchContext {
     const qwen3_5::OrdinaryDecodeIngress& host_ingress;
     qwen3_5::OrdinaryDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
+    // Under MTP: its cache, where the MTP layer writes each row's KV at the round's position.
+    const qwen3_5::PagedKVCache* mtp_cache = nullptr;
 };
 
 struct MtpBatchContext {

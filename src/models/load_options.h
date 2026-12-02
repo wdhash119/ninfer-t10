@@ -80,6 +80,8 @@ struct LoadOptions {
     // (`--tensor-parallel-decode-partials`). A decode round's partial is far smaller than a prompt
     // chunk's, so rounding it also changes the route the exchange measured fastest at that size.
     TensorParallelPartials tensor_parallel_decode_partials = TensorParallelPartials::Fp32;
+    // A loop adapter's run (`--loop-passes`, `--loop-cd-omega`, `--loop-cd-ref`).
+    LoopDepthOptions loop_depth;
 
     bool operator==(const LoadOptions&) const = default;
 
@@ -151,14 +153,15 @@ struct LoadOptions {
     return backend == SpeculativeBackend::DFlash2 || backend == SpeculativeBackend::DSpine;
 }
 
-// Device state images a Qwen3.5-core Program with the context catalog keeps beside the catalog's,
-// one for each concurrent request: the state at the token where a stop string's match began,
-// which a turn that ends at that stop string returns to. The hybrid prefix cache keeps that state
-// in a snapshot slot.
+// Device state images a Qwen3.5-core Program with the context catalog keeps beside the catalog's:
+// the state at the token where a stop string's match began, which a turn that ends at that stop
+// string returns to. One for each concurrent request up to kDefaultCheckpointImages; past that the
+// requests share them, and a request that finds none free resumes such a turn from its prompt.
+// The hybrid prefix cache keeps that state in a snapshot slot.
 [[nodiscard]] inline std::uint32_t stop_hold_slots(const ContextCacheOptions& cache,
                                                    std::uint32_t concurrency) noexcept {
     return cache.enabled && cache.mode == ContextCacheMode::Legacy && cache.stop_hold_images
-               ? concurrency
+               ? std::min(concurrency, kDefaultCheckpointImages)
                : 0U;
 }
 
@@ -198,7 +201,8 @@ struct LoadOptions {
             .tensor_attention = options.tensor_attention,
             .tensor_parallel_transport = options.tensor_parallel_transport,
             .tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials,
-            .tensor_parallel_decode_partials = options.tensor_parallel_decode_partials};
+            .tensor_parallel_decode_partials = options.tensor_parallel_decode_partials,
+            .loop_depth = options.loop_depth};
 }
 
 } // namespace ninfer::models

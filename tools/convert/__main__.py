@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -191,13 +192,16 @@ def main(argv=None):
         action="append",
         default=[],
         metavar="NAME=PATH",
-        help="named source such as quantized, dflash, dflash2, or mtp (replaces the base MTP head); "
+        help="named source such as quantized, dflash, dflash2, mtp (replaces the base MTP head) or "
+        "loop (a loop adapter's safetensors, its metadata in the .json of the same name); "
         "for Qwen3.8-Flash-Next pack=FOLDER, an Edge0 release folder, whose skeleton, n-gram table "
         "and MTP block are the defaults of gguf, ngram and mtp",
     )
     parser.add_argument(
         "--components",
-        help="comma-separated text,vision,mtp,dflash,dflash2 (default text); for "
+        help="comma-separated text,vision,mtp,dflash,dflash2,loop (default text; loop from "
+        "--source loop=ADAPTER.safetensors), or loop[,mtp] alone for a loop adapter overlay "
+        "(recipe loop_adapter; the engine attaches it with --loop-adapter); for "
         "Qwen3.8-Flash-Next text,ngram (the default: the model with its n-gram table), text (the "
         "model alone, its table read from a table artifact at run time) or ngram (that table "
         "artifact), and vision or mtp (from --source mtp=MTP.gguf or an HF safetensors subset) beside text; "
@@ -205,7 +209,8 @@ def main(argv=None):
         "--source dspark=DRAFTER.gguf or an STQ pack directory) and vision (its tower, from "
         "--source vision=MMPROJ.gguf and --source bias_vl=BIAS_VL.safetensors) beside text; "
         "for Inkling 2 vision, dspark and dflash2 (incoai's drafter, from --source dflash2=DIR) "
-        "beside text",
+        "beside text; for Gemma 4 mtp, vision, dflash and dspark (DFlashDraftModel directories, "
+        "from --source dflash=DIR and --source dspark=DIR) beside text",
     )
     parser.add_argument(
         "--resource",
@@ -227,6 +232,14 @@ def main(argv=None):
         help="include the existing indexed proposal head",
     )
     parser.add_argument("--proposal-rows", type=int, default=131072)
+    parser.add_argument(
+        "--mtp-hidden",
+        choices=("final_norm", "pre_norm"),
+        default="final_norm",
+        help="the hidden state the MTP head reads: the final-normed state (the base release's "
+        "head) or pre_norm, the last layer's residual (a head calibrated on it, such as the "
+        "Looped-Qwen3.8-27B release's)",
+    )
     parser.add_argument("--ranking", type=Path, default=DEFAULT_RANKING)
     parser.add_argument("--name", help="public instance name saved in metadata")
     parser.add_argument("--out", type=Path, required=True)
@@ -414,35 +427,39 @@ def main(argv=None):
             return
         if gemma4:
             wanted = (args.components or "text").split(",")
+            optional = ("mtp", "vision", "dflash", "dspark")
             if ("gguf" not in paths or args.layers or wanted[0] != "text"
-                    or not set(wanted) <= {"text", "mtp", "vision"}
+                    or not set(wanted) <= {"text", *optional}
                     or len(set(wanted)) != len(wanted)
-                    or ("mtp" in wanted) != ("mtp" in paths)
-                    or ("vision" in wanted) != ("vision" in paths)):
+                    or any((name in wanted) != (name in paths) for name in optional)):
                 raise ValueError("Gemma 4 converts its text component from --source gguf=FILE; "
                                  "--components text,mtp adds its assistant from --source "
-                                 "mtp=FILE and text,vision its vision tower from --source "
-                                 "vision=MMPROJ.gguf")
+                                 "mtp=FILE, text,vision its vision tower from --source "
+                                 "vision=MMPROJ.gguf, text,dflash a DFlash drafter from --source "
+                                 "dflash=DIR and text,dspark a DSpark drafter from --source "
+                                 "dspark=DIR")
             gguf = stack.enter_context(GGUFFile(paths["gguf"]))
             mtp = stack.enter_context(GGUFFile(paths["mtp"])) if "mtp" in paths else None
             vision = stack.enter_context(GGUFFile(paths["vision"])) if "vision" in paths else None
-            model = build_gemma4(base, gguf, mtp=mtp, vision=vision,
+            drafters = {name: stack.enter_context(SafetensorsSource(paths[name]))
+                        for name in ("dflash", "dspark") if name in paths}
+            model = build_gemma4(base, gguf, mtp=mtp, vision=vision, drafters=drafters,
                                  resource_overrides=overrides)
             recipe = Recipe(model)
             gemma_sources = ({"base": base, "gguf": gguf} | ({"mtp": mtp} if mtp else {})
-                             | ({"vision": vision} if vision else {}))
+                             | ({"vision": vision} if vision else {}) | drafters)
             _function(args.recipe)(model, recipe, gemma_sources)
             if args.override:
                 _function(args.override)(model, recipe, gemma_sources)
             source_paths = {"base": {"path": str(args.model)},
                             "gguf": {"path": str(paths["gguf"])}}
-            for name in ("mtp", "vision"):
+            for name in optional:
                 if name in paths:
                     source_paths[name] = {"path": str(paths[name])}
             report = convert(
                 model, recipe, args.out, name=args.name,
                 provenance={"converter": "ninfer-v3", "recipe": args.recipe,
-                            "sources": source_paths},
+                            "sources": source_paths, "resource_edits": model.resource_edits},
                 device=args.device, rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
                 progress=lambda index, total, job: print(
@@ -478,6 +495,17 @@ def main(argv=None):
         }
         if "mtp" in components and "mtp" in paths:
             companions["mtp"] = sources["mtp"]
+        loop_options = {}
+        if "loop" in components or args.mtp_hidden != "final_norm":
+            if flash_next:
+                raise ValueError("--components ...,loop and --mtp-hidden convert Qwen3.5 models")
+            if "loop" in components:
+                if "loop" not in paths:
+                    raise ValueError("--components ...,loop requires --source loop=ADAPTER.safetensors")
+                companions["loop"] = sources["loop"]
+                loop_options["loop_metadata"] = json.loads(
+                    paths["loop"].with_suffix(".json").read_text())
+            loop_options["mtp_hidden"] = args.mtp_hidden
         build_model = build_qwen4_exp if flash_next else build_qwen3_5
         if build_model is build_qwen4_exp and "gguf" in paths:
             # An expert-pruned release takes the model's config with its own expert count.
@@ -498,7 +526,10 @@ def main(argv=None):
             companions=companions,
             resource_overrides=overrides,
             **({"layers": args.layers} if flash_next else {}),
+            **loop_options,
         )
+        if model.overlay and args.proposal:
+            raise ValueError("--proposal belongs to the text component, which an overlay lacks")
         recipe = Recipe(model)
         if args.recipe == "qwen3_8_flash_next_gguf_preserve":
             _function(args.recipe)(model, recipe, sources, compat_bf16=args.compat_bf16)

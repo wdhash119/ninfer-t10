@@ -19,24 +19,30 @@ Up to three layers answer, per route key:
    else `~/.cache/ninfer/device-profiles.json` (`%LOCALAPPDATA%\ninfer\device-profiles.json` on
    Windows). `--device-profile-path` names another file.
 2. **The built-in table.** Profiles measured on 67 GPU models ship inside the binary
-   (`src/runtime/engine/device_profiles.json`); the Profile column of the
-   [card tables](gpus.md#cards) shows which. Each desktop, workstation and data-center entry was
-   measured at the card's default power limit. 48 entries were measured on November 23, 2026 by the
-   release image of master 5342f9f, whose one executable serves every card (`cuda13.4` with
+   (`src/runtime/engine/device_profiles.json`); the Profile column of the [card
+   tables](gpus.md#cards) shows which. Each desktop, workstation and data-center entry was measured
+   at the card's default power limit. 48 entries were measured on November 23, 2026 by the release
+   image of master 5342f9f, whose one executable serves every card (`cuda13.4` with
    `75;80;86;89;120a`; `cuda12.9` with `70` for the Tesla V100-SXM2-32GB), with that build's route
    catalog. 11 were measured on November 24, 2026 the same way by the release image of master
-   6e1937e (`cuda12.9` for the Tesla V100s): the RTX 4070, 4070 Ti, 4070 Ti Super and 4080, RTX
-   3090 Ti, RTX A2000 12GB, RTX 2070, 2070 Super and TITAN RTX, Tesla V100-SXM2-16GB and
-   V100-FHHL-16GB. The other 8 keep the measurements of earlier builds, because Vast.ai and RunPod
-   had none of these cards at its default power limit on either day, or the rented host did not
-   start: the RTX 5090 D v2, RTX PRO 4500 Blackwell Server Edition, RTX 3050, RTX A4500, RTX 2060,
-   Tesla T4, Tesla V100-PCIE-32GB, and the RTX 4080 Laptop GPU, whose entry comes from a CUDA 12.8
-   build on one laptop whose power limit is not recorded. A measured entry keeps the
-   built-in bands of the keys calibration does not measure (below), and the RTX 3090 entry also
-   keeps its `gguf_vector/*` bands, which whole-model decode chose. Variants that report different
-   names have their own entries, such as the PRO 6000's Workstation (600 W), Max-Q (300 W) and
-   Server editions. The Turing entries come from the `75` code, the only code that runs on them;
-   its route catalog lacks the keys a Turing build never selects.
+   6e1937e (`cuda12.9` for the Tesla V100s): the RTX 4070, 4070 Ti, 4070 Ti Super and 4080, RTX 3090
+   Ti, RTX A2000 12GB, RTX 2070, 2070 Super and TITAN RTX, Tesla V100-SXM2-16GB and V100-FHHL-16GB.
+   The other 8 keep the measurements of earlier builds, because Vast.ai and RunPod had none of these
+   cards at its default power limit on either day, or the rented host did not start: the RTX 5090 D
+   v2, RTX PRO 4500 Blackwell Server Edition, RTX 3050, RTX A4500, RTX 2060, Tesla T4, Tesla
+   V100-PCIE-32GB, and the RTX 4080 Laptop GPU, whose entry comes from a CUDA 12.8 build on one
+   laptop whose power limit is not recorded. The ternary small-T bands past 32 columns
+   (`t2_i8_small/*`) of 54 entries were measured again on November 28, 2026, at each card's default
+   power limit, by the release image of master d1d25da, whose catalog has the 40-, 48- and 56-column
+   schedules; the RTX 3090's were chosen by whole-model decode the same day. The four Tesla V100
+   entries have no such keys. Vast.ai had none of the RTX 5090 D v2, RTX PRO 4500 Blackwell Server
+   Edition, A10, A100 80GB PCIe, RTX A4500, Quadro RTX 4000 or Tesla T4 at its default power limit
+   that day; their entries and the RTX 4080 Laptop GPU's keep the compiled route past 32 columns. A
+   measured entry keeps the built-in bands of the keys calibration does not measure (below), and the
+   RTX 3090 entry also keeps its `gguf_vector/*` bands, which whole-model decode chose. Variants
+   that report different names have their own entries, such as the PRO 6000's Workstation (600 W),
+   Max-Q (300 W) and Server editions. The Turing entries come from the `75` code, the only code that
+   runs on them; its route catalog lacks the keys a Turing build never selects.
 3. **The compiled route** of each operation, for a key neither names.
 
 For a key both the file and the built-in table name, the file's bands answer up to their last width
@@ -111,7 +117,7 @@ survives a second interleaved measurement, and its output matches the compiled r
 | route key | chooses | measured on |
 |---|---|---|
 | `t2_i8_route` | small-T kernel or prefill GEMM per width, ternary (Bonsai) projections | the GDN layer's projections at widths 16 to 192 |
-| `t2_i8_small/<N>x<K>` | row and column tile of the ternary small-T kernel | every ternary projection shape, widths 1 to 32 |
+| `t2_i8_small/<N>x<K>` | row and column tile of the ternary small-T kernel; past 32 columns a single launch of 40, 48, 56 or 64 columns (`r32c40`, `r32c48`, `r32c56`, `r32c64`, `r32c64w1`, `r16c64w1`) instead of the compiled launches of 32 columns and the rest | every ternary projection shape, widths 1 to 32, 40, 48, 56 and 64 |
 | `q4_q5_attn_input/...`, `q4_q5_gdn_input/...`, `q5_linear_add/...`, `q4_linear_swiglu/...` | fused groupwise (Qwen3.6/3.8) projection schedules | the model shapes, widths 1 to 64 |
 | `attn_i8_small/h24/<kv>/w<W>` | warps, CTAs per SM, key block, split QK (`q`) and early fetch (`e`) of the INT8-family small-T attention; for `int8` also `8x2x32p`, the pipelined kernel that keeps V codes INT8 in shared memory and streams the next 32-key tile through two stages | query widths 1 to 8, KV windows 8K, 64K and 262K, for `int8`, `rk8v4`, `rk4v4`, `rk4v4-e8`, `rk2v4-e8` |
 | `attn_pv_f16` | FP16 accumulation of the probability-times-value product per key tile | a 1024-token prompt chunk at 32K and a decode step at 131K |
@@ -125,6 +131,7 @@ survives a second interleaved measurement, and its output matches the compiled r
 | `gguf_moe_matrix/<format>` for the same formats and `iq1_m` | the same staging in the routed MoE matrix kernel, over 64 experts of 640x2,560 rows at 8 to 1,024 pairs per expert (8, 16, 17, 32, 33, 48, 64, 65, 128, 256, 512, 1,024; the pairs divided by the expert count set the tile, the narrowest of 16, 32, 64 and 128 columns that holds them); IQ1_M, which has no dense matrix kernel, copies 8 bytes at a time. Taken only for banks whose expert pointers are 16-byte aligned (`MoeTable::aligned16`, which Gemma 4, Flint, Qwen3.8-Flash-Next and Edge0 set for their device banks and for the banks, slots and slot pools that bring host or disk experts to the device, and DeepSeek-V4.1 for the banks and slots that bring its host or disk experts); the row stride sets the copy as in the dense kernel | pairs per expert, 8 to 1,024. The 51 sm_80 and newer classes whose entries measured these keys take `async` at some pair count for every listed format, at every pair count for Q4_0, Q5_0, Q4_K, Q5_K, IQ4_NL, Q2_0 and IQ4_XS (48 for IQ1_M, 5 for Q8_0); NVFP4 is measured on 48 of them, which all take it and 42 at every pair count |
 | `gguf_moe_vector/q4_k`, `gguf_moe_vector/q6_k`, `gguf_moe_up/q4_k`, `gguf_moe_up/q6_k` | scalar or cooperative GGUF MoE vector loads, measured with three experts and reordered slots; generic products test separate plain and fused SwiGLU forms on 640x2,560 rows at chunks 1, 2, 4, 8, and decode-up uses 640x2,560 rows at chunks 1, 2, 4 | per-type, per-chunk calibration; the RTX 3090 profile takes cooperative Q6_K products at chunks 1 to 4 and Q6_K decode-up at chunk 4 |
 | `gguf_moe_columns/<format>/spread`, `gguf_moe_columns/<format>/whole` for `q8_0`, `q4_0`, `q5_0`, `q2_0`, `q2_k`, `q3_k`, `q4_k`, `q5_k`, `q6_k`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq3_xxs`, `iq3_s`, `iq1_s`, `iq1_m`, `iq4_nl`, `iq4_xs`, `mxfp4`, `nvfp4` | `one`: a MoE vector product of a decode or verification call of 2, 4 or 8 tokens runs its tokens one column a pass instead of all of them at once, which computes the same bits. `spread` keys serve rows whose K leaves 32-value slices past whole warps (Inkling 2's 2,304 and 1,280; Q2_K and IQ2_XS have no such form), `whole` keys the others. Both a [gate; up] product with its down product (Inkling 2, Edge0) and a fused SwiGLU or GeGLU pair with its down product (Gemma 4, Flint, DeepSeek-V4.1, Qwen3.8-Flash-Next) must run faster | 48 experts, every token routing 8 and a call of 8 tokens routing 32 of them once and 16 twice, at 2,304x1,280 (`spread`) and 2,048x1,024 (`whole`), chunks 2, 4 and 8. 58 entries carry these keys, measured at each card's default power limit by the release image of master 6e1937e on November 24, 2026 (the RTX 5090 by #453's build earlier that day). Of the 38 keys an entry takes `one` at some chunk for 38 on the sm_80 cards (33 to 36 at every chunk), 37 on the Tesla V100s (32 to 34), 35 to 37 on Blackwell (15 to 28), 30 to 36 on sm_86 (13 to 30), 26 to 36 on Turing (13 to 21) and 13 to 32 on Ada (0 to 13: the L4 13, the L40 and L40S 15, the RTX 4090 23); a second RTX 5090 chose the same bands for 33 keys, the other five differing at 2 or 4 tokens. All 58 take `one` at some chunk for 12 keys, every IQ1_S and IQ1_M form among them; 6 do for Q8_0's `spread` key and 19 for its `whole` key. The RTX 3090's NVFP4, IQ4_XS, Q4_K, Q5_K and IQ4_NL `spread` keys run the requested chunk against its calibration: Inkling 2's UD-IQ4_XS decoded with DSpark after a 32,070-token prompt at 114.7 tok/s with the calibrated bands and 119.8 without any columns key on each of two RTX 3090s at 350 W (four alternating runs each, every run slower with the bands), and at 119.0 with only the NVFP4 key at the requested chunk. The other 9 classes run the requested chunk: the RTX 5090 D v2, RTX PRO 5000 Blackwell, RTX 5880 Ada, RTX 4080 Laptop GPU, RTX 3050, RTX A4500, RTX 2060, Tesla T4 and Tesla V100-PCIE-32GB |
+| `moe_dense_rows/bf16`, `moe_dense_rows/mxfp8` | the routed experts over BF16 or MXFP8 rows (Inkling 2's UD-Q8_K_XL banks) on CUDA cores (`simt`) or tensor cores (`mma`: BF16 m16n8k16 products, each 32 columns' sum taken alone, MXFP8 codes entering as their values times 2^-8). Listed on sm_80, 86, 89 and 120a builds; where no band reaches a call's width, calls of 1,024 pairs or more take `mma` | an Inkling 2 layer's [gate; up] (2,304x2,304) and down (2,304x1,152) products over 128 experts, eight per token, at 64 to 16,384 pairs a call (64, 128, 256, 512, 1,024, 2,048, 4,096, 16,384) |
 | `q6_head/248320x5120` | the Q6 vocabulary head's per-row GEMV (`gemv`, widths 1 and 2) or small-T MMA (`small_t`, widths up to 32) | widths 1 to 32 |
 | `q8_ksplit/<rows>x<k>` | the four-K-warp form (`kw4`: at most 128 registers a thread, four CTAs an SM) of the 8-column tile of the Q8 G32 K-split contraction, which MTP heads, DFlash2 drafters and Q8 heads run, instead of the route's own schedule | the eleven contraction shapes of those layers, widths 1 to 8 |
 | `unified/q4_q5_attn_input`, `unified/q4_q5_gdn_input`, `unified/q4_linear_swiglu`, `unified/q4_linear_add`, `unified/q5_linear_add/5120x<k>` | upstream's routes for the fused groupwise projections over the unified Linear templates (`unified`) instead of this line's own | the model shapes, widths 1 to 64 (the small-T launches only where those are all the switch covers) |

@@ -1,8 +1,8 @@
 // DeepSeek-V4.1-Flash's own kernels against FP64 oracles, at the release's shapes (hidden 5120,
 // four streams, 64 query heads over one 512-value latent with a 64-value rotated tail, a
 // 128-position window, 32 indexer heads of 128 values, 384 experts choosing 6 of width 2304, Engram
-// rows of 256 values). The caches hold packed codes and scales (the layouts in kernels.h); the tests
-// decode them on the host and fill read-only caches with random codes:
+// rows of 256 values). The caches hold packed codes and scales (the layouts in kernels.h); the
+// tests decode them on the host and fill read-only caches with random codes:
 //  - gemm_f32 by the GEMV kernel (one to eight rows, whole and partial float4s) and by SGEMM.
 //  - expand_streams; hc_split (pre, post and the Sinkhorn comb after 1, 3 and 20 iterations);
 //    hc_pre_norm with a pre mix and with stream 0; hc_post; rms_rows of strided rows.
@@ -28,15 +28,18 @@
 //    every value the bits of its group's own vector product (Q5_K).
 //  - route (ties to the lower id, the softplus branch past 20, image rows by the image routing
 //    bias; a NaN row takes experts 0..top_k-1, the other rows select as without it),
-//    clamped_swiglu (the clamps, rows scaled per token), moe_combine (weighted rows and 2^-32
-//    fixed-point sums).
+//    clamped_swiglu (the clamps, rows scaled per token), clamped_swiglu_matrix (the bytes
+//    gguf::quantize_moe_matrix_activation writes over clamped_swiglu's middles, every schedule
+//    and NVFP4's 4-bit activations on Blackwell),
+//    moe_combine (weighted rows and 2^-32 fixed-point sums).
 //  - engram_rows (IQ4_NL), engram_gate (image rows passed through); the Engram hash ids of dead
 //    (image) positions and of the positions after them, in one call and across calls.
 //  - place_rows: an image's BF16 rows into stream 0 of their positions, nothing else written.
 //  - guard_columns (in one call and in calls of six columns) and unscale_columns, ring_copy,
 //    f32_to_bf16.
 //  - the DSpark drafter's: sparse_attention of a draft block (the window and the block's own
-//    rows), stream_mean, markov_step (a chain, ties, the domain) and dspark_confidence.
+//    rows), stream_mean, markov_step (a chain, ties, the domain), markov_scores (a sampled
+//    step's row, whose first maximum is markov_step's draft) and dspark_confidence.
 //  - the routed experts of a call on the CPU (CpuExperts) against the GPU's vector kernels over
 //    IQ1_S, IQ1_M, IQ2_XXS and IQ2_S banks: the same 2^-32 fixed-point sums bit for bit, all on
 //    the CPU and half on each (add_fixed).
@@ -1498,6 +1501,26 @@ void drafter(std::mt19937& rng) {
         report(first && got[2] == a, "markov_step: chain " + std::to_string(got[1]) + " (oracle " +
                                          std::to_string(best) + "), then " + std::to_string(got[2]) +
                                          " (the lower of two equal leaders, " + std::to_string(a) + ")");
+        // A sampled step's row: every score below the domain, none past it, and markov_step's
+        // draft its first maximum.
+        DeviceBuffer scores(std::size_t(vocab) * 4);
+        std::vector<float> marker(vocab, -7.0f);
+        check(cudaMemcpy(scores.p, marker.data(), marker.size() * 4, cudaMemcpyHostToDevice), "scores");
+        k::markov_scores(as<float>(dl), as<bf16>(dh), as<bf16>(de), domain, as<std::int32_t>(ids), 0,
+                         as<float>(scores), nullptr);
+        sync("markov_scores");
+        const auto row = download<float>(scores, vocab);
+        double worst_score = 0.0;
+        int top = 0;
+        for (int v = 0; v < domain; ++v) {
+            worst_score = std::max(worst_score, std::fabs(row[v] - value(logits.data(), 4242, v)));
+            if (row[v] > row[top]) { top = v; }
+        }
+        bool untouched = true;
+        for (int v = domain; v < vocab; ++v) { untouched = untouched && row[v] == -7.0f; }
+        report(worst_score <= 1e-4 && untouched && top == got[1],
+               "markov_scores: worst " + num(worst_score) + ", first maximum " + std::to_string(top) +
+                   (untouched ? "" : ", scores past the domain written"));
     }
     {
         const int t = 5;
@@ -1575,14 +1598,18 @@ void attention_output(bool token_major, std::mt19937& rng) {
 
 // ---- Routing and experts ------------------------------------------------------------------------
 
-// The router of `tokens` rows; with `ties`, every logit equal and no bias: the lowest ids.
+// The router of `tokens` rows; with `ties`, no bias and row t's logits equal in the experts e with
+// e % 7 == t % 7 and below them elsewhere: that group's lowest ids, across warps.
 // With `images`, every third row is an image's, which selects by the image routing bias.
 void route(int tokens, bool ties, std::mt19937& rng, bool images = false) {
     std::normal_distribution<float> normal(0.0f, 2.0f);
     std::uniform_real_distribution<float> uniform(-0.1f, 0.1f);
     std::vector<float> logits(std::size_t(tokens) * kExperts), bias(kExperts), image_bias(kExperts);
     std::vector<std::uint8_t> image(static_cast<std::size_t>(tokens));
-    for (auto& v : logits) { v = ties ? 0.5f : normal(rng); }
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+        const int t = int(i / kExperts), e = int(i % kExperts);
+        logits[i]   = ties ? (e % 7 == t % 7 ? 1.0f : 0.5f) : normal(rng);
+    }
     for (auto& v : bias) { v = ties ? 0.0f : uniform(rng); }
     for (auto& v : image_bias) { v = 4.0f * uniform(rng); }
     for (int t = 0; images && t < tokens; ++t) { image[std::size_t(t)] = t % 3 == 1; }
@@ -1713,6 +1740,49 @@ void swiglu(int tokens, bool scaled, std::mt19937& rng) {
            "clamped_swiglu " + std::to_string(rows) + " rows" +
                (scaled ? " scaled per token" : "") + ": " + tally.str() + ", " +
                std::to_string(clamped) + " clamped, " + std::to_string(stray) + " stray");
+}
+
+// clamped_swiglu_matrix against gguf::quantize_moe_matrix_activation over clamped_swiglu's
+// middles (rows scaled per token) in a routing's order, for down types of the D4 (Q8_0), DS4
+// (Q4_K) and D2S6 (Q2_K) schedules, IQ4_XS, and NVFP4, whose activations are 4-bit on a
+// Blackwell device.
+void swiglu_matrix(int tokens, std::mt19937& rng) {
+    const int pairs   = tokens * kTopK;
+    const float limit = 10.0f;
+    std::normal_distribution<float> normal(0.0f, 6.0f);
+    std::uniform_int_distribution<int> expert(0, kExperts - 1);
+    std::vector<float> x(std::size_t(pairs) * 2 * kWidth), scale(static_cast<std::size_t>(tokens));
+    for (auto& v : x) { v = normal(rng); }
+    for (int t = 0; t < tokens; ++t) { scale[std::size_t(t)] = std::ldexp(1.0f, t % 4); }
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(pairs));
+    for (auto& id : ids) { id = expert(rng); }
+    DeviceBuffer dx = upload(x), ds = upload(scale), d_ids = upload(ids),
+                 middle(std::size_t(pairs) * kWidth * 2),
+                 routes(gguf::moe_routing_bytes(kExperts, pairs));
+    const gguf::MoeRouting routing =
+        gguf::moe_sort_routes(as<std::int32_t>(d_ids), pairs, kExperts, routes.p, nullptr);
+    k::clamped_swiglu(as<float>(dx), 2 * kWidth, pairs, kWidth, limit, as<float>(ds), kTopK,
+                      as<bf16>(middle), kWidth, nullptr);
+    for (const gguf::GgmlType down :
+         {gguf::GgmlType::Q8_0, gguf::GgmlType::Q4_K, gguf::GgmlType::Q2_K, gguf::GgmlType::IQ4_XS,
+          gguf::GgmlType::NVFP4}) {
+        const gguf::MoeMatrixActivation plan = gguf::moe_matrix_activation(down, kWidth, true);
+        const std::size_t bytes = gguf::moe_matrix_activation_bytes(kWidth, pairs);
+        DeviceBuffer want(bytes), got(bytes);
+        want.fill(0x5A);
+        got.fill(0x5A);
+        gguf::quantize_moe_matrix_activation(plan, as<bf16>(middle), routing, pairs, 1, want.p,
+                                             nullptr);
+        k::clamped_swiglu_matrix(as<float>(dx), pairs, kWidth, limit, as<float>(ds), kTopK, plan,
+                                 routing, got.p, nullptr);
+        sync("clamped_swiglu_matrix");
+        const bool same = download<std::uint8_t>(want, bytes) == download<std::uint8_t>(got, bytes);
+        report(same, "clamped_swiglu_matrix " + std::to_string(pairs) + " pairs, schedule " +
+                         (plan.fp4 ? std::string("nvfp4")
+                                   : std::to_string(gguf::matrix_activation_layout(down))) +
+                         (same ? ": the same bytes as" : ": DIFFERS from") +
+                         " quantize_moe_matrix_activation over clamped_swiglu");
+    }
 }
 
 void moe_combine(int tokens, std::mt19937& rng) {
@@ -2483,10 +2553,13 @@ int main() {
         route(1, false, rng);
         route(40, false, rng);
         route(1, true, rng);
+        route(9, true, rng);
         route(9, false, rng, true);
         route_nan(rng);
         swiglu(5, true, rng);
         swiglu(3, false, rng);
+        swiglu_matrix(3, rng);
+        swiglu_matrix(90, rng);
         moe_combine(1, rng);
         moe_combine(9, rng);
 
@@ -2503,6 +2576,9 @@ int main() {
         cpu_experts("IQ2_XXS/IQ1_S", QType::GGUF_IQ2_XXS, QType::GGUF_IQ1_S, 3, rng);
         cpu_experts("IQ1_M/IQ2_S", QType::GGUF_IQ1_M, QType::GGUF_IQ2_S, 8, rng);
         cpu_experts("IQ2_S/IQ2_XXS", QType::GGUF_IQ2_S, QType::GGUF_IQ2_XXS, 5, rng);
+        // A wide decode call (an ordinary round of 9..64 requests) on the vector kernels.
+        cpu_experts("IQ1_M/IQ2_S", QType::GGUF_IQ1_M, QType::GGUF_IQ2_S, 17, rng);
+        cpu_experts("IQ1_S/IQ1_M", QType::GGUF_IQ1_S, QType::GGUF_IQ1_M, 64, rng);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " DeepSeek-V4.1 kernels\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

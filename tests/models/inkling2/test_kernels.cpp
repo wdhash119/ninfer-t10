@@ -2,9 +2,13 @@
 // heads over 8 of width 128 with 16-wide relative features, a 1024-position window, 128 experts
 // choosing 8 of width 1152):
 //  - rms_norm's BF16, FP32 and q8_1 rows; mix (the depth attention over 1..8 states for 1..4
-//    queries: raw and normalized rows); the loop controllers' inputs and their update.
-//  - gemm_f32 by the GEMV kernel (1..8 rows, strided) and by cuBLAS; gemm_f32_batch's products
-//    equal to gemm_f32's bit for bit.
+//    queries: raw and normalized rows); the loop controllers' inputs and their update;
+//    loop_contrast (LoopCD-Hidden: the current state raw, the core blocks normed, omega 0.3 and
+//    -1).
+//  - gemm_f32 by the GEMV kernel (1..8 rows, strided) and by the tiled product past eight rows (the
+//    sinks', taps', router's and controllers' shapes, partial tiles of outputs and rows, one and
+//    several k slices, strided); gemm_f32_batch's products equal to gemm_f32's bit for bit, and
+//    control_down's (the inputs' rows scaled as the tiles load them) to those over the concat rows.
 //  - The split rows of a short call (mix and residual over one-warp blocks): the row kernel's bits.
 //  - attention_inputs: Q and the relative feature (in the product's rows or, from a BF16 relative
 //    projection, rows of its own) clipped per head and scaled by the full layers' log factor below
@@ -23,16 +27,21 @@
 //  - residual over plain products, 2^-32 fixed-point sums and weighted pair rows, starting a block
 //    or adding to it, keeping the history, with the next depth mix fused; keep_products and
 //    keep_history.
-//  - route: sigmoid scores, the selection bias, ties broken by the lower id, the weights' scales;
+//  - route: sigmoid scores, the selection bias, ties broken by the lower id (across warps), the
+//    weights' scales;
 //    the sorted route of up to eight rows against route and gguf::moe_sort_routes; the sums both
 //    launches zero.
 //  - situ_rows: the BF16 middles equal to the host's situ() bit for bit, and within BF16 rounding
 //    of FP64; situ_q8: the bytes of gguf::quantize_vector_activation over situ_rows's middles;
+//    situ_matrix: the bytes of gguf::quantize_moe_matrix_activation over them, every schedule and
+//    NVFP4's 4-bit activations on Blackwell;
 //    softcap, f32_to_bf16, place_rows, ring_copy, add_fixed.
-//  - bf16_expert_rows (UD-Q8_K_XL's BF16 expert banks): [gate; up] rows from each token's input
+//  - ops::bf16_expert_rows and ops::mxfp8_expert_rows (UD-Q8_K_XL's BF16 expert banks, the MXFP8
+//    banks) on CUDA cores and, from sm_80, on tensor cores: [gate; up] rows from each token's input
 //    and down rows from each pair's own, decode and prompt pair counts, against FP64 sums of the
-//    BF16 values; another device's pairs (-1) keep their rows, and a second call gives the same
-//    bits. bf16_rows_f32: the table's rows exactly.
+//    stored values; another device's pairs (-1) keep their rows, a second call and a call of the
+//    first half of the tokens give the same bits, and MXFP8 codes give the bits of BF16 rows of
+//    the same values. bf16_rows_f32: the table's rows exactly.
 //  - the routed experts of a call on the CPU (CpuExperts) against the GPU's vector kernels over
 //    the releases' formats (NVFP4 with per-expert scales, Q5_K/Q5_0, Q4_K/Q5_0, IQ4_XS/IQ4_NL, and
 //    GSQ-RCO's IQ1_S to IQ3_S [gate; up] banks over Q2_0 or IQ4_NL down banks): the same 2^-32
@@ -47,8 +56,10 @@
 #include "models/inkling2/cpu_experts.h"
 #include "models/inkling2/kernels.h"
 #include "models/inkling2/situ.h"
+#include "ops/common/device_route.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/moe_experts/dense_rows.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -316,7 +327,9 @@ void gemm_case(int m, int n, int k_, std::int64_t x_stride, std::int64_t out_str
     const auto w = normal(std::size_t(m) * k_, 0.05f, rng);
     const auto x = normal(std::size_t(n) * xs, 1.0f, rng);
     DeviceBuffer dw = upload(w), dx = upload(x), out(std::size_t(n) * os * 4);
-    k::gemm_f32(m, n, k_, as<float>(dw), as<float>(dx), as<float>(out), nullptr, x_stride, out_stride);
+    DeviceBuffer split(std::max<std::size_t>(k::gemm_split_floats(1, k_), 1) * 4);
+    k::gemm_f32(m, n, k_, as<float>(dw), as<float>(dx), as<float>(out), as<float>(split), nullptr,
+                x_stride, out_stride);
     sync("gemm_f32");
     const auto got = download<float>(out, std::size_t(n) * os);
     Error e;
@@ -332,10 +345,57 @@ void gemm_case(int m, int n, int k_, std::int64_t x_stride, std::int64_t out_str
                                num(e.rel()));
 }
 
+// control_down: the down products of 64 rows from the inputs' rows and control_inputs' scales,
+// the bits of gemm_f32_batch over the concat rows control_inputs writes in the same launch.
+void control_down_case(int count, int tokens, std::mt19937& rng) {
+    const std::size_t per = std::size_t(tokens) * kHidden;
+    constexpr int kRank   = 64;
+    std::vector<DeviceBuffer> dx, dm, dw, got, want;
+    k::ControlInputs in;
+    k::GemvBatch over_concat, down;
+    DeviceBuffer concat(std::size_t(count) * per * 2 * 4), scales(std::size_t(count) * tokens * 2 * 4);
+    DeviceBuffer split(std::max<std::size_t>(k::gemm_split_floats(count, 2 * kHidden), 1) * 4);
+    for (int c = 0; c < count; ++c) {
+        dx.push_back(upload(normal(per, 2.0f, rng)));
+        dm.push_back(upload(normal(per, 0.7f, rng)));
+        dw.push_back(upload(normal(std::size_t(kRank) * 2 * kHidden, 0.05f, rng)));
+        got.emplace_back(std::size_t(tokens) * kRank * 4);
+        want.emplace_back(std::size_t(tokens) * kRank * 4);
+    }
+    for (int c = 0; c < count; ++c) {
+        in.x[c]       = as<float>(dx[c]);
+        in.message[c] = as<float>(dm[c]);
+        over_concat.w[c] = down.w[c] = as<float>(dw[c]);
+        over_concat.x[c]   = as<float>(concat) + std::size_t(c) * per * 2;
+        over_concat.out[c] = as<float>(want[c]);
+        down.out[c]        = as<float>(got[c]);
+    }
+    in.count = over_concat.count = down.count = count;
+    in.tokens = tokens;
+    in.hidden = kHidden;
+    in.concat = as<float>(concat);
+    in.scales = as<float>(scales);
+    k::control_inputs(in, nullptr);
+    k::gemm_f32_batch(kRank, tokens, 2 * kHidden, over_concat, as<float>(split), nullptr);
+    k::control_down(kRank, down, in, as<float>(split), nullptr);
+    sync("control_down");
+    int differ = 0;
+    for (int c = 0; c < count; ++c) {
+        differ += same_bits(download<float>(got[c], std::size_t(tokens) * kRank),
+                            download<float>(want[c], std::size_t(tokens) * kRank))
+                      ? 0
+                      : 1;
+    }
+    report(differ == 0, "control_down of " + std::to_string(count) + " input(s) over " +
+                            std::to_string(tokens) + " rows: " + std::to_string(differ) +
+                            " product(s) differ from the concat rows' products");
+}
+
 // gemm_f32_batch: each product's bits those of gemm_f32 (the GEMV kernel, the short-k kernel by
-// warps, cuBLAS past eight rows).
+// warps, the tiled product past eight rows).
 void gemm_batch_case(int m, int n, int k_, int count, std::mt19937& rng) {
     std::vector<DeviceBuffer> w, x, out, want;
+    DeviceBuffer split(std::max<std::size_t>(k::gemm_split_floats(count, k_), 1) * 4);
     k::GemvBatch b;
     for (int e = 0; e < count; ++e) {
         w.push_back(upload(normal(std::size_t(m) * k_, 0.05f, rng)));
@@ -347,10 +407,10 @@ void gemm_batch_case(int m, int n, int k_, int count, std::mt19937& rng) {
         b.w[e]   = as<float>(w[e]);
         b.x[e]   = as<float>(x[e]);
         b.out[e] = as<float>(out[e]);
-        k::gemm_f32(m, n, k_, b.w[e], b.x[e], as<float>(want[e]), nullptr);
+        k::gemm_f32(m, n, k_, b.w[e], b.x[e], as<float>(want[e]), as<float>(split), nullptr);
     }
     b.count = count;
-    k::gemm_f32_batch(m, n, k_, b, nullptr);
+    k::gemm_f32_batch(m, n, k_, b, as<float>(split), nullptr);
     sync("gemm_f32_batch");
     int differ = 0;
     for (int e = 0; e < count; ++e) {
@@ -381,7 +441,7 @@ void control_case(int count, int tokens, std::mt19937& rng) {
         dn.push_back(upload(norm.back()));
     }
     DeviceBuffer concat(std::size_t(count) * per * 2 * 4), out(std::size_t(count) * per * 2),
-        f32(std::size_t(count) * per * 4);
+        f32(std::size_t(count) * per * 4), scales(std::size_t(count) * tokens * 2 * 4);
     k::ControlInputs in;
     k::ControlApply ap;
     for (int c = 0; c < count; ++c) {
@@ -395,6 +455,7 @@ void control_case(int count, int tokens, std::mt19937& rng) {
     in.tokens = ap.tokens = tokens;
     in.hidden = ap.hidden = kHidden;
     in.concat       = as<float>(concat);
+    in.scales       = as<float>(scales);
     ap.eps          = kEps;
     ap.query_stride = std::int64_t(per);
     ap.out          = as<bf16>(out);
@@ -403,7 +464,10 @@ void control_case(int count, int tokens, std::mt19937& rng) {
     k::control_apply(ap, nullptr);
     sync("controllers");
     const auto got_c = download<float>(concat, std::size_t(count) * per * 2);
+    const auto got_s = download<float>(scales, std::size_t(count) * tokens * 2);
     const auto got_f = download<float>(f32, std::size_t(count) * per);
+    int scaled = 0; // concat values other than their row's value times its scale
+
     const auto got_b = download<bf16>(out, std::size_t(count) * per);
     Error ec, ef, eb;
     for (int c = 0; c < count; ++c) {
@@ -414,9 +478,12 @@ void control_case(int count, int tokens, std::mt19937& rng) {
             const double sx = rms_scale(xr.data(), kHidden, mi::kMixEps);
             const double sm = rms_scale(mr.data(), kHidden, mi::kMixEps);
             const std::size_t cat = (std::size_t(c) * tokens + t) * 2 * kHidden;
+            const float* rs = got_s.data() + (std::size_t(c) * tokens + t) * 2;
             for (int i = 0; i < kHidden; ++i) {
                 ec.add(got_c[cat + i], xr[i] * sx);
                 ec.add(got_c[cat + kHidden + i], mr[i] * sm);
+                scaled += got_c[cat + i] != x[c][row + i] * rs[0];
+                scaled += got_c[cat + kHidden + i] != m[c][row + i] * rs[1];
                 y[i] = xr[i] - std::tanh(double(f[c][row + i])) * xr[i] +
                        std::tanh(double(g[c][row + i])) * mr[i];
             }
@@ -429,9 +496,56 @@ void control_case(int count, int tokens, std::mt19937& rng) {
             }
         }
     }
-    report(ec.rel() < 1e-6 && ef.rel() < 2e-6 && eb.rel() < 3e-3,
+    report(ec.rel() < 1e-6 && ef.rel() < 2e-6 && eb.rel() < 3e-3 && scaled == 0,
            "controllers of " + std::to_string(count) + " input(s): inputs " + num(ec.rel()) +
-               ", update fp32 " + num(ef.rel()) + ", bf16 " + num(eb.rel()));
+               ", update fp32 " + num(ef.rel()) + ", bf16 " + num(eb.rel()) + ", " +
+               std::to_string(scaled) + " input value(s) other than row times scale");
+}
+
+// loop_contrast: cur + omega (cur - ref) for the current state, (1 + omega) s(b) - omega s(r) for
+// each block, s the unweighted norm (kMixEps), against FP64.
+void loop_contrast_case(int count, int tokens, float omega, std::mt19937& rng) {
+    const std::size_t per = std::size_t(tokens) * kHidden;
+    std::vector<std::vector<float>> x, r;
+    std::vector<DeviceBuffer> dx, dr;
+    for (int j = 0; j <= count; ++j) {
+        x.push_back(normal(per, j == 0 ? 3.0f : 0.5f + float(j), rng));
+        r.push_back(normal(per, j == 0 ? 2.0f : 1.5f, rng));
+        dx.push_back(upload(x.back()));
+        dr.push_back(upload(r.back()));
+    }
+    k::LoopContrast lc;
+    lc.cur     = as<float>(dx[0]);
+    lc.ref_cur = as<float>(dr[0]);
+    for (int j = 0; j < count; ++j) {
+        lc.blocks[j]     = as<float>(dx[j + 1]);
+        lc.ref_blocks[j] = as<float>(dr[j + 1]);
+    }
+    lc.count  = count;
+    lc.tokens = tokens;
+    lc.hidden = kHidden;
+    lc.omega  = omega;
+    k::loop_contrast(lc, nullptr);
+    sync("loop_contrast");
+    Error ec, eb;
+    for (int j = 0; j <= count; ++j) {
+        const auto got = download<float>(dx[j], per);
+        for (int t = 0; t < tokens; ++t) {
+            const std::size_t row = std::size_t(t) * kHidden;
+            std::vector<double> xr(x[j].begin() + row, x[j].begin() + row + kHidden),
+                rr(r[j].begin() + row, r[j].begin() + row + kHidden);
+            const double sx = j == 0 ? 1.0 : rms_scale(xr.data(), kHidden, mi::kMixEps);
+            const double sr = j == 0 ? 1.0 : rms_scale(rr.data(), kHidden, mi::kMixEps);
+            for (int i = 0; i < kHidden; ++i) {
+                const double want = (1.0 + omega) * xr[i] * sx - double(omega) * rr[i] * sr;
+                (j == 0 ? ec : eb).add(got[row + i], want);
+            }
+        }
+    }
+    report(ec.rel() < 1e-6 && (count == 0 || eb.rel() < 2e-6),
+           "loop_contrast of " + std::to_string(count) + " block(s), " + std::to_string(tokens) +
+               " row(s), omega " + num(omega) + ": current " + num(ec.rel()) + ", blocks " +
+               num(eb.rel()));
 }
 
 // ---- Attention inputs ---------------------------------------------------------------------------
@@ -1202,9 +1316,9 @@ void residual_case(const std::string& name, const RowsCase& c, Product kind, boo
 void route_case(int tokens, bool scales, std::mt19937& rng) {
     auto logits = normal(std::size_t(tokens) * kExperts, 2.0f, rng);
     auto bias   = normal(kExperts, 0.05f, rng);
-    // Row 0: experts 9 and 3 tie on the selection; the lower id goes first.
-    logits[9] = logits[3] = 6.0f;
-    bias[9] = bias[3] = 0.5f;
+    // Row 0: experts 100, 40, 9 and 3 tie on the selection, in three warps; lower ids go first.
+    logits[100] = logits[40] = logits[9] = logits[3] = 6.0f;
+    bias[100] = bias[40] = bias[9] = bias[3] = 0.5f;
     std::uniform_real_distribution<float> unit(0.5f, 2.0f);
     std::vector<float> gu_scale(kExperts), down_scale(kExperts);
     for (auto& v : gu_scale) { v = unit(rng); }
@@ -1268,7 +1382,8 @@ void route_case(int tokens, bool scales, std::mt19937& rng) {
             wrong += gp[at] != (scales ? gu_scale[x] : 1.0f) ? 1 : 0;
         }
     }
-    report(wrong == 0 && e.rel() < 1e-6 && gi[0] == 3 && gi[1] == 9 && route_zeroed,
+    report(wrong == 0 && e.rel() < 1e-6 && gi[0] == 3 && gi[1] == 9 && gi[2] == 40 &&
+               gi[3] == 100 && route_zeroed,
            "route " + std::to_string(tokens) + " row(s)" + (scales ? " with expert scales" : "") +
                ": " + std::to_string(wrong) + " wrong, weights " + num(e.rel()) +
                (near ? ", " + std::to_string(near) + " near ties skipped" : "") +
@@ -1383,10 +1498,57 @@ void situ_case(std::mt19937& rng) {
                          download<std::uint8_t>(got_q, act_bytes);
     report(q8_same, std::string("situ_q8: ") + (q8_same ? "the same bytes as" : "DIFFERS from") +
                         " quantize_vector_activation over situ_rows");
+
+    // situ_matrix: the bytes gguf::quantize_moe_matrix_activation writes from those middles in a
+    // routing's order, for a down type of each matrix schedule.
+    std::uniform_int_distribution<int> expert(0, kExperts - 1);
+    std::vector<std::int32_t> ids(pairs);
+    for (auto& id : ids) { id = expert(rng); }
+    DeviceBuffer d_ids = upload(ids), routes(gguf::moe_routing_bytes(kExperts, pairs));
+    const gguf::MoeRouting routing =
+        gguf::moe_sort_routes(as<std::int32_t>(d_ids), pairs, kExperts, routes.p, nullptr);
+    for (const gguf::GgmlType down :
+         {gguf::GgmlType::Q8_0, gguf::GgmlType::Q4_K, gguf::GgmlType::Q2_K, gguf::GgmlType::IQ4_XS,
+          gguf::GgmlType::NVFP4}) {
+        const gguf::MoeMatrixActivation plan = gguf::moe_matrix_activation(down, kWidth, true);
+        const std::size_t bytes = gguf::moe_matrix_activation_bytes(kWidth, pairs);
+        DeviceBuffer want_m(bytes), got_m(bytes);
+        check(cudaMemset(want_m.p, 0x5A, bytes), "fill the activation");
+        check(cudaMemset(got_m.p, 0x5A, bytes), "fill the activation");
+        gguf::quantize_moe_matrix_activation(plan, as<bf16>(out), routing, pairs, 1, want_m.p,
+                                             nullptr);
+        k::situ_matrix(as<float>(d_gu), stride, pairs, kWidth, as<float>(d_s), gate_cap, up_cap,
+                       plan, routing, got_m.p, nullptr);
+        sync("situ_matrix");
+        const bool same = download<std::uint8_t>(want_m, bytes) == download<std::uint8_t>(got_m, bytes);
+        report(same, std::string("situ_matrix (schedule ") +
+                         (plan.fp4 ? std::string("nvfp4")
+                                   : std::to_string(gguf::matrix_activation_layout(down))) +
+                         "): " + (same ? "the same bytes as" : "DIFFERS from") +
+                         " quantize_moe_matrix_activation over situ_rows");
+    }
+}
+
+// The routes of the BF16 and MXFP8 expert products this device runs (the device profile's
+// schedule names), each with its bound on the RMS error relative to the FP64 sums.
+struct Route {
+    std::string schedule;
+    double bound;
+};
+
+std::vector<Route> expert_routes(int k_) {
+    std::vector<Route> routes{{"simt", 2e-6}};
+    const ops::DeviceRouteForce force("moe_dense_rows/bf16", "mma");
+    if (ops::dense_rows_route(false, 1, k_) == ops::DenseRowsRoute::Mma) {
+        routes.push_back({"mma", 2e-6});
+    }
+    return routes;
 }
 
 // BF16 experts: `experts` banks of `rows` x `k` BF16 rows, the pairs of `tokens` tokens (top 8 of
-// the banks, some marked -1 as another device's), inputs per token (x_div 8) or per pair (1).
+// the banks, some marked -1 as another device's), inputs per token (x_div 8) or per pair (1), on
+// each route: against FP64 sums, the same bits on a second call and for the first half of the
+// tokens called alone.
 void bf16_experts_case(int tokens, int rows, int k_, int x_div, int experts, std::mt19937& rng) {
     const int pairs = tokens * kTopK, inputs = x_div == 1 ? pairs : tokens;
     std::vector<std::int32_t> ids(pairs);
@@ -1412,40 +1574,55 @@ void bf16_experts_case(int tokens, int rows, int k_, int x_div, int experts, std
         gguf::moe_sort_routes(as<std::int32_t>(d_ids), pairs, experts, space.p, nullptr);
     const float sentinel = 12345.0f;
     const std::vector<float> fill(std::size_t(pairs) * rows, sentinel);
-    DeviceBuffer out = upload(fill);
-    const auto run = [&] {
-        k::bf16_expert_rows(static_cast<const void* const*>(d_table.p), rows, k_, routing.bounds,
-                            routing.sorted, routing.active, routing.active_count,
-                            std::min(pairs, experts), as<bf16>(d_x), x_div, as<float>(out), nullptr);
-        sync("bf16_expert_rows");
-        return download<float>(out, std::size_t(pairs) * rows);
-    };
-    const auto got = run(), again = run();
-    // A prompt call checks every 13th row; decode calls check them all.
-    const int step = pairs > 64 ? 13 : 1;
-    Error e;
-    std::size_t kept_wrong = 0;
-    for (int p = 0; p < pairs; ++p) {
-        if (ids[p] < 0) {
-            for (int r = 0; r < rows; ++r) { kept_wrong += got[std::size_t(p) * rows + r] != sentinel; }
-            continue;
-        }
-        const bf16* xp = x.data() + std::size_t(x_div == 1 ? p : p / kTopK) * k_;
-        const bf16* we = w.data() + std::size_t(ids[p]) * rows * k_;
-        for (int r = 0; r < rows; r += step) {
-            double sum = 0;
-            for (int j = 0; j < k_; ++j) {
-                sum += double(__bfloat162float(we[std::size_t(r) * k_ + j])) *
-                       double(__bfloat162float(xp[j]));
+    // The first half of the tokens alone, routed as a call of their own.
+    const int part_pairs = std::max(1, tokens / 2) * kTopK;
+    DeviceBuffer part_space(gguf::moe_routing_bytes(experts, part_pairs));
+    const gguf::MoeRouting part = gguf::moe_sort_routes(as<std::int32_t>(d_ids), part_pairs,
+                                                        experts, part_space.p, nullptr);
+    for (const Route& route : expert_routes(k_)) {
+        DeviceBuffer out = upload(fill), part_out = upload(fill);
+        const auto run = [&](const gguf::MoeRouting& r, int n, DeviceBuffer& o) {
+            const ops::DeviceRouteForce force("moe_dense_rows/bf16", route.schedule);
+            ops::bf16_expert_rows(static_cast<const void* const*>(d_table.p), rows, k_, r.bounds,
+                                  r.sorted, r.active, r.active_count, std::min(n, experts), n,
+                                  as<bf16>(d_x), x_div, as<float>(o), nullptr);
+            sync("bf16_expert_rows");
+            return download<float>(o, std::size_t(n) * rows);
+        };
+        const auto got = run(routing, pairs, out), again = run(routing, pairs, out);
+        const auto alone = run(part, part_pairs, part_out);
+        // A prompt call checks every 13th row; decode calls check them all.
+        const int step = pairs > 64 ? 13 : 1;
+        Error e;
+        std::size_t kept_wrong = 0;
+        for (int p = 0; p < pairs; ++p) {
+            if (ids[p] < 0) {
+                for (int r = 0; r < rows; ++r) {
+                    kept_wrong += got[std::size_t(p) * rows + r] != sentinel;
+                }
+                continue;
             }
-            e.add(got[std::size_t(p) * rows + r], sum);
+            const bf16* xp = x.data() + std::size_t(x_div == 1 ? p : p / kTopK) * k_;
+            const bf16* we = w.data() + std::size_t(ids[p]) * rows * k_;
+            for (int r = 0; r < rows; r += step) {
+                double sum = 0;
+                for (int j = 0; j < k_; ++j) {
+                    sum += double(__bfloat162float(we[std::size_t(r) * k_ + j])) *
+                           double(__bfloat162float(xp[j]));
+                }
+                e.add(got[std::size_t(p) * rows + r], sum);
+            }
         }
+        const bool apart = std::equal(alone.begin(), alone.end(), got.begin(),
+                                      [](float a, float b) { return std::memcmp(&a, &b, 4) == 0; });
+        report(e.rel() < route.bound && kept_wrong == 0 && same_bits(got, again) && apart,
+               "bf16_expert_rows (" + route.schedule + ") " + std::to_string(rows) + "x" +
+                   std::to_string(k_) + ", " + std::to_string(pairs) + " pairs over " +
+                   std::to_string(experts) + " experts (x per " + (x_div == 1 ? "pair" : "token") +
+                   "): rel " + num(e.rel()) + ", " + std::to_string(kept_wrong) +
+                   " foreign rows changed, the first " + std::to_string(part_pairs) +
+                   " pairs alone " + (apart ? "the same bits" : "DIFFER"));
     }
-    report(e.rel() < 2e-6 && kept_wrong == 0 && same_bits(got, again),
-           "bf16_expert_rows " + std::to_string(rows) + "x" + std::to_string(k_) + ", " +
-               std::to_string(pairs) + " pairs over " + std::to_string(experts) + " experts (x per " +
-               (x_div == 1 ? "pair" : "token") + "): rel " + num(e.rel()) + ", " +
-               std::to_string(kept_wrong) + " foreign rows changed");
 
     // bf16_rows_f32 of some table rows (the expert bank as a [experts rows][k] table).
     const std::vector<std::int32_t> pick{0, 7, rows * experts - 1, 3};
@@ -1471,8 +1648,9 @@ double mxfp8_value(std::uint8_t code, std::uint8_t scale) {
 }
 
 // MXFP8 banks as the converter stores them: random finite codes over every exponent and the
-// subnormals, a scale per 32 columns. The products equal an FP64 sum over the codes' values and
-// bf16_expert_rows's bits over the same values stored as BF16 (which holds every one exactly).
+// subnormals, a scale per 32 columns. On each route the products equal an FP64 sum over the codes'
+// values and bf16_expert_rows's bits over the same values stored as BF16 (which holds every one
+// exactly).
 void mxfp8_experts_case(int tokens, int rows, int k_, int x_div, int experts, std::mt19937& rng) {
     const int pairs = tokens * kTopK, inputs = x_div == 1 ? pairs : tokens;
     std::vector<std::int32_t> ids(pairs);
@@ -1517,46 +1695,55 @@ void mxfp8_experts_case(int tokens, int rows, int k_, int x_div, int experts, st
         gguf::moe_sort_routes(as<std::int32_t>(d_ids), pairs, experts, space.p, nullptr);
     const float sentinel = 12345.0f;
     const std::vector<float> fill(std::size_t(pairs) * rows, sentinel);
-    DeviceBuffer out_bf16 = upload(fill), out_mxfp8 = upload(fill);
-    k::bf16_expert_rows(static_cast<const void* const*>(d_bf16_table.p), rows, k_, routing.bounds,
-                        routing.sorted, routing.active, routing.active_count,
-                        std::min(pairs, experts), as<bf16>(d_x), x_div, as<float>(out_bf16),
-                        nullptr);
-    k::mxfp8_expert_rows(static_cast<const void* const*>(d_codes_table.p),
-                         static_cast<const void* const*>(d_scales_table.p), rows, k_,
-                         routing.bounds, routing.sorted, routing.active, routing.active_count,
-                         std::min(pairs, experts), as<bf16>(d_x), x_div, as<float>(out_mxfp8),
-                         nullptr);
-    sync("mxfp8_expert_rows");
-    const auto got_bf16  = download<float>(out_bf16, std::size_t(pairs) * rows);
-    const auto got       = download<float>(out_mxfp8, std::size_t(pairs) * rows);
-    const int step       = pairs > 64 ? 13 : 1;
-    Error e;
-    std::size_t kept_wrong = 0;
-    for (int p = 0; p < pairs; ++p) {
-        if (ids[p] < 0) {
-            for (int r = 0; r < rows; ++r) {
-                kept_wrong += got[std::size_t(p) * rows + r] != sentinel;
-            }
-            continue;
+    for (const Route& route : expert_routes(k_)) {
+        DeviceBuffer out_bf16 = upload(fill), out_mxfp8 = upload(fill);
+        {
+            const ops::DeviceRouteForce force("moe_dense_rows/bf16", route.schedule);
+            ops::bf16_expert_rows(static_cast<const void* const*>(d_bf16_table.p), rows, k_,
+                                  routing.bounds, routing.sorted, routing.active,
+                                  routing.active_count, std::min(pairs, experts), pairs,
+                                  as<bf16>(d_x), x_div, as<float>(out_bf16), nullptr);
         }
-        const bf16* xp = x.data() + std::size_t(x_div == 1 ? p : p / kTopK) * k_;
-        const std::size_t base = std::size_t(ids[p]) * rows * k_;
-        for (int r = 0; r < rows; r += step) {
-            double sum = 0;
-            for (int j = 0; j < k_; ++j) {
-                const std::size_t i = base + std::size_t(r) * k_ + j;
-                sum += mxfp8_value(codes[i], scales[i / 32]) * double(__bfloat162float(xp[j]));
-            }
-            e.add(got[std::size_t(p) * rows + r], sum);
+        {
+            const ops::DeviceRouteForce force("moe_dense_rows/mxfp8", route.schedule);
+            ops::mxfp8_expert_rows(static_cast<const void* const*>(d_codes_table.p),
+                                   static_cast<const void* const*>(d_scales_table.p), rows, k_,
+                                   routing.bounds, routing.sorted, routing.active,
+                                   routing.active_count, std::min(pairs, experts), pairs,
+                                   as<bf16>(d_x), x_div, as<float>(out_mxfp8), nullptr);
         }
+        sync("mxfp8_expert_rows");
+        const auto got_bf16 = download<float>(out_bf16, std::size_t(pairs) * rows);
+        const auto got      = download<float>(out_mxfp8, std::size_t(pairs) * rows);
+        const int step      = pairs > 64 ? 13 : 1;
+        Error e;
+        std::size_t kept_wrong = 0;
+        for (int p = 0; p < pairs; ++p) {
+            if (ids[p] < 0) {
+                for (int r = 0; r < rows; ++r) {
+                    kept_wrong += got[std::size_t(p) * rows + r] != sentinel;
+                }
+                continue;
+            }
+            const bf16* xp = x.data() + std::size_t(x_div == 1 ? p : p / kTopK) * k_;
+            const std::size_t base = std::size_t(ids[p]) * rows * k_;
+            for (int r = 0; r < rows; r += step) {
+                double sum = 0;
+                for (int j = 0; j < k_; ++j) {
+                    const std::size_t i = base + std::size_t(r) * k_ + j;
+                    sum += mxfp8_value(codes[i], scales[i / 32]) * double(__bfloat162float(xp[j]));
+                }
+                e.add(got[std::size_t(p) * rows + r], sum);
+            }
+        }
+        report(e.rel() < route.bound && kept_wrong == 0 && same_bits(got, got_bf16),
+               "mxfp8_expert_rows (" + route.schedule + ") " + std::to_string(rows) + "x" +
+                   std::to_string(k_) + ", " + std::to_string(pairs) + " pairs over " +
+                   std::to_string(experts) + " experts (x per " + (x_div == 1 ? "pair" : "token") +
+                   "): rel " + num(e.rel()) + ", " + std::to_string(kept_wrong) +
+                   " foreign rows changed, BF16 bits " +
+                   (same_bits(got, got_bf16) ? "equal" : "differ"));
     }
-    report(e.rel() < 2e-6 && kept_wrong == 0 && same_bits(got, got_bf16),
-           "mxfp8_expert_rows " + std::to_string(rows) + "x" + std::to_string(k_) + ", " +
-               std::to_string(pairs) + " pairs over " + std::to_string(experts) +
-               " experts (x per " + (x_div == 1 ? "pair" : "token") + "): rel " + num(e.rel()) +
-               ", " + std::to_string(kept_wrong) + " foreign rows changed, BF16 bits " +
-               (same_bits(got, got_bf16) ? "equal" : "differ"));
 }
 
 void elementwise_case(std::mt19937& rng) {
@@ -1842,14 +2029,32 @@ int main() {
         for (const int n : {1, 3, 8}) { gemm_case(320, n, kHidden, 0, 0, rng); }
         gemm_case(192, 5, 2 * kHidden, 2 * kHidden + 8, 200, rng);
         gemm_case(256, 24, kHidden, 0, 0, rng);
+        // Past eight rows: the sinks (24 of 32 outputs), the router, a whole chunk of the taps'
+        // 32, the controllers' down and up, and strided rows.
+        gemm_case(kHeads, 100, kHidden, 0, 0, rng);
+        gemm_case(kExperts, 300, kHidden, 0, 0, rng);
+        gemm_case(kTaps * kKv, 2048, kHidden, 0, 0, rng);
+        gemm_case(64, 37, 2 * kHidden, 0, 0, rng);
+        gemm_case(kHidden, 70, 64, 0, 0, rng);
+        gemm_case(192, 37, 2 * kHidden, 2 * kHidden + 8, 200, rng);
         // The controllers' shapes: down 64 x 2 hidden, forget and gain hidden x 64.
-        for (const int n : {1, 4, 8}) {
+        for (const int n : {1, 4, 8, 300}) {
             gemm_batch_case(64, n, 2 * kHidden, 3, rng);
             gemm_batch_case(kHidden, n, 64, 6, rng);
         }
         gemm_batch_case(kHidden, 11, 64, 2, rng);
+        gemm_batch_case(32, 77, kHidden, 2, rng);
         control_case(1, 3, rng);
         control_case(3, 7, rng);
+        control_case(2, 41, rng);
+        control_case(2, 97, rng);
+        control_down_case(1, 37, rng);
+        control_down_case(2, 97, rng);
+        control_down_case(3, 300, rng);
+        loop_contrast_case(1, 1, 0.3f, rng);
+        loop_contrast_case(1, 37, 0.3f, rng);
+        loop_contrast_case(0, 5, -1.0f, rng);
+        loop_contrast_case(3, 9, 2.0f, rng);
 
         query_case(false, {0, 5, 1000}, 1.0f, false, rng);
         query_case(true, {0, 8190, 8191, 8192, 20000, 1048575}, 4.0f, false, rng);
@@ -1954,6 +2159,10 @@ int main() {
         cpu_experts_case("IQ2_S/IQ4_NL", QType::GGUF_IQ2_S, QType::GGUF_IQ4_NL, false, 4, rng);
         cpu_experts_case("IQ3_XXS/IQ4_NL", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL, false, 5, rng);
         cpu_experts_case("IQ3_S/Q2_0", QType::GGUF_IQ3_S, QType::GGUF_Q2_0, false, 8, rng);
+        // A wide decode call (an ordinary round of 9..64 requests) on the vector kernels.
+        cpu_experts_case("NVFP4/NVFP4", QType::GGUF_NVFP4, QType::GGUF_NVFP4, true, 64, rng);
+        cpu_experts_case("IQ4_XS/IQ4_NL", QType::GGUF_IQ4_XS, QType::GGUF_IQ4_NL, false, 17, rng);
+        cpu_experts_case("Q4_K/Q5_0", QType::GGUF_Q4_K, QType::GGUF_Q5_0, false, 33, rng);
     } catch (const std::exception& e) {
         std::cout << "FAIL " << e.what() << '\n';
         return 1;

@@ -4,6 +4,7 @@
 // its outputs, shared by the GDN and attention input projections.
 
 #include "core/arena.h"
+#include "core/graph_branch.h"
 #include "core/tensor.h"
 #include "ninfer/ops/weight_input.h"
 
@@ -24,10 +25,15 @@ namespace ninfer::ops::detail {
 struct CublasPrefillFamily;
 
 // `cublas_family` is an opt-in SM75 path for Qwen TP shares. Null preserves the original per-part
-// linear route and all non-Turing behavior.
+// linear route and all non-Turing behavior. GGUF parts read `vector_input` where gguf_project takes
+// it (its quantized_x): x's q8_1 vector activation, written by the op that produced x. `branches`,
+// when given, holds for each output the graph branch its GGUF parts may run on
+// (GgufProduct::branch), or null.
 void project_parts(const Tensor& x, const PartProjectionWeights& weights,
-                   std::span<Tensor* const> outputs, WorkspaceArena& workspace,
-                   cudaStream_t stream, const CublasPrefillFamily* cublas_family = nullptr);
+                   std::span<Tensor* const> outputs, WorkspaceArena& workspace, cudaStream_t stream,
+                   const CublasPrefillFamily* cublas_family = nullptr,
+                   const void* vector_input = nullptr,
+                   std::span<GraphBranch* const> branches = {});
 
 [[nodiscard]] std::size_t project_parts_workspace_bytes(const PartProjectionWeights& weights,
                                                         std::int32_t min_tokens,

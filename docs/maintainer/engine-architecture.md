@@ -23,7 +23,8 @@ Generation purpose 的 NInfer Engine 固定运行：
 
 - 一张 GPU，或 Linux 上按层切成最多八个 pipeline stage 的多张 GPU（见第 8 节）；
 - 一个常驻模型实例；
-- 启动时确定的 `max_concurrency=1..8`；
+- 启动时确定的 `max_concurrency=1..64`（`auto` 在权重加载后取能放下的最大值；speculative 后端与
+  自带 Engine core 的家族为 `1..8`）；
 - 一个有界 FIFO 等待队列（等待中的单 token 读取请求之间按剩余工作量交换位置，见 5.2）；
 - 不抢占已经激活的请求；
 - 每个 decode round 将全部 decode-ready 请求组成一个紧凑批次。
@@ -413,6 +414,13 @@ Scheduler 保证：
   一组 request（先为整组预留容量，任一成员出错则整组都不入队），worker 因此在同一 boundary
   看到整组，而不是先启动第一个、其余在它的 pass 期间才到达（serve 的 decision read 与 rerank
   window 即如此提交）；
+- Gemma 4、Flint、Inkling 2 与 DeepSeek-V4.1 的 Engine core 同样共享 prompt pass：剩余 prompt
+  最短的请求的 prefill step 按同一顺序带上其它正在 prefill 的纯文本 prompt 的下一步，合计不超过
+  `prefill_chunk`；不结束其 prompt 的 step 可截到剩余空间（至少 64 token）。executor 的
+  `forward_pieces` 让投影、norm、router、expert 与 head 一次处理所有行，KV、窗口环、卷积与循环
+  状态、Engram 历史和 attention 则按各自的序列运行；一行的算术随 pass 的宽度而定，与多请求的
+  decode step 相同。带 media 或分支的 prompt、DSpine drafter（Inkling 2 还有 DFlash2）、
+  DeepSeek 的 prefill tail 与 host/disk expert 的 prompt span 单独运行；
 - 已有 decode work 不会被连续 prefill 饿死：只要有 decode work，每个 prefill unit 之前先运行
   `decode_rounds_per_prefill` 个 decode（或 control）unit（按该 unit 的 token 数相对一个 chunk
   成比例，至少一个；`0` 为 `prefill_chunk / 64`，`1` 为严格交替），短 prompt 因此一轮之后即可
@@ -633,7 +641,8 @@ launch 队列已满而停在 kernel launch 中的线程，以及 pageable 内存
 - Program 在启动时建立固定数量的 control/state/table resources；
 - growing KV 由共享 paged pools 支持，active request 持有完整增长 reservation；
 - 一个 GPU execution unit 内 State/KV mapping 保持稳定；
-- CUDA Graph 按合法 exact-`B` topology 建立，request identity 和 page IDs 是稳定输入数据，不是 graph key；
+- CUDA Graph 按合法 exact-`B` topology 建立（`B<=8`；更宽的 ordinary decode round 直接 launch kernels），
+  request identity 和 page IDs 是稳定输入数据，不是 graph key；
 - ordinary decode 不运行 catalog scan、pressure search 或后台 replica scan；
 - workspace 是 Program 启动时统一规划的 backing，Vision、Text 和 speculative schedule 按互斥 lifetime
   使用其内部区域；

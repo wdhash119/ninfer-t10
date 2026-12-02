@@ -379,7 +379,7 @@ struct ExpertMisses::Impl {
             throw std::invalid_argument("expert misses: invalid capacity, CPU share or tail skip");
         }
         pair_capacity = options.token_capacity * kTop;
-        copy_kernel   = options.copy_kernel.value_or(copy_kernel_default());
+        copy_kernel   = options.copy_kernel.value_or(copy_kernel_default(true));
         narrow_tokens = std::min(options.token_capacity, kNarrowMissTokens);
         cpu_tokens    = std::min(options.token_capacity, kCpuMissTokens);
         // The largest expert's staged bytes, its file bytes, its largest projection's direct
@@ -1648,6 +1648,12 @@ void ExpertMisses::set_resident(std::size_t layer, const ExpertCache::Ranges& re
     target.resident = resident;
     RankBinding bind(impl_->device, target.rank);
     Impl::write_ranges(impl_->ranges.at(layer), resident);
+}
+ExpertRouteBias ExpertMisses::route_bias(std::size_t layer, float bias) const {
+    return {.tables = impl_->layers.at(layer).gate_table,
+            .ranges = static_cast<const std::uintptr_t*>(impl_->ranges.at(layer).p),
+            .count  = kRanges,
+            .bias   = bias};
 }
 MissStats ExpertMisses::stats() const {
     std::lock_guard lock(impl_->stats_mutex);

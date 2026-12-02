@@ -16,18 +16,22 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   no positional encoding at all. Blocks 0 and 1 run a dense SwiGLU MLP (6144); the other 47 route
   each token to 6 of 256 experts (SwiGLU, width 512) by sigmoid scores renormalized over the six,
   beside an always-active shared SwiGLU expert (1024). An untied 150,144-token head.
-- **The weights stay the GGUF's blocks.** Every matrix keeps its ggml format (UD-Q4_K_XL mixes
-  Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS and IQ3_S), imported row for row without requantization and
-  multiplied by the GGUF kernels: vector kernels for up to eight tokens, integer matrix kernels for
-  prompt chunks, the expert products over the routed experts only. The router, norms and sinks are
+- **The weights stay the GGUF's blocks.** Every matrix keeps its ggml format (UD-Q4_K_XL mixes Q8_0,
+  Q6_K, Q5_K, Q4_K, IQ4_XS and IQ3_S), imported row for row without requantization and multiplied by
+  the GGUF kernels: vector kernels for up to eight tokens and, for host or disk experts the device
+  cache does not hold entirely, for decode and verification calls of 9 to 64 while the CPU computes
+  a share of the misses (the default), otherwise where they are no slower ([GGUF
+  products](gguf.md#products)), integer matrix kernels for prompt chunks and other
+  wider calls, the expert products over the routed experts only. The router, norms and sinks are
   FP32 vectors.
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention with the sinks added to
-  its softmax; decode runs a kernel of its own: one block per sequence, KV head and key split, whose
+  its softmax, each tile of query rows over only the key blocks its rows see (a sliding block's
+  window in the staging ring, a full block's causal prefix); decode runs a kernel of its own: one block per sequence, KV head and key split, whose
   eight warps are the eight query heads of a KV head reading each key tile once, merged with the
   sinks in a second pass. The sliding blocks keep a ring of 768 positions per sequence in F16, the
   full-attention blocks every position, in F16 or in a quantized `--kv-dtype` format
   ([below](#kv-cache)).
-- **Requests.** One to eight concurrent sequences (`--max-concurrency`), prompt chunks of 2048
+- **Requests.** One to 64 concurrent sequences (`--max-concurrency`), prompt chunks of 2048
   tokens (1024 or 512 on a card without room for them), prefix reuse across turns and requests
   with host-memory images ([below](#prefix-reuse)), branched reads for
   [typed decisions](serving.md#typed-decisions) (a choice of at most 26 options and a box grid of
@@ -42,6 +46,27 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   programmatic dependent of the one before it
   ([programmatic dependent launch](maintainer/op-development.md#programmatic-dependent-launch)).
   Greedy decode on an RTX 5090 went from 334.9 to 358.0 tok/s with the same tokens.
+- **Shared expert beside the routed experts.** A decode or verification call of up to 8 rows with
+  device experts runs the shared expert on a second stream of its graph, beside the router and the
+  routed experts, and joins it before the FFN combine. Greedy decode on an RTX 5090 went from
+  363.3 to 407.7 tok/s with the same tokens. With host or disk experts the shared expert runs while
+  the missing experts arrive ([expert residency](#expert-residency)).
+- **Expert read-ahead.** With the experts on the GPU, a decode call of one row guesses each MoE
+  block's experts from the block before: its FFN combine also writes its output normalized for the
+  next block's router, which scores it on a side stream, and the next block reads its four likeliest
+  experts' rows into L2 while its attention runs. A card reads at most as many experts as a quarter
+  of its L2 holds, none below two. The reads change no value. Greedy decode on an RTX 5090 went from
+  400.9-401.1 to 412.1-412.3 tok/s with the same tokens; reading 3, 5 or 6 experts ran 409.9, 411.6
+  and 410.0 tok/s against 412.2 for four.
+- **Router clears the expert sums.** The decode call's router kernel, whose last block selects the
+  routes, also zeroes the block's fixed-point expert sums, so the graph has no memset node per MoE
+  block. Greedy decode on an RTX 5090 went from 411.7-411.9 to 421.9 tok/s with the same tokens.
+- **Routes ranked among each warp's best.** The router's selection ranks each expert among the
+  candidates of its block's warps, each warp's best eight by 31 shuffles, not against every
+  expert: an expert below eight overall is below eight among the candidates, so the routes are the
+  same, in the same order. Greedy decode on an RTX 5090 went from 419.2-419.4 to 420.5-421.2
+  tok/s, both orders, with the same tokens. Inkling 2's and DeepSeek-V4.1's routers rank the same
+  way; Gemma 4's ran 0.9-1.1% slower so on an RTX A5000 and keeps its vector reads.
 - **Prompt chunks without logits.** A chunk before the prompt's last, or before a scoring call's
   first scored position, runs its last block only up to the key/value store: that block's attention
   output and experts feed only the head. The stored rows are those of the whole block, so caches and
@@ -295,6 +320,15 @@ repetitions, the first having spread ±22%.
   or second, it reads the same whatever that branch holds; that a read joining the prompt's last
   chunk leaves nothing of its branches in the sequence; and that a prompt on the second sequence
   reads bit for bit as on the first, one decode step of both giving both the same row.
+- **Shared prompt passes.** `ninfer_flint_shared_prompt_real_test` (with `NINFER_FLINT_ARTIFACT`)
+  runs the prompts of four sequences in one pass, one past the 513-position window, and again with
+  one cut over two passes. A pass repeats bit for bit, and each prompt reads the same bits beside
+  other prompts of the same lengths. The next decode step lies nearer each prompt run alone than any
+  other prompt run alone, and so do the passes' last logits, all but one in each check. A row of
+  random tokens can sit where any rounding moves it far: of 24 random prompts of 130 to 193 tokens
+  run alone, four moved 6 to 17 logits between one chunk and chunks of 64, and the cut pass's last
+  row moved 19; the other rows lie up to 4.5 logits from alone (one chunk against two of the same
+  prompt: up to 0.75).
 
 ### Rounding with the pass
 
@@ -354,6 +388,9 @@ rounds and the growing KV):
 
 - **Layer banks.** A prompt chunk's experts missing from the cache land in a whole-layer bank laid
   out like the resident bank; two banks let the next layer arrive while the current one computes.
+- **Prompt spans.** A longer prompt runs up to eight chunks block by block, as on
+  [Gemma 4](gemma4.md#expert-residency), so each block's missing experts cross the bus once a span;
+  the outputs equal chunk-by-chunk. A span of 16,384 tokens keeps 192 MiB of rows between blocks.
 - **Cache.** `--expert-cache-mib` (default: what is free after startup) holds the experts decode
   routes most, filled at startup from a routing profile (`--expert-profile`, else the built-in
   Flint profile recorded on coding, chat and reasoning requests). `0` keeps the banks only. A
@@ -364,11 +401,9 @@ rounds and the growing KV):
   stored blocks while the GPU copies and runs the rest (`--expert-dma-share`, `auto` by default;
   `--expert-cpu-threads`). The CPU computes SwiGLU over the [gate; up] rows, the BF16 middle
   quantized as q8_1 and the down rows as the GPU's vector kernels do, into the same 2^-32
-  fixed-point sums, so outputs do not depend on the split. Calls of more than eight tokens always
-  use the GPU. Flash-Next's CPU share also covers the missing experts with at most eight pairs in
-  calls of 9 to 64 tokens ([the CPU share](qwen3-8-flash-next.md#the-cpu-share)); Flint does not
-  have that route yet: its expert kernels take one route per call, and the shared expert delivery
-  serves only narrow calls.
+  fixed-point sums, so outputs do not depend on the split. A decode or verification call of 9 to 64
+  tokens has a CPU share when its experts take the vector kernels ([GGUF
+  products](gguf.md#products)); a call on the matrix kernel and every prompt chunk use the GPU.
 - **Disk reads.** `--expert-mirror` spreads disk experts' reads over a second drive and
   `--expert-direct` lets the drive write them into device memory
   ([disk expert reads](expert-disk-reads.md)).

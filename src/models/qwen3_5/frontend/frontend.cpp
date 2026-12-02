@@ -950,6 +950,13 @@ model_close_control(const FrontendOptions& options, const fi::Tokenizer& tokeniz
     return std::make_shared<const std::vector<TokenId>>(std::move(encoded));
 }
 
+// The post-thinking preset of every model: its thinking preset with temperature 0.2.
+ModelSamplingDefaults with_post_thinking(ModelSamplingDefaults sampling) {
+    sampling.post_thinking             = sampling.thinking;
+    sampling.post_thinking.temperature = 0.2F;
+    return sampling;
+}
+
 } // namespace
 
 ModelSamplingDefaults default_sampling(Architecture architecture) {
@@ -962,48 +969,43 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
                                   .min_p             = 0.0F,
                                   .presence_penalty  = 0.0F,
                                   .frequency_penalty = 0.0F};
-        sampling.non_thinking  = sampling.thinking;
-        sampling.post_thinking = sampling.thinking;
-        return sampling;
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
     }
     if (architecture == Architecture::Inkling2) {
         // Inkling 2's generation_config.json (temperature 1.0, no truncation), thinking or not,
-        // with top_k held at the 20 candidates the sampler keeps.
+        // with top_k held at the 64 candidates the sampler keeps.
         sampling.thinking      = {.temperature       = 1.0F,
-                                  .top_k             = 20,
+                                  .top_k             = kSamplingTopKCap,
                                   .top_p             = 1.0F,
                                   .min_p             = 0.0F,
                                   .presence_penalty  = 0.0F,
                                   .frequency_penalty = 0.0F};
-        sampling.non_thinking  = sampling.thinking;
-        sampling.post_thinking = sampling.thinking;
-        return sampling;
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
     }
     if (architecture == Architecture::DeepSeekV41) {
         // DeepSeek-V4.1's recommended sampling (temperature 1.0, top_p 1.0), thinking or not,
-        // with top_k held at the 20 candidates the sampler keeps.
+        // with top_k held at the 64 candidates the sampler keeps.
         sampling.thinking      = {.temperature       = 1.0F,
-                                  .top_k             = 20,
+                                  .top_k             = kSamplingTopKCap,
                                   .top_p             = 1.0F,
                                   .min_p             = 0.0F,
                                   .presence_penalty  = 0.0F,
                                   .frequency_penalty = 0.0F};
-        sampling.non_thinking  = sampling.thinking;
-        sampling.post_thinking = sampling.thinking;
-        return sampling;
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
     }
     if (architecture == Architecture::Gemma4) {
-        // generation_config.json of the Gemma 4 releases (top_k 64), thinking or not, with
-        // top_k held at the 20 candidates the sampler keeps.
+        // generation_config.json of the Gemma 4 releases, thinking or not.
         sampling.thinking      = {.temperature       = 1.0F,
-                                  .top_k             = 20,
+                                  .top_k             = 64,
                                   .top_p             = 0.95F,
                                   .min_p             = 0.0F,
                                   .presence_penalty  = 0.0F,
                                   .frequency_penalty = 0.0F};
-        sampling.non_thinking  = sampling.thinking;
-        sampling.post_thinking = sampling.thinking;
-        return sampling;
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
     }
     sampling.thinking     = {.temperature      = 1.0F,
                              .top_k            = 20,
@@ -1017,9 +1019,7 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
                              .min_p             = 0.0F,
                              .presence_penalty  = 1.5F,
                              .frequency_penalty = 0.0F};
-    sampling.post_thinking             = sampling.thinking;
-    sampling.post_thinking.temperature = 0.2F;
-    return sampling;
+    return with_post_thinking(sampling);
 }
 
 class Frontend::Impl {
@@ -1041,7 +1041,8 @@ public:
           automatic_long_anchors(options.automatic_long_anchors),
           long_anchor_min_spacing_tokens(options.long_anchor_min_spacing_tokens),
           progress_anchor_tokens(options.progress_anchor_tokens),
-          grafts(std::move(options.grafts)), steering(std::move(options.steering)) {
+          grafts(std::move(options.grafts)), steering(std::move(options.steering)),
+          loop_cd(options.loop_cd) {
         if (progress_anchor_tokens != 0 && progress_anchor_tokens < kMinimumProgressAnchorTokens) {
             throw std::invalid_argument("progress anchors need a stride of at least " +
                                         std::to_string(kMinimumProgressAnchorTokens) + " tokens");
@@ -1285,6 +1286,18 @@ public:
     std::uint32_t progress_anchor_tokens         = 0;
     std::vector<PromptGraft> grafts;
     std::shared_ptr<const Steering> steering;
+    bool loop_cd = false;
+
+    // A chat prompt that does not start in reasoning runs without LoopCD-Hidden; its states differ
+    // from the same tokens' with it, so its cache identity does too. After assign_lora.
+    void assign_loop_cd(PreparedPromptData& prompt) const {
+        if (!loop_cd || prompt.starts_in_reasoning) { return; }
+        prompt.loop_cd_off = true;
+        // An odd constant mixed into the adapter identity (zero without adapters).
+        constexpr std::uint64_t kLoopCdOff = 0x9e3779b97f4a7c15ULL;
+        prompt.lora_key[0] ^= kLoopCdOff;
+        prompt.lora_key[1] ^= kLoopCdOff >> 1;
+    }
 
     // The request's adapter scales and their cache identity; before the prompt's block keys,
     // which carry that identity.
@@ -1317,9 +1330,10 @@ PreparedPrompt& PreparedPrompt::operator=(PreparedPrompt&&) noexcept = default;
 
 PromptSummary PreparedPrompt::summary() const {
     if (data_ == nullptr) { throw std::logic_error("prepared prompt is empty"); }
-    return PromptSummary{.starts_in_reasoning = data_->starts_in_reasoning,
-                         .prompt_tokens       = checked_token_count(data_->token_ids.size()),
-                         .has_media           = data_->has_media()};
+    return PromptSummary{.starts_in_reasoning   = data_->starts_in_reasoning,
+                         .model_opens_reasoning = data_->model_opens_reasoning,
+                         .prompt_tokens         = checked_token_count(data_->token_ids.size()),
+                         .has_media             = data_->has_media()};
 }
 
 PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
@@ -1569,7 +1583,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
                 prompt_context);
         } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
         result.token_ids.assign(processed.input_ids.begin(), processed.input_ids.end());
-        result.starts_in_reasoning = processed.starts_in_reasoning;
+        result.starts_in_reasoning   = processed.starts_in_reasoning;
+        result.model_opens_reasoning = processed.model_opens_reasoning;
+        impl_->assign_loop_cd(result);
         result.token_types         = std::move(processed.token_types);
         result.positions           = std::move(processed.positions);
         result.rope_delta          = processed.rope_delta;
@@ -1602,7 +1618,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         const fi::RenderedChat rendered = impl_->chat_template.render(
             messages, render_options(options, impl_->tool_call_syntax(), rendered_markers),
             control);
-        result.starts_in_reasoning  = rendered.starts_in_reasoning;
+        result.starts_in_reasoning   = rendered.starts_in_reasoning;
+        result.model_opens_reasoning = rendered.model_opens_reasoning;
+        impl_->assign_loop_cd(result);
         const auto tokenize_started = Clock::now();
         fi::EncodedChat encoded     = fi::encode_rendered_chat(
             *impl_->tokenizer, rendered, static_cast<std::size_t>(prompt_context) + 1U);
@@ -1886,18 +1904,20 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
             data.positions[axis * count + index] = static_cast<std::int32_t>(position);
         }
     }
-    data.rope_delta          = source.rope_delta;
-    data.media_payloads      = source.media_payloads;
-    data.vision_items        = source.vision_items;
-    data.identity            = source.identity;
-    data.context_cache       = source.context_cache;
-    data.tap_hints           = source.tap_hints;
-    data.tool_call_output    = source.tool_call_output;
-    data.starts_in_reasoning = source.starts_in_reasoning;
-    data.graft_name          = source.graft_name;
-    data.graft_frontier      = source.graft_frontier;
-    data.lora_scales         = source.lora_scales;
-    data.lora_key            = source.lora_key;
+    data.rope_delta            = source.rope_delta;
+    data.media_payloads        = source.media_payloads;
+    data.vision_items          = source.vision_items;
+    data.identity              = source.identity;
+    data.context_cache         = source.context_cache;
+    data.tap_hints             = source.tap_hints;
+    data.tool_call_output      = source.tool_call_output;
+    data.starts_in_reasoning   = source.starts_in_reasoning;
+    data.model_opens_reasoning = source.model_opens_reasoning;
+    data.graft_name            = source.graft_name;
+    data.graft_frontier        = source.graft_frontier;
+    data.lora_scales           = source.lora_scales;
+    data.lora_key              = source.lora_key;
+    data.loop_cd_off           = source.loop_cd_off;
     // A later rewind at or after this one resumes from the end of this prompt.
     if (!generated.empty() && data.identity.reusable) {
         const auto frontier = static_cast<std::uint32_t>(count - 1U);

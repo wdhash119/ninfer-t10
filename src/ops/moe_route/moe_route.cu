@@ -4,14 +4,17 @@
 // more than eight tokens, as cuBLAS tensor-core GEMMs with FP32 accumulation), then one warp per
 // token taking ten rounds of an arg-max over its logits that prefers the lower index on ties
 // (softmax is monotonic). Given a completion counter, a call of up to eight tokens runs the
-// second step in the GEMV's last CTA instead of a launch of its own, with the same code.
+// second step in the GEMV's last CTA instead of a launch of its own, with the same code. On
+// Blackwell code a call of up to four tokens stages its inputs in shared memory.
 #include "ninfer/ops/moe_route.h"
 
 #include "core/device_launch.h"
 #include "core/layout.h"
+#include "ops/common/device_tier.h"
 #include "ops/common/route_order.cuh"
 
 #include <cublas_v2.h>
+#include <cuda/atomic>
 #include <cuda_bf16.h>
 
 #include <cmath>
@@ -33,6 +36,12 @@ constexpr int kColumnChunk = 8;
 constexpr int kVectors     = kHidden / 8; // 16-byte vectors per router row
 constexpr int kVectorsPerLane = kVectors / 32;
 static_assert(kVectors % 32 == 0);
+// A call of at most this many tokens reads its inputs into shared memory once per CTA, before the
+// products: every row's warp then reads them there instead of from L2 in its product loop, where
+// each of the lane's ten steps waited on its own input loads. More tokens read them from L2: on an
+// RTX 5090 staging took 1.2 us off the GEMV's 5.5 at one token and added 0.5 us at eight. Ampere
+// code reads them from L2 at every width: on an RTX 3090 staging added 0.45-1.1 us at one to four.
+constexpr int kStagedTokens = 4;
 // The selection: one warp per token, sixteen logits per lane.
 constexpr int kSelectWarps   = 4;
 constexpr int kLogitsPerLane = kMaxExperts / 32;
@@ -74,16 +83,41 @@ __device__ __forceinline__ bool better(float value, int index, float other, int 
 
 // Token t's selection from its logits `row` (the E experts, then the shared gate), by one warp.
 // The loads bypass L1: in the GEMV's last CTA, other CTAs wrote the row.
+// With `held` (the route bias), the selection ranks p = softmax(logits) plus held.bias for each
+// held expert, and `chosen` takes the chosen experts' logits back for their weights.
 __device__ __forceinline__ void select_token(const float* __restrict__ row, int experts, int t,
                                              int lane, int* __restrict__ ids,
                                              float* __restrict__ weights,
-                                             float* __restrict__ shared) {
+                                             float* __restrict__ shared,
+                                             const ExpertRouteBias& held) {
     // Lane l holds experts l, l + 32, ...: ascending within a lane.
     float values[kLogitsPerLane];
 #pragma unroll
     for (int i = 0; i < kLogitsPerLane; ++i) {
         const int e = lane + 32 * i;
         values[i]   = e < experts ? route_order(__ldcg(row + e)) : -INFINITY;
+    }
+    if (held.enabled()) {
+        float top = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < kLogitsPerLane; ++i) { top = fmaxf(top, values[i]); }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, offset));
+        }
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kLogitsPerLane; ++i) {
+            if (lane + 32 * i < experts) { sum += __expf(values[i] - top); }
+        }
+        sum = warp_sum(sum);
+#pragma unroll
+        for (int i = 0; i < kLogitsPerLane; ++i) {
+            const int e = lane + 32 * i;
+            if (e < experts) {
+                values[i] = __expf(values[i] - top) / sum + expert_route_bonus(held, e);
+            }
+        }
     }
     float chosen[kTopK];
     int chosen_index[kTopK];
@@ -120,11 +154,20 @@ __device__ __forceinline__ void select_token(const float* __restrict__ row, int 
     }
     if (lane != 0) { return; }
     shared[t] = 1.0f / (1.0f + __expf(-__ldcg(row + experts)));
-    // Renormalised softmax over the chosen ten: the full softmax's denominator cancels.
+    // Renormalised softmax over the chosen ten: the full softmax's denominator cancels. Under a
+    // route bias, relative to the largest chosen logit.
+    float top = chosen[0];
+    if (held.enabled()) {
+#pragma unroll
+        for (int k = 0; k < kTopK; ++k) { chosen[k] = route_order(__ldcg(row + chosen_index[k])); }
+        top = chosen[0];
+#pragma unroll
+        for (int k = 1; k < kTopK; ++k) { top = fmaxf(top, chosen[k]); }
+    }
     float sum = 0.0f;
     float e[kTopK];
 #pragma unroll
-    for (int k = 0; k < kTopK; ++k) { sum += (e[k] = __expf(chosen[k] - chosen[0])); }
+    for (int k = 0; k < kTopK; ++k) { sum += (e[k] = __expf(chosen[k] - top)); }
 #pragma unroll
     for (int k = 0; k < kTopK; ++k) {
         ids[t * kTopK + k]     = chosen_index[k];
@@ -135,38 +178,50 @@ __device__ __forceinline__ void select_token(const float* __restrict__ row, int 
 __global__ void __launch_bounds__(kSelectWarps * 32)
     moe_route_select_kernel(const float* __restrict__ logits, int experts, int tokens,
                             int* __restrict__ ids, float* __restrict__ weights,
-                            float* __restrict__ shared) {
+                            float* __restrict__ shared, ExpertRouteBias held) {
     const int t    = blockIdx.x * kSelectWarps + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (t >= tokens) { return; }
     select_token(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t, lane, ids,
-                 weights, shared);
+                 weights, shared, held);
 }
 
 // logits[t, row] for rows 0..E (row E the shared gate), FP32 [E + 1, tokens]. With Select (one
 // column chunk, a grid of one row of CTAs), each CTA counts itself in `done` once its logits have
 // reached the device, and the last one counted selects every token, a warp a token, and leaves
 // `done` at zero.
-template <typename Input, bool Select>
+template <typename Input, bool Select, bool Staged>
 __global__ void __launch_bounds__(kRowWarps * 32)
     moe_route_logits_kernel(const Input* __restrict__ m, const __nv_bfloat16* __restrict__ router,
                             const __nv_bfloat16* __restrict__ shared_gate, int experts, int tokens,
                             float* __restrict__ logits, unsigned int* __restrict__ done,
                             int* __restrict__ ids, float* __restrict__ weights,
-                            float* __restrict__ shared) {
+                            float* __restrict__ shared, ExpertRouteBias held) {
     const int row    = blockIdx.x * kRowWarps + (threadIdx.x >> 5);
     const int lane   = threadIdx.x & 31;
     const int t0     = blockIdx.y * kColumnChunk;
     const int count  = min(kColumnChunk, tokens - t0);
     const bool owned = row <= experts;
-    if (!Select && !owned) { return; }
+    if (!Select && !Staged && !owned) { return; }
+    // The staged inputs: count rows of kHidden values, 16-byte vectors.
+    constexpr int kRowVectors = kHidden * static_cast<int>(sizeof(Input)) / 16;
+    __shared__ uint4 staged[Staged ? kStagedTokens * kRowVectors : 1];
+    // Every weight load of the lane is in flight before the first product (and the staging).
+    uint4 wv[kVectorsPerLane];
     if (owned) {
         const auto* w = reinterpret_cast<const uint4*>(
             row < experts ? router + static_cast<std::int64_t>(row) * kHidden : shared_gate);
-        // Every weight load of the lane is in flight before the first product.
-        uint4 wv[kVectorsPerLane];
 #pragma unroll
         for (int i = 0; i < kVectorsPerLane; ++i) { wv[i] = __ldg(w + lane + 32 * i); }
+    }
+    if constexpr (Staged) {
+        const auto* x = reinterpret_cast<const uint4*>(m + static_cast<std::int64_t>(t0) * kHidden);
+        for (int v = threadIdx.x; v < count * kRowVectors; v += kRowWarps * 32) {
+            staged[v] = x[v];
+        }
+        __syncthreads();
+    }
+    if (owned) {
         float acc[kColumnChunk] = {};
 #pragma unroll
         for (int i = 0; i < kVectorsPerLane; ++i) {
@@ -177,7 +232,13 @@ __global__ void __launch_bounds__(kRowWarps * 32)
             for (int j = 0; j < kColumnChunk; ++j) {
                 if (j < count) {
                     float x[8];
-                    load_input(m + static_cast<std::int64_t>(t0 + j) * kHidden + 8 * v, x);
+                    if constexpr (Staged) {
+                        load_input(reinterpret_cast<const Input*>(staged) +
+                                       static_cast<std::int64_t>(j) * kHidden + 8 * v,
+                                   x);
+                    } else {
+                        load_input(m + static_cast<std::int64_t>(t0 + j) * kHidden + 8 * v, x);
+                    }
 #pragma unroll
                     for (int e = 0; e < 8; ++e) { acc[j] = fmaf(wf[e], x[e], acc[j]); }
                 }
@@ -196,16 +257,19 @@ __global__ void __launch_bounds__(kRowWarps * 32)
         }
     }
     if constexpr (Select) {
+        // The barrier orders the CTA's logits before thread 0's release; its acquire, before the
+        // barrier, orders every CTA's logits before the last CTA's reads.
         __shared__ bool last;
-        __threadfence();
         __syncthreads();
-        if (threadIdx.x == 0) { last = atomicAdd(done, 1u) + 1u == gridDim.x; }
+        if (threadIdx.x == 0) {
+            cuda::atomic_ref<unsigned int, cuda::thread_scope_device> counter(*done);
+            last = counter.fetch_add(1u, cuda::memory_order_acq_rel) + 1u == gridDim.x;
+        }
         __syncthreads();
         if (!last) { return; }
-        __threadfence();
         for (int t = threadIdx.x >> 5; t < count; t += kRowWarps) {
             select_token(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t, lane,
-                         ids, weights, shared);
+                         ids, weights, shared, held);
         }
         if (threadIdx.x == 0) { *done = 0; }
     }
@@ -260,7 +324,7 @@ std::size_t moe_route_workspace_bytes(std::int32_t tokens, std::int32_t experts)
 
 void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                WorkspaceArena& workspace, Tensor& ids, Tensor& weights, Tensor& shared,
-               cudaStream_t stream, std::uint32_t* done) {
+               cudaStream_t stream, std::uint32_t* done, const ExpertRouteBias& held) {
     require((m.dtype == DType::BF16 || m.dtype == DType::FP32) && m.is_contiguous() &&
                 m.data != nullptr && aligned16(m.data) && m.ne[0] == kHidden && m.ne[1] > 0 &&
                 m.ne[2] == 1,
@@ -296,9 +360,13 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                     static_cast<unsigned>((tokens + kColumnChunk - 1) / kColumnChunk));
     // One column chunk with a counter: the GEMV's last CTA selects.
     const bool fused = done != nullptr && tokens <= kColumnChunk;
-    const auto gemv  = [&]<typename Input, bool Select>(const Input* x) {
-        moe_route_logits_kernel<Input, Select><<<grid, kRowWarps * 32, 0, stream>>>(
-            x, r, g, experts, tokens, logits_p, done, ids_p, weights_p, shared_p);
+    const bool staged =
+        tokens <= kStagedTokens && current_device_tier() == DeviceTier::Blackwell;
+    const auto gemv = [&]<typename Input, bool Select>(const Input* x) {
+        auto* const kernel = staged ? moe_route_logits_kernel<Input, Select, true>
+                                    : moe_route_logits_kernel<Input, Select, false>;
+        kernel<<<grid, kRowWarps * 32, 0, stream>>>(x, r, g, experts, tokens, logits_p, done, ids_p,
+                                                    weights_p, shared_p, held);
     };
     if (m.dtype == DType::FP32) {
         const auto* x = static_cast<const float*>(m.data);
@@ -316,7 +384,7 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
     if (fused) { return; }
     moe_route_select_kernel<<<static_cast<unsigned>((tokens + kSelectWarps - 1) / kSelectWarps),
                               kSelectWarps * 32, 0, stream>>>(logits_p, experts, tokens, ids_p,
-                                                              weights_p, shared_p);
+                                                              weights_p, shared_p, held);
     CUDA_CHECK(cudaGetLastError());
 }
 

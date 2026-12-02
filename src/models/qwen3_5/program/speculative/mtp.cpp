@@ -82,7 +82,7 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size,
                            std::uint32_t verify_window, std::uint32_t draft_window,
                            MtpCausalAttentionEnvelopes envelopes) {
     return [&state, batch_size, verify_window, draft_window, envelopes] {
-        if (batch_size <= 0 || batch_size > static_cast<std::int32_t>(kMaximumConcurrency) ||
+        if (batch_size <= 0 || batch_size > static_cast<std::int32_t>(kMaximumSpeculativeRows) ||
             verify_window == 0 || verify_window > kMtpVerifyMaximumDrafts || draft_window == 0 ||
             draft_window > kMtpDecodeMaximumDrafts ||
             state.frame.current_drafts.ne[0] != static_cast<std::int32_t>(verify_window)) {
@@ -208,7 +208,8 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size,
                     {dimension(state.execution.parameters.model.config().text.hidden_size), 1,
                      batch_size});
                 card.mtp_forward_decode_batch(previous_batch, hidden_batch, position, rope, valid,
-                                              mtp_rows, envelopes.ar[step], next_hidden_batch);
+                                              mtp_rows, envelopes.ar[step], next_hidden_batch,
+                                              /*draft_hidden=*/true);
                 card.set_proposal_key(frontiers, static_cast<std::int32_t>(step) + 2);
                 card.mtp_propose_batch(next_hidden, proposal_logits, next);
                 CUDA_CHECK(cudaMemcpyAsync(ar_hidden.data, next_hidden.data, ar_hidden.bytes(),

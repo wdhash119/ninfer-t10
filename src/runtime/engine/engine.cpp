@@ -4,6 +4,7 @@
 
 #include "artifact/reader.h"
 #include "core/device.h"
+#include "core/device_wait.h"
 #include "core/gpu_clock_floor.h"
 #include "core/io_priority.h"
 #include "core/nvtx.h"
@@ -11,6 +12,7 @@
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
 #include "runtime/engine/causal_score_core.h"
+#include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/diagnostics.h"
@@ -93,6 +95,15 @@ EngineOptions with_family_embedding(EngineOptions options) {
     return options;
 }
 
+// The KV host tier extends the Qwen3.5 Program's paged pool.
+EngineOptions with_family_kv_host_tier(EngineOptions options) {
+    if (options.kv_host_tier.enabled() && own_family_artifact(options.artifact_path)) {
+        throw std::invalid_argument(
+            "--kv-host-mib applies to Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM artifacts");
+    }
+    return options;
+}
+
 // LoRA adapters and control vectors edit the Qwen3.5 text layers' residual.
 EngineOptions with_family_steering(EngineOptions options) {
     if ((!options.lora_adapters.empty() || !options.control_vectors.empty()) &&
@@ -149,6 +160,31 @@ EngineOptions with_family_attention(EngineOptions options) {
     if (options.loop_kv != LoopKvCache::PerPass && !inkling2) {
         throw std::invalid_argument("--loop-kv applies to Inkling2ForCausalLM artifacts, the one "
                                     "family with a looped core");
+    }
+    // Inkling 2 runs its release's passes; LoopCD-Hidden may guide its last.
+    if (inkling2 && (options.loop_depth.passes != 0 || !options.loop_depth.adapter.empty())) {
+        throw std::invalid_argument("--loop-adapter and --loop-passes apply to Qwen3_5ForCausalLM "
+                                    "artifacts; Inkling 2 runs its core three times");
+    }
+    if (!options.loop_depth.defaulted() && !inkling2 &&
+        own_family_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--loop-adapter, --loop-passes, --loop-cd-mode, "
+                                    "--loop-cd-omega and --loop-cd-ref apply to "
+                                    "Qwen3_5ForCausalLM artifacts with a loop adapter, the LoopCD "
+                                    "flags also to Inkling2ForCausalLM");
+    }
+    // LoopCD-Logits runs the coda and head a second time a token: Inkling 2 implements it; a
+    // Qwen3.5-core loop adapter takes LoopCD-Hidden (docs/looped-qwen.md#loopcd-logits).
+    if (options.loop_depth.cd_mode != LoopCdMode::Hidden) {
+        if (!inkling2) {
+            throw std::invalid_argument("--loop-cd-mode logits and adaptive apply to "
+                                        "Inkling2ForCausalLM artifacts; a loop adapter takes "
+                                        "LoopCD-Hidden");
+        }
+        if (!options.loop_depth.cd_omega) {
+            throw std::invalid_argument("--loop-cd-mode logits and adaptive take their weight "
+                                        "from --loop-cd-omega");
+        }
     }
     if ((options.tensor_attention != TensorAttention::Heads || options.invariant_attention) &&
         own_family_artifact(options.artifact_path)) {
@@ -240,7 +276,10 @@ EngineOptions with_family_speculation(EngineOptions options) {
         return options;
     }
     const bool stages = options.devices.size() > 1 && !options.tensor_parallel;
-    if (flash_next && !stages && components.contains("dflash2")) {
+    // The block drafter keeps a slot for every request; past kMaximumSpeculativeRows requests MTP
+    // drafts instead.
+    if (flash_next && !stages && components.contains("dflash2") &&
+        options.max_concurrency <= kMaximumSpeculativeRows) {
         speculative.backend      = SpeculativeBackend::DFlash2;
         speculative.draft_tokens = SpeculativeOptions::kAutomaticDFlash2Tokens;
         // The round verifies through the first draft the selector is unsure of, unless
@@ -324,10 +363,11 @@ struct HeldEngine {
     std::shared_ptr<void> clock_floor;
 };
 
+// `reasoning`: the reply may reason, so post-thinking sampling applies (PreparedPrompt::Impl).
 // `gumbel`: EngineOptions::gumbel_sampling.
 runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefaults& defaults,
-                                                        SamplingMode mode, RequestOptions options,
-                                                        bool gumbel) {
+                                                        SamplingMode mode, bool reasoning,
+                                                        RequestOptions options, bool gumbel) {
     if (options.execution.thinking.budget && *options.execution.thinking.budget == 0) {
         throw std::invalid_argument("thinking budget must be positive");
     }
@@ -346,7 +386,7 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     resolved.execution.sampling =
         runtime::resolve_sampling(defaults, mode, options.execution.sampling);
     resolved.execution.sampling.gumbel = gumbel;
-    if (mode == SamplingMode::Thinking && options.execution.post_thinking_sampling) {
+    if (reasoning && options.execution.post_thinking_sampling) {
         SamplingOverrides post_thinking = *options.execution.post_thinking_sampling;
         if (!post_thinking.seed) { post_thinking.seed = resolved.execution.sampling.seed; }
         resolved.execution.post_thinking_sampling =
@@ -367,6 +407,22 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     return resolved;
 }
 
+// Requests the families with an Engine core of their own run at once: up to `maximum`. They choose
+// no automatic count.
+void require_own_core_concurrency(const EngineOptions& options, const char* family,
+                                  std::uint32_t maximum) {
+    if (options.max_concurrency_auto) {
+        throw std::invalid_argument(std::string("--max-concurrency auto is not available for ") +
+                                    family + "; give a count of 1 to " + std::to_string(maximum));
+    }
+    if (options.max_concurrency > maximum) {
+        throw std::invalid_argument(std::string(family) + " runs at most " +
+                                    std::to_string(maximum) +
+                                    " requests at once; max_concurrency is " +
+                                    std::to_string(options.max_concurrency));
+    }
+}
+
 std::string context_capacity_error(std::size_t prompt_tokens, std::uint32_t max_context) {
     return "prepared prompt has " + std::to_string(prompt_tokens) +
            " tokens, exceeding Engine max_context " + std::to_string(max_context);
@@ -379,11 +435,15 @@ public:
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode,
          models::qwen3_5::PreparedPrompt prepared)
         : summary(std::move(prompt_summary)), prepare(std::move(preparation)), sampling_mode(mode),
+          reasoning(summary.starts_in_reasoning || summary.model_opens_reasoning),
           value(std::move(prepared)) {}
 
     PromptSummary summary;
     PromptPreparationStats prepare;
     SamplingMode sampling_mode = SamplingMode::Thinking;
+    // The reply may reason: the prompt opens the reasoning or leaves it to the model. Only then
+    // does post-thinking sampling apply; a raw token prompt does neither.
+    bool reasoning = false;
     models::qwen3_5::PreparedPrompt value;
 };
 
@@ -558,23 +618,26 @@ public:
     explicit Impl(EngineOptions engine_options)
         : options(runtime::normalize_engine_options(with_family_speculation(
               with_family_context_cache(with_family_attention(with_family_steering(
-                  with_family_embedding(with_expert_disk_reads(std::move(engine_options))))))))),
+                  with_family_embedding(with_family_kv_host_tier(
+                      with_expert_disk_reads(std::move(engine_options)))))))))),
           device(initialize_device(options)),
           clock_floor(device.device_ids(), options.gpu_clock_floor_mhz) {
         report_gpu_clock_floor(options, clock_floor);
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
         if (runtime::is_gemma4_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "Gemma 4", kMaximumConcurrency);
             auto constructed    = runtime::construct_gemma4(options, device);
             gemma               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = gemma->frontend.sampling_defaults();
-            // options() reports whether decode runs in CUDA Graphs, here and for the families
-            // below as for the Qwen3.5 path: an executor turns them off where a replayed graph
-            // could wait on expert copies queued behind it (host or disk experts on Windows and
-            // WSL2).
-            options.use_cuda_graph = gemma->executor->options().cuda_graphs;
+            // options() reports whether decode runs in CUDA Graphs (On or Off), here and for the
+            // families below as for the Qwen3.5 path: the core resolved CudaGraphMode::Auto
+            // (resolve_cuda_graphs) before it built the executor.
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(gemma->executor->options().cuda_graphs);
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<Gemma4Core>(*gemma, device, options);
@@ -582,13 +645,16 @@ public:
             return;
         }
         if (runtime::is_flint_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "Flint", kMaximumConcurrency);
             auto constructed    = runtime::construct_flint(options, device);
             flint               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = flint->frontend.sampling_defaults();
-            options.use_cuda_graph = flint->executor->options().cuda_graphs;
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(flint->executor->options().cuda_graphs);
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<FlintCore>(*flint, device, options);
@@ -596,27 +662,37 @@ public:
             return;
         }
         if (runtime::is_inkling2_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "Inkling 2", kMaximumConcurrency);
             auto constructed    = runtime::construct_inkling2(options, device);
             inkling             = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = inkling->frontend.sampling_defaults();
-            options.use_cuda_graph = inkling->executor->options().cuda_graphs;
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(inkling->executor->options().cuda_graphs);
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<Inkling2Core>(*inkling, device, options);
             finalize_phase.complete();
             return;
         }
+        if (options.expert_placement != ExpertPlacement::Contiguous) {
+            throw std::invalid_argument("--expert-placement applies to the device experts of "
+                                        "Gemma 4, Flint and Inkling 2");
+        }
         if (runtime::is_deepseek_v41_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "DeepSeek-V4.1-Flash", kMaximumConcurrency);
             auto constructed    = runtime::construct_deepseek_v41(options, device);
             deepseek            = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = deepseek->frontend.sampling_defaults();
-            options.use_cuda_graph = deepseek->executor->options().cuda_graphs;
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(deepseek->executor->options().cuda_graphs);
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<DeepSeekV41Core>(*deepseek, device, options);
@@ -624,13 +700,16 @@ public:
             return;
         }
         if (runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "Qwen3.8-Flash-Next", kMaximumConcurrency);
             auto constructed    = runtime::construct_qwen4_exp(options, device);
             flash               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = flash->frontend.sampling_defaults();
-            options.use_cuda_graph = flash->executor->options().cuda_graphs;
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(flash->executor->options().cuda_graphs);
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<Qwen4ExpCore>(*flash, device, options);
@@ -645,6 +724,7 @@ public:
                 "mapped misses, tail skip, prefill buffers and the adaptive expert cache require "
                 "Qwen3.8-Flash-Next host or disk experts");
         }
+        runtime::check_expert_route_bias(options);
         if ((options.hybrid_experts.dma_share || options.hybrid_experts.cpu_threads != 0) &&
             options.expert_residency == ExpertResidency::Device) {
             throw std::invalid_argument("expert DMA shares and CPU threads require host or disk "
@@ -669,6 +749,7 @@ public:
         active            = std::move(constructed.instance);
         load              = std::move(constructed.load);
         load.cuda_sync_mode = device.sync_mode();
+        load.driver_model   = driver_model_description();
         model_metadata    = std::move(constructed.model_metadata);
         sampling_defaults = active->frontend.sampling_defaults();
         StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
@@ -990,8 +1071,9 @@ PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& cont
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     auto prepared      = impl_->frontend().prepare(std::move(input), control);
     PromptSummary info = prepared.summary();
-    const SamplingMode sampling_mode =
-        info.starts_in_reasoning ? SamplingMode::Thinking : SamplingMode::NonThinking;
+    const SamplingMode sampling_mode = info.starts_in_reasoning || info.model_opens_reasoning
+                                           ? SamplingMode::Thinking
+                                           : SamplingMode::NonThinking;
     if (info.prompt_tokens > impl_->capacity()) {
         throw std::logic_error("target Frontend admitted a prompt beyond Engine capacity");
     }
@@ -1155,6 +1237,7 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
         }
         Resolved entry{.options = resolve_request_options(impl_->sampling_defaults,
                                                           submission.prompt.impl_->sampling_mode,
+                                                          submission.prompt.impl_->reasoning,
                                                           std::move(submission.options),
                                                           impl_->options.gumbel_sampling)};
         entry.sampling        = entry.options.execution.sampling;
@@ -1263,6 +1346,7 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
     prompts.reserve(branches.size());
     auto read         = std::make_shared<std::vector<runtime::ReadBranch>>(branches.size());
     SamplingMode mode = SamplingMode::Thinking;
+    bool reasoning    = false;
     for (std::size_t index = 0; index < branches.size(); ++index) {
         GenerationBranch& branch = branches[index];
         if (branch.prompt.impl_ == nullptr) {
@@ -1277,7 +1361,10 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
                                context_capacity_error(branch.prompt.impl_->summary.prompt_tokens,
                                                       impl_->options.max_context));
         }
-        if (index == 0) { mode = branch.prompt.impl_->sampling_mode; }
+        if (index == 0) {
+            mode      = branch.prompt.impl_->sampling_mode;
+            reasoning = branch.prompt.impl_->reasoning;
+        }
         (*read)[index].readout_tokens = std::move(branch.readout_tokens);
         prompts.push_back(std::move(branch.prompt.impl_->value));
     }
@@ -1291,7 +1378,7 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
     }
     options.execution.speculative_drafting = false;
     runtime::ResolvedRequestOptions resolved =
-        resolve_request_options(impl_->sampling_defaults, mode, std::move(options),
+        resolve_request_options(impl_->sampling_defaults, mode, reasoning, std::move(options),
                                 impl_->options.gumbel_sampling);
     const ResolvedSamplingParameters sampling = resolved.execution.sampling;
     if (sampling.temperature > 0.0F || sampling.presence_penalty != 0.0F ||

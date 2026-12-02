@@ -29,6 +29,10 @@ enum class SamplingMode : std::uint8_t {
     NonThinking,
 };
 
+// The sampler keeps at most this many candidates. A request top_k above it is clamped to it; zero
+// means no explicit limit, the same as the cap.
+inline constexpr std::int32_t kSamplingTopKCap = 64;
+
 // Immutable model-owned values used when a request does not override a sampling field. Seed is
 // deliberately excluded: it is an execution choice rather than a model recommendation.
 struct SamplingPreset {
@@ -577,7 +581,10 @@ private:
 };
 
 struct PromptSummary {
-    bool starts_in_reasoning    = false;
+    bool starts_in_reasoning = false;
+    // The chat prompt leaves reasoning to the model, which opens it itself: Inkling 2's thinking
+    // blocks, Flint's <think> and Gemma 4's thought channel while the template has thinking on.
+    bool model_opens_reasoning  = false;
     std::uint32_t prompt_tokens = 0;
     bool has_media              = false;
 };
@@ -734,6 +741,9 @@ struct GenerationResult {
     NgramArchiveStats ngram_archive;
     ThinkingBudgetStats thinking;
     BadWordsStats bad_words;
+    // Times the request was parked because the Device KV pool could not extend its lease: its
+    // sequence ended and it queued again where it stood.
+    std::uint32_t kv_parks = 0;
     // Engine::submit_branches: one record per branch, in order; empty for every other request.
     std::vector<BranchResult> branches;
 };

@@ -219,6 +219,8 @@ struct DecoderState {
     // published; the difference is held for a possible stop string.
     std::uint64_t content_fed       = 0;
     std::uint64_t content_published = 0;
+    // A byte other than white space reached the content channel: the answer has begun.
+    bool content_started = false;
     std::vector<HeldLogprob> held_logprobs;
     // Records of content tokens whose bytes still wait in utf8_pending for the rest of a code point.
     std::vector<TokenLogprob> utf8_logprobs;
@@ -406,6 +408,11 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
         }
         text.erase(0, begin);
         if (!text.empty()) { state.strip_content_leading = false; }
+    }
+    if (!state.content_started) {
+        state.content_started = std::any_of(text.begin(), text.end(), [](char c) {
+            return std::isspace(static_cast<unsigned char>(c)) == 0;
+        });
     }
     feed_channel(state, OutputChannel::Content, text, policy, emitted, committed_tokens,
                  best_match);
@@ -640,8 +647,14 @@ public:
         if (inkling) {
             return token != inkling->end && token != inkling->header && !inkling->content(token);
         }
-        if (flint) { return token != flint->think_close; }
-        if (gemma) { return token != gemma->channel_close; }
+        if (flint) {
+            return token != flint->think_close &&
+                   (token != flint->call_open || !flint_tools.has_value());
+        }
+        if (gemma) {
+            return token != gemma->channel_close &&
+                   (token != gemma->call_open || !gemma_tools.has_value());
+        }
         return false;
     }
 
@@ -1151,11 +1164,18 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
                 }
             } else if (token == markers.channel_close) {
                 bytes = decoder.in_reasoning ? std::string_view("</think>\n") : std::string_view{};
+            } else if (token == markers.call_open && decoder.in_reasoning &&
+                       impl_->gemma_tools.has_value()) {
+                // The model may open a call without closing its thought: the call ends the
+                // reasoning, as <channel|> would, and the call decoder reads it from the content.
+                static const std::string kCloseThenCall =
+                    std::string(kReasoningClose) + std::string(fi::kGemmaCallOpen);
+                bytes = kCloseThenCall;
             } else if (markers.markup(token)) {
                 bytes = decoded.bytes;
             }
             if (thinking.loop != ReasoningLoopAction::Off && !thinking.loop_detected &&
-                decoder.in_reasoning && token != markers.channel_close) {
+                decoder.in_reasoning && impl_->thinking_body(token)) {
                 append_words(bytes, thinking.loop_partial, thinking.loop_round);
                 append_tail(bytes, thinking.loop_tail);
             }
@@ -1171,9 +1191,15 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
             } else if (token == markers.think_close && decoder.in_reasoning) {
                 // The close marker followed by a line break closes the channel at once.
                 bytes = std::string_view("</think>\n");
+            } else if (token == markers.call_open && decoder.in_reasoning &&
+                       impl_->flint_tools.has_value()) {
+                // A call opened before </think> ends the reasoning, as Gemma's does.
+                static const std::string kCloseThenCall =
+                    std::string(kReasoningClose) + std::string(fi::kFlintCallOpen);
+                bytes = kCloseThenCall;
             }
             if (thinking.loop != ReasoningLoopAction::Off && !thinking.loop_detected &&
-                decoder.in_reasoning && token != markers.think_close) {
+                decoder.in_reasoning && impl_->thinking_body(token)) {
                 append_words(bytes, thinking.loop_partial, thinking.loop_round);
                 append_tail(bytes, thinking.loop_tail);
             }
@@ -1937,8 +1963,10 @@ std::uint32_t OutputSession::reasoning_tokens() const noexcept {
 
 bool OutputSession::reasoning_closed() const noexcept {
     if (impl_ == nullptr) { return false; }
-    if (impl_->inkling) {
-        return impl_->semantic.applied ||
+    if (impl_->model_opens_reasoning()) {
+        // The model ended a reasoning block, the budget or the loop guard ended it, or the model
+        // began its answer without one.
+        return impl_->semantic.applied || impl_->state.content_started ||
                (impl_->state.reasoning_tokens > 0 && !impl_->state.in_reasoning);
     }
     return impl_->started_in_reasoning && !impl_->prefix_execution.tracking;

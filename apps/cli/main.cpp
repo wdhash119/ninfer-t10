@@ -4,6 +4,7 @@
 #include "product/logging/logging.h"
 #include "product/logging/pretty_format.h"
 #include "product/logging/startup_log.h"
+#include "product/hub/hub.h"
 #include "product/log_colour/log_colour.h"
 #include "product/prompt_input/prompt_input.h"
 #include "product/speculative_options.h"
@@ -374,6 +375,14 @@ int main(int argc, char** argv) {
     ninfer::product::StartupLogRenderer startup_log(logging);
 
     try {
+        // OWNER/REPO[:FILE] names an artifact on the Hugging Face Hub, fetched into its cache.
+        cli.artifact_path = ninfer::product::hub::resolve_artifact(
+            cli.artifact_path.string(), [&](const std::string& line) { logger->info("{}", line); });
+        if (!cli.loop_depth.adapter.empty()) {
+            cli.loop_depth.adapter = ninfer::product::hub::resolve_artifact(
+                cli.loop_depth.adapter.string(),
+                [&](const std::string& line) { logger->info("{}", line); });
+        }
         ninfer::PromptInput input =
             cli.messages_path.empty()
                 ? ninfer::product::prompt_from_text(cli.prompt, cli.enable_thinking)
@@ -403,6 +412,7 @@ int main(int argc, char** argv) {
         engine_options.tensor_parallel          = cli.tensor_parallel;
         engine_options.tensor_split             = cli.tensor_split;
         engine_options.tensor_attention         = cli.tensor_attention;
+        engine_options.expert_placement         = cli.expert_placement;
         engine_options.tensor_parallel_transport = cli.tensor_parallel_transport;
         engine_options.tensor_parallel_prompt_partials = cli.tensor_parallel_prompt_partials;
         engine_options.tensor_parallel_decode_partials = cli.tensor_parallel_decode_partials;
@@ -414,16 +424,18 @@ int main(int argc, char** argv) {
         engine_options.hybrid_experts                = cli.hybrid_experts;
         engine_options.max_context              = cli.max_context;
         engine_options.kv_capacity              = cli.kv_capacity;
+        engine_options.kv_host_tier             = cli.kv_host_tier;
         engine_options.prefill_chunk            = cli.prefill_chunk;
         engine_options.kv_cache                 = cli.kv_cache;
         engine_options.kv_cache_automatic       = cli.kv_cache_automatic;
         engine_options.loop_kv                  = cli.loop_kv;
+        engine_options.loop_depth               = cli.loop_depth;
         engine_options.speculative              = cli.speculative;
         engine_options.gumbel_sampling          = cli.gumbel_sampling;
         engine_options.enable_vision            = cli.enable_vision;
         engine_options.vision_residency         = cli.vision_residency;
         engine_options.vision_max_merged_tokens = cli.vision_max_merged_tokens;
-        engine_options.use_cuda_graph           = cli.use_cuda_graph;
+        engine_options.cuda_graph_mode          = cli.cuda_graph_mode;
         engine_options.gpu_clock_floor_mhz      = cli.gpu_clock_floor_mhz;
         engine_options.lm_head_q4               = cli.lm_head_q4;
         engine_options.lm_head_q6               = cli.lm_head_q6;

@@ -5,6 +5,7 @@
 
 #include "core/arena.h"
 #include "core/device_buffer.h"
+#include "core/graph_branch.h"
 #include "core/host_pages.h"
 #include "core/qtype.h"
 #include "core/tensor.h"
@@ -30,6 +31,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -390,6 +392,44 @@ int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k, std::int32_t
         check(cudaDeviceSynchronize(), "linear_swiglu pair");
         out_device.copy_to_host(host.data(), host.size() * sizeof(__nv_bfloat16));
         failures += run_check("swiglu pair T=" + std::to_string(t), to_float(host), swiglu);
+
+        // A product handed x's vector activation (the q8 form a norm writes beside x, in the form
+        // the product reads) computes the bits it computes from x.
+        if (const auto form = ops::gguf_vector_input(gate, t); form != ops::GgufVectorInput::None) {
+            DeviceBuffer q8(ops::gguf::vector_activation_bytes(kK, t));
+            ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.data), kK, t,
+                                                  nullptr, q8.p, nullptr,
+                                                  form == ops::GgufVectorInput::Transposed);
+            const auto same = [&](const std::string& label, const auto& run) {
+                std::vector<__nv_bfloat16> without(host.size()), with(host.size());
+                for (const bool quantized : {false, true}) {
+                    out_device.copy_from_host(residual.data(),
+                                              residual.size() * sizeof(__nv_bfloat16));
+                    run(quantized ? q8.p : nullptr);
+                    check(cudaDeviceSynchronize(), label.c_str());
+                    out_device.copy_to_host((quantized ? with : without).data(),
+                                            host.size() * sizeof(__nv_bfloat16));
+                }
+                if (std::memcmp(with.data(), without.data(), with.size() * sizeof(with[0])) != 0) {
+                    std::cerr << "FAIL " << c.name << " " << label << " T=" << t
+                              << ": the vector input changes the product\n";
+                    ++failures;
+                }
+            };
+            same("linear vector input", [&](const void* q) {
+                ops::linear(x, gate, out, ops::LinearPolicy::A16Only, workspace, nullptr, q);
+            });
+            same("linear_add vector input", [&](const void* q) {
+                ops::linear_add(x, gate, out, ops::LinearPolicy::A16Only, workspace, nullptr, q);
+            });
+            same("swiglu vector input", [&](const void* q) {
+                ops::linear_swiglu(x, both, out, ops::LinearPolicy::A16Only, workspace, nullptr, q);
+            });
+            same("swiglu pair vector input", [&](const void* q) {
+                ops::linear_swiglu(x, gate, up, out, ops::LinearPolicy::A16Only, workspace, nullptr,
+                                   q);
+            });
+        }
     }
     // The planned capacity covers every call; the slack above it only keeps a shortfall from
     // aborting the numerical checks before this one reports it.
@@ -479,6 +519,254 @@ int run_jobs(const TypeCase& c, std::uint32_t seed, std::int32_t kK, std::int32_
         if (std::memcmp(want.data(), got.data(), want.size() * sizeof(float)) != 0) {
             std::cerr << "FAIL " << c.name << " vector_products K=" << kK << " rows " << first
                       << " T=" << t << " differs from one launch per product\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+// gguf_vector_project over products of two block types in alternating order, with an Accumulate
+// product between them: the stored products of one type share launches across the other type's,
+// none across the Accumulate product, and every output matches its product launched alone, bit for
+// bit, launched directly and (T = 3) from a captured graph, whose groups are parallel branches on
+// an sm_90+ device.
+// K = 5120 takes the static-K kernels of both types.
+int run_grouped_project(std::uint32_t seed) {
+    constexpr std::int32_t kK = 5120;
+    const TypeCase* a = nullptr;
+    const TypeCase* b = nullptr;
+    const auto all    = cases();
+    for (const auto& c : all) {
+        if (c.qtype == QType::GGUF_IQ2_XXS) { a = &c; }
+        if (c.qtype == QType::GGUF_IQ3_S) { b = &c; }
+    }
+    if (a == nullptr || b == nullptr) { throw std::logic_error("grouped project: missing cases"); }
+    struct Part {
+        const TypeCase* c;
+        std::int32_t rows;
+        ops::gguf::Epilogue epilogue;
+    };
+    const Part parts[] = {{a, 768, ops::gguf::Epilogue::Store},  {b, 128, ops::gguf::Epilogue::Store},
+                          {a, 71, ops::gguf::Epilogue::Store},   {b, 25, ops::gguf::Epilogue::Store},
+                          {a, 40, ops::gguf::Epilogue::Accumulate}, {b, 96, ops::gguf::Epilogue::Store},
+                          {a, 33, ops::gguf::Epilogue::Store}};
+    std::mt19937 rng(seed);
+    std::vector<DeviceBuffer> blocks;
+    std::vector<Weight> weights;
+    std::int32_t total = 0;
+    for (const Part& p : parts) {
+        const auto host = random_blocks(*p.c, p.rows, kK, rng);
+        blocks.emplace_back(host.size());
+        blocks.back().copy_from_host(host.data(), host.size());
+        total += p.rows;
+    }
+    for (std::size_t i = 0; i < std::size(parts); ++i) {
+        weights.push_back(gguf_weight(parts[i].c->qtype, blocks[i].p, parts[i].rows, kK));
+    }
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    int failures = 0;
+    for (const std::int32_t t : {1, 3, 8}) {
+        std::vector<__nv_bfloat16> x_host(std::size_t(kK) * t);
+        for (auto& v : x_host) { v = __float2bfloat16(normal(rng)); }
+        DeviceBuffer x(x_host.size() * sizeof(__nv_bfloat16));
+        x.copy_from_host(x_host.data(), x_host.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer act(ops::gguf::vector_activation_bytes(kK, t));
+        ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.p), kK, t, nullptr,
+                                              act.p, nullptr);
+        std::vector<float> start(std::size_t(total) * t);
+        for (auto& v : start) { v = normal(rng); }
+        DeviceBuffer one(start.size() * sizeof(float)), grouped(one.bytes);
+        one.copy_from_host(start.data(), one.bytes);
+        grouped.copy_from_host(start.data(), grouped.bytes);
+        std::vector<ops::detail::GgufVectorProduct> products;
+        for (std::size_t i = 0, row = 0; i < std::size(parts); row += parts[i].rows, ++i) {
+            ops::gguf::VectorOutput o;
+            o.f32           = static_cast<float*>(one.p) + row * t;
+            o.column_stride = parts[i].rows;
+            o.epilogue      = parts[i].epilogue;
+            const auto shape = gguf_block_shape(weights[i].qtype);
+            ops::gguf::vector_product(ops::detail::gguf_type(weights[i].qtype), weights[i].qdata,
+                                      std::int64_t(kK / shape.elements) * shape.bytes, weights[i].n,
+                                      kK, act.p, t, o, nullptr);
+            o.f32 = static_cast<float*>(grouped.p) + row * t;
+            products.push_back({&weights[i], act.p, o});
+        }
+        if (t == 3) {
+            // Captured, where the groups become parallel branches of the graph, after a direct run
+            // (into a scratch copy) sets the launch facts the launchers keep.
+            DeviceBuffer warm(one.bytes);
+            warm.copy_from_host(start.data(), warm.bytes);
+            std::vector<ops::detail::GgufVectorProduct> scratch = products;
+            for (std::size_t i = 0; i < scratch.size(); ++i) {
+                scratch[i].out.f32 = static_cast<float*>(warm.p) +
+                                     (products[i].out.f32 - static_cast<float*>(grouped.p));
+            }
+            ops::detail::gguf_vector_project(scratch, t, nullptr);
+            check(cudaDeviceSynchronize(), "warm-up");
+            cudaStream_t stream = nullptr;
+            cudaGraph_t graph   = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+            check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture");
+            ops::detail::gguf_vector_project(products, t, stream);
+            check(cudaStreamEndCapture(stream, &graph), "end capture");
+            check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+            check(cudaGraphLaunch(exec, stream), "graph launch");
+            check(cudaStreamSynchronize(stream), "graph");
+            check(cudaGraphExecDestroy(exec), "exec destroy");
+            check(cudaGraphDestroy(graph), "graph destroy");
+            check(cudaStreamDestroy(stream), "stream destroy");
+        } else {
+            ops::detail::gguf_vector_project(products, t, nullptr);
+        }
+        check(cudaDeviceSynchronize(), "grouped vector project");
+        std::vector<float> want(start.size()), got(start.size());
+        one.copy_to_host(want.data(), one.bytes);
+        grouped.copy_to_host(got.data(), grouped.bytes);
+        if (std::memcmp(want.data(), got.data(), one.bytes) != 0) {
+            std::cerr << "FAIL gguf_vector_project T=" << t
+                      << " differs from one launch per product\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+// The graph edges between kernel and memset nodes, as (from, to) pairs of node indices in
+// cudaGraphGetNodes order.
+std::vector<std::pair<std::size_t, std::size_t>> graph_edges(cudaGraph_t graph,
+                                                             std::vector<cudaGraphNode_t>& nodes) {
+    std::size_t count = 0;
+    check(cudaGraphGetNodes(graph, nullptr, &count), "graph nodes");
+    nodes.resize(count);
+    check(cudaGraphGetNodes(graph, nodes.data(), &count), "graph nodes");
+    std::size_t edges = 0;
+#if CUDART_VERSION >= 13000
+    check(cudaGraphGetEdges(graph, nullptr, nullptr, nullptr, &edges), "graph edges");
+#else
+    check(cudaGraphGetEdges(graph, nullptr, nullptr, &edges), "graph edges");
+#endif
+    std::vector<cudaGraphNode_t> from(edges), to(edges);
+#if CUDART_VERSION >= 13000
+    check(cudaGraphGetEdges(graph, from.data(), to.data(), nullptr, &edges), "graph edges");
+#else
+    check(cudaGraphGetEdges(graph, from.data(), to.data(), &edges), "graph edges");
+#endif
+    const auto index = [&](cudaGraphNode_t n) {
+        return std::size_t(std::find(nodes.begin(), nodes.end(), n) - nodes.begin());
+    };
+    std::vector<std::pair<std::size_t, std::size_t>> pairs;
+    for (std::size_t i = 0; i < edges; ++i) { pairs.emplace_back(index(from[i]), index(to[i])); }
+    return pairs;
+}
+
+// gguf_vector_project with a product on a GraphBranch: launched directly it runs in stream order;
+// captured between two memset nodes, its kernel depends only on the first memset, as the other
+// product's does, and after GraphBranch::join the second memset depends on both kernels. Every
+// output matches its product launched alone, bit for bit. K = 5120, IQ3_S, T = 1 and 3.
+int run_branched_project(std::uint32_t seed) {
+    constexpr std::int32_t kK = 5120;
+    const TypeCase* c = nullptr;
+    const auto all    = cases();
+    for (const auto& x : all) {
+        if (x.qtype == QType::GGUF_IQ3_S) { c = &x; }
+    }
+    if (c == nullptr) { throw std::logic_error("branched project: missing IQ3_S"); }
+    constexpr std::int32_t kRows[] = {96, 64};
+    std::mt19937 rng(seed);
+    std::vector<DeviceBuffer> blocks;
+    std::vector<Weight> weights;
+    for (const std::int32_t rows : kRows) {
+        const auto host = random_blocks(*c, rows, kK, rng);
+        blocks.emplace_back(host.size());
+        blocks.back().copy_from_host(host.data(), host.size());
+        weights.push_back(gguf_weight(c->qtype, blocks.back().p, rows, kK));
+    }
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    int failures = 0;
+    for (const std::int32_t t : {1, 3}) {
+        std::vector<__nv_bfloat16> x_host(std::size_t(kK) * t);
+        for (auto& v : x_host) { v = __float2bfloat16(normal(rng)); }
+        DeviceBuffer x(x_host.size() * sizeof(__nv_bfloat16));
+        x.copy_from_host(x_host.data(), x_host.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer act(ops::gguf::vector_activation_bytes(kK, t));
+        ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.p), kK, t, nullptr,
+                                              act.p, nullptr);
+        const std::size_t floats = std::size_t(kRows[0] + kRows[1]) * t;
+        DeviceBuffer want(floats * sizeof(float)), direct(want.bytes), captured(want.bytes);
+        DeviceBuffer marks(64);
+        const auto products_into = [&](DeviceBuffer& out, GraphBranch* branch) {
+            std::vector<ops::detail::GgufVectorProduct> products;
+            for (std::size_t i = 0, row = 0; i < weights.size(); row += kRows[i], ++i) {
+                ops::gguf::VectorOutput o;
+                o.f32           = static_cast<float*>(out.p) + row * t;
+                o.column_stride = kRows[i];
+                products.push_back({&weights[i], act.p, o, i == 1 ? branch : nullptr});
+            }
+            return products;
+        };
+        for (const auto& p : products_into(want, nullptr)) {
+            const auto shape = gguf_block_shape(p.weight->qtype);
+            ops::gguf::vector_product(ops::detail::gguf_type(p.weight->qtype), p.weight->qdata,
+                                      std::int64_t(kK / shape.elements) * shape.bytes, p.weight->n,
+                                      kK, act.p, t, p.out, nullptr);
+        }
+        GraphBranch eager;
+        ops::detail::gguf_vector_project(products_into(direct, &eager), t, nullptr);
+        eager.join(nullptr);
+        check(cudaDeviceSynchronize(), "branched vector project");
+
+        cudaStream_t stream  = nullptr;
+        cudaGraph_t graph    = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+        GraphBranch branch;
+        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture");
+        check(cudaMemsetAsync(marks.p, 0, 32, stream), "first memset");
+        ops::detail::gguf_vector_project(products_into(captured, &branch), t, stream);
+        branch.join(stream);
+        check(cudaMemsetAsync(static_cast<std::byte*>(marks.p) + 32, 0, 32, stream),
+              "second memset");
+        check(cudaStreamEndCapture(stream, &graph), "end capture");
+        std::vector<cudaGraphNode_t> nodes;
+        const auto edges = graph_edges(graph, nodes);
+        std::vector<std::size_t> kernels, memsets;
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            cudaGraphNodeType type{};
+            check(cudaGraphNodeGetType(nodes[i], &type), "node type");
+            (type == cudaGraphNodeTypeKernel ? kernels : memsets).push_back(i);
+        }
+        const auto edge = [&](std::size_t a, std::size_t b) {
+            return std::find(edges.begin(), edges.end(), std::pair{a, b}) != edges.end();
+        };
+        bool shape = kernels.size() == 2 && memsets.size() == 2 && edges.size() == 4;
+        if (shape) {
+            // The first memset is the one no edge enters.
+            std::size_t first = memsets[0], second = memsets[1];
+            if (edge(kernels[0], first) || edge(kernels[1], first)) { std::swap(first, second); }
+            shape = edge(first, kernels[0]) && edge(first, kernels[1]) &&
+                    edge(kernels[0], second) && edge(kernels[1], second);
+        }
+        if (!shape) {
+            std::cerr << "FAIL branched project T=" << t << ": " << kernels.size() << " kernels, "
+                      << memsets.size() << " memsets, " << edges.size()
+                      << " edges; the branch is not beside the other product\n";
+            ++failures;
+        }
+        check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+        check(cudaGraphLaunch(exec, stream), "graph launch");
+        check(cudaStreamSynchronize(stream), "graph");
+        check(cudaGraphExecDestroy(exec), "exec destroy");
+        check(cudaGraphDestroy(graph), "graph destroy");
+        check(cudaStreamDestroy(stream), "stream destroy");
+        std::vector<float> a(floats), b(floats), g(floats);
+        want.copy_to_host(a.data(), want.bytes);
+        direct.copy_to_host(b.data(), direct.bytes);
+        captured.copy_to_host(g.data(), captured.bytes);
+        if (std::memcmp(a.data(), b.data(), want.bytes) != 0 ||
+            std::memcmp(a.data(), g.data(), want.bytes) != 0) {
+            std::cerr << "FAIL branched project T=" << t
+                      << " differs from one launch per product\n";
             ++failures;
         }
     }
@@ -678,13 +966,23 @@ int main() {
         }
         for (const auto& c : cases()) {
             for (const auto [k, first] : {std::pair{2304, 201}, std::pair{2304, 9000},
-                                          std::pair{5120, 201}}) {
+                                          std::pair{5120, 201}, std::pair{5120, 9000}}) {
                 if (k % gguf_block_shape(c.qtype).elements != 0) { continue; }
                 const int f = run_jobs(c, seed++, k, first);
                 std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf " << c.name << " vector_products K="
                           << k << " rows " << first << "\n";
                 failures += f;
             }
+        }
+        {
+            const int f = run_grouped_project(seed++);
+            std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf_vector_project grouped by type\n";
+            failures += f;
+        }
+        {
+            const int f = run_branched_project(seed++);
+            std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf_vector_project on a graph branch\n";
+            failures += f;
         }
         // The latent widths of Edge0's routed experts: gate and up K = 1792 (145B) or 1280 (120B) in
         // NVFP4 or Q3_K, down K = 640 in NVFP4 or IQ4_NL.

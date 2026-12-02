@@ -177,7 +177,8 @@ struct PreparedPromptData {
     PreparedContextCache context_cache;
     PreparedTapHints tap_hints;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output;
-    bool starts_in_reasoning = false;
+    bool starts_in_reasoning   = false;
+    bool model_opens_reasoning = false;
     PrepareStats prepare;
     std::string graft_name;
     std::uint32_t graft_frontier = 0;
@@ -185,6 +186,9 @@ struct PreparedPromptData {
     // what the scales add to the prompt's cache identity: zero when every scale is zero.
     std::array<float, kMaximumLoraAdapters> lora_scales{};
     std::array<std::uint64_t, 2> lora_key{};
+    // A chat request with thinking off on a model whose loop adapter contrasts its last pass: it
+    // runs without LoopCD-Hidden, which lora_key carries.
+    bool loop_cd_off = false;
 
     [[nodiscard]] std::span<const std::int32_t> position_axis(int axis) const;
 

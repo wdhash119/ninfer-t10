@@ -43,7 +43,7 @@ is `true`):
 | `--kv-dtype` | KV-cache storage: ten formats from `bf16` to `rk2v4-e8` and the lossless `bf16p`; `rk8v4` is the all-round choice, `rk4v4` the longest windows ([context and memory](cli.md#context-and-memory)) |
 | `--gdn-state-fp16` | keep the Gated DeltaNet recurrent state in FP16 |
 | `--rope-yarn` | past the native window, YaRN instead of plain RoPE |
-| `--spec`, `--draft-tokens`, `--draft-model` | the speculative backend (`mtp`, `dflash`, `dflash2`, `dspine` with its drafter artifact) and the drafts of a round (1 to 15; 1 to 7 for Gemma 4) |
+| `--spec`, `--draft-tokens`, `--draft-model` | the speculative backend (`mtp`, `dflash`, `dflash2`, `dspine` with its drafter artifact) and the drafts of a round (1 to 15; 1 to 7 for Gemma 4, whose 31B also takes `dflash` and `dspark` from an artifact carrying that drafter) |
 | `--adaptive-mtp` | pick each round's width from the drafts' measured survival: MTP, and on Qwen3.5-core models DFlash, DFlash2 and DSpine (`--draft-tokens` or half) |
 | `--vision`, `--vision-residency`, `--vision-max-merged` | image and video input, where the tower lives (`overlay` borrows device memory per image), and the merged-token budget of one item |
 | `--max-concurrency` | requests admitted at once, 1 to 8 |
@@ -135,6 +135,25 @@ ninfer-serve --config configs/qwen3.8-27b-hauhaucs.ini
 # MXFP8-CRACK: MTP over 32,768 tokens.
 ninfer-serve --config configs/qwen3.8-27b-crack.ini
 ```
+
+## Looped Qwen3.8-27B
+
+The [loop adapter](looped-qwen.md#the-published-adapter) on the official artifact with DFlash2, and on
+Bonsai 2.5 PTQ1_0 serving four requests.
+
+```bash
+# Three passes with LoopCD and DFlash2's seven drafts: 167.2 tok/s on an RTX 4090.
+ninfer-serve --config configs/looped-qwen3.8-27b-dflash2.ini
+
+# Looped Bonsai 2.5 PTQ1_0 with MTP: four requests over 32,768 tokens each on a 24 GB card,
+# 305 tok/s together on an RTX 4090.
+ninfer-serve --config configs/looped-bonsai2.5-27b-mtp.ini
+```
+
+- **The base model.** Without `--loop-adapter`, or with `--loop-passes 1`, the same artifact runs
+  without the loop: 222.8 tok/s with DFlash2 on the RTX 4090 ([looped Qwen3.8-27B](looped-qwen.md#speed)).
+- **Memory.** Three passes keep 1.5 times the keys and values a token of one, so the same KV memory
+  holds two thirds of the base model's tokens.
 
 ## Qwen3.8-Flash-Next
 

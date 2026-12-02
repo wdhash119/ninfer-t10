@@ -35,7 +35,7 @@ The published conversions store the models without the table, which is published
 | [Unsloth UD-IQ2_XS](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-UD-IQ2_XS-NInfer-v3) | 47.43 GiB | Unsloth Dynamic v3.1, Vision, shared-Q8_0 MTP and the DFlash2 drafter |
 | [Unsloth UD-IQ3_XXS](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-UD-IQ3_XXS-NInfer-v3) | 54.66 GiB | Unsloth Dynamic v3.1, Vision, shared-Q8_0 MTP and the DFlash2 drafter |
 
-The model runs with up to eight concurrent requests, a context cache of prompt prefixes, structured
+The model runs with up to 64 concurrent requests, a context cache of prompt prefixes, structured
 output, images and video through its Vision tower (`--vision`, from an artifact converted with the
 tower), and MTP speculative decoding (`--spec mtp`). The three published NInfer models above now
 include Unsloth's shared-Q8_0 MTP block. The upstream GSQ-RCO GGUF sources omit it, so new
@@ -270,6 +270,7 @@ the same options, and the Docker image's `serve` command takes them with the fil
 | `--expert-misses staged\|mapped` | GGUF host experts: a decode or verification call copies each routed expert its device cache lacks into device memory by the copy engine while the cached ones run, into a cache slot when one is free or when the expert's routes beat the coldest cached expert the call does not route ([the expert cache](#the-expert-cache)), else into staging (`staged`, the default); or its expert kernels read the missing experts across the bus (`mapped`) |
 | `--expert-dma-share F\|auto` | host or disk experts: fraction of a call's missing experts the GPU runs (copied to it), `0..1`; the CPU computes the rest from RAM while the GPU runs the cached ones. `auto` (the default) gives each call of GGUF experts the split whose copies and CPU products end soonest by the times measured on earlier calls, and copies every miss of native experts. Calls of up to eight tokens (decode steps, one request's verification) give the CPU any missing expert, calls of 9 to 64 tokens (several requests' verifications, short prompt chunks) those with at most eight pairs; wider calls run every expert on the GPU. GGUF CPU products are the GPU's bit for bit ([the CPU share](#the-cpu-share)) |
 | `--expert-tail-skip N` | GGUF host experts with staged misses: a decode or verification call leaves out each routed expert its device cache lacks when every token of the call ranks it past place `N` (`1..9`) of its top ten, instead of copying it; the remaining experts keep their router weights (no renormalization). Lossy, off by default; prefill always runs every routed expert. On an RTX 3090 with Q2_0 and four short chat prompts, `7` decoded 9.0-17.6% and `6` 11.9-24.4% faster, copying 22-43% and 29-52% fewer expert bytes; perplexity over 5,115 tokens scored one token per call went from 4.667 to 4.710 with `7` and 4.688 with `6`, an order opposite to how much each leaves out, so that sample does not resolve the cost |
+| `--expert-route-bias B` | GGUF host or disk experts with staged misses: `0..1` added to the softmax probability of each expert the GPU holds when a decode or verification call picks a text layer's ten experts, which keep the weights of their unbiased probabilities. Lossy, off by default; prompts and the MTP block route as trained; also Edge0 ([route bias](cli.md#route-bias-toward-held-experts)) |
 | `--expert-prefill-buffers 1\|2` | GGUF host experts: device buffers a wide prefill call copies its layer's uncached experts into; `2` alternates two, so the next layer's copies run while this layer's experts do, when half the free memory holds both. When half the free memory holds not even one, prompt chunks and verifications copy their missing experts through the staging in rounds instead. Default: `2` with the automatic cache, where both buffers hold cache slots between prompts, else `1`; with an explicit `--expert-cache-mib` the buffers take memory beside the cache. On an RTX 4090 with IQ3_S host experts the second buffer prefilled a 31,865-token prompt at 3,430 instead of 2,683 tokens/s and decoded within 2.4% of the one-buffer speed (one run each); on an RTX 3090 with Q2_0, before the buffers became cache slots, 8.5-10.5% faster at 5,462 tokens and 1.9-2.3% at 31,860 |
 | `--iq1m-experts matrix\|vector` | GGUF IQ1_M experts of calls past eight tokens: ggml's integer matrix kernel once a call routes more than 16 rows to each expert on average for gate and up products and 6 for down products, the vector kernel below (default), or always the vector kernel in groups of eight columns; the two round the sums differently ([IQ1_M experts](deepseek-v41.md#iq1_m-experts-in-prompt-chunks)) |
 | `--expert-cpu-threads N` | host or disk experts with a CPU share: `1..256` CPU threads, the calling one included; default is one per physical core the process may use (its affinity mask), at most half its CPUs (the mask and a container CPU quota); the rest stay with the threads that drive the GPU and serve requests ([the CPU share on one RTX 4090](#the-cpu-share-on-one-rtx-4090)). Each thread is pinned to a physical core and spins while requests decode |
@@ -369,7 +370,7 @@ of Windows' memory however much WSL2 is given, so 48 GB of experts on a 64 GB Wi
 pin whole ([#358](https://github.com/iamwavecut/ninfer-all/issues/358)). `--expert-host-mib N` pins
 at most `N` MiB and replaces the segment estimate; the available memory and the host's first refusal
 still end the block. The block registers in parts of about 1 GiB, and a part the host refuses ends
-it. When it holds every expert, the run is the host run above. Otherwise the experts run as disk
+it and gives up to 4 GiB of the parts before it back for what startup pins later. When it holds every expert, the run is the host run above. Otherwise the experts run as disk
 experts do, through the device expert cache: each is copied from its pinned bytes where the block
 holds it and read from the artifact's files where it does not, and the startup line names both
 amounts and what ended the block. The results equal the host and disk runs; host-only options
@@ -443,9 +444,29 @@ slice order, and the 32 lanes meet as in a warp's butterfly (16, 8, 4, 2, 1 apar
 Gemma 4's GELU) is `ops/common/silu.h` on both sides, built from correctly rounded operations only,
 and the middle is rounded to BF16 before it is quantized for the down product. No compiler fuses
 these steps on either side: the GPU kernels spell them with `_rn` intrinsics and the CPU sources
-build without floating-point contraction. Q2_0, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S,
-IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS have CPU products, in AVX2 (with FMA and F16C) where the CPU has it and
-in portable C++ elsewhere, with the same bits.
+build without floating-point contraction. Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL,
+IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4 have CPU products, in AVX2
+(with FMA and F16C) where the CPU has it and in portable C++ elsewhere, with the same bits. CPUs with
+AVX-VNNI (Intel 12th generation and later, AMD Zen 5) or AVX512-VNNI with AVX512VL (AMD Zen 4, Intel
+Xeon since Cascade Lake) run the AVX2 code with one `vpdpbusd` for each integer dot instead of
+`vpmaddubsw` and `vpmaddwd`: the codes are at most 128 and the activations at most 127 in magnitude,
+so the two instructions' 16-bit sums never saturate and both give the same integers. The formats
+whose `vpdpbusd` rows measured slower keep AVX2's: Q8_0 on both, IQ2_XXS and IQ2_S also on AMD's
+AVX-VNNI, and IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_S on AVX512-VNNI. Rows of 1, 4 and 8 tokens
+against AVX2's (`ninfer_gguf_cpu_rows_bench`, the 18 formats, medians of three rounds, 2026-11-27):
+
+| CPU | Dots | One thread: median (lowest to highest) | One thread a core |
+|---|---|---|---|
+| Ryzen 9 9950X | AVX-VNNI | +3.5% (-1.0% to +20.3%) | 16 threads: +0.4% (-1.4% to +16.4%) |
+| Ryzen 7 7700X | AVX512-VNNI | +4.4% (0.0% to +22.2%) | 8 threads: 0.0% (-0.4% to +24.1%) |
+| Core i5-12600K | AVX-VNNI | +8.4% (-0.6% to +27.2%) | 8 threads: +2.6% (-0.1% to +33.6%) |
+| Xeon Gold 6244 (12 formats) | AVX512-VNNI | +6.1% (-1.1% to +48.6%) | not measured: other tenants' load |
+
+The gains are largest on one thread and with several tokens; with one thread a core, most rows of
+one token ran at AVX2's speed. Inkling 2 Mini UD-IQ4_XS with its experts in host memory and a 2 GiB
+device cache (RTX 4080 and the 9950X) decoded 62.5 tok/s with AVX2's dots and 62.9 with AVX-VNNI's
+at the measured CPU share, and 48.1 and 48.4 tok/s with the CPU computing every miss, the same text
+each time.
 
 ### The n-gram rows
 
@@ -674,7 +695,7 @@ in `fp8`, 9.6 KiB in `rk8v4`, 9.4 KiB in `k8v4`, 6.8 KiB in `nvfp4`, 6.6 KiB in 
 rotated basis the cache stores them in. What the quantized formats cost in quality has not been
 measured on this model yet.
 
-`--max-concurrency N` (one to eight) runs that many requests at once, each on its own sequence with
+`--max-concurrency N` (one to 64) runs that many requests at once, each on its own sequence with
 its own KV and recurrent state, so every sequence costs device memory (the KV of `--max-context`
 positions, 24 KiB a position in BF16 and less in a quantized `--kv-dtype`, plus 74 MiB of recurrent
 state and 74 MiB for the snapshot of it that the context cache and branched reads take, allocated
@@ -682,8 +703,9 @@ at startup). Requests are admitted
 in arrival order. Prompts prefill a step at a time, each step from the prompt with the fewest tokens
 left, so a short or cached request is not held behind a long prompt for its whole prefill (a prompt
 passed over eight times goes next, and a prompt with media, once begun, finishes first). A step is
-one chunk, or with host or disk experts on one GPU a span of up to eight chunks of the prompt
-(sixteen under `--max-concurrency 1`, where no other prompt waits behind a step), media
+one chunk, or on one GPU a span of up to eight chunks of the prompt (with host or disk experts
+sixteen under `--max-concurrency 1`, where no other prompt waits behind a step; with device
+experts eight, four or two, as the memory left at startup holds), media
 or not (see [Execution](#execution)); while other requests decode, a span is two chunks at most,
 since they wait for the whole step. Before a step, while requests are decoding, they run
 `--decode-rounds-per-prefill` rounds (by default the chunk size over 64, 16 at the default chunk)
@@ -702,11 +724,12 @@ and 11.5% faster without drafts (BF16 KV). A speculative round counts as the tok
 its requests fed on average, so drafting streams get as many tokens per chunk as plain ones and
 hold a prompt back no longer.
 
-With host or disk experts on one GPU, a step of a prompt without media or branched reads also
-takes the next chunks of the other such prompts that are prefilling, in the same order, while they
-fit the span: their chunks reach each layer together, so the layer's uncached experts cross the
-bus once for all of them. A step that does not end its prompt takes whole chunks, so each prompt
-runs the chunks it would run alone and computes the same bits. A prompt that would resume from a
+On one GPU, a step of a prompt without media or branched reads also takes the next chunks of the
+other such prompts that are prefilling, in the same order, while they fit the span: their chunks
+reach each layer together, so the layer's uncached experts cross the bus once for all of them, and
+with device experts the chunks wider than eight tokens run in one expert call, which reads each
+routed expert's weights once for all of them. A step that does not end its prompt takes whole
+chunks, so each prompt runs the chunks it would run alone and computes the same bits. A prompt that would resume from a
 prefix another prompt of the step is about to keep waits for it, and a step that passes a shared
 prefix (below) runs alone. On the RTX 3090 above (host
 experts), eight requests got their last first token after 6.2-6.7 s instead of 19.3-20.9 s
@@ -852,8 +875,8 @@ counts, but not its experts: only a draft reads the stack they leave. Up to eigh
 rounds together, one MTP pass for all of them per draft and one verification pass. A request decodes
 without drafts when its prompt ends with a media token, near the end of its context, with one token
 left in its output or thinking budget, and while a `--post-thinking` request still reasons. N-gram
-copy proposals (`--ngram-draft-tokens`) are not available for this model; `--mtp-attention-window` and
-`--lm-head-draft` are refused.
+copy proposals (`--ngram-draft-tokens`) are not available for this model; a nonzero
+`--mtp-attention-window` and `--lm-head-draft` are refused.
 
 With `--lookup-ngram N`, a request whose last `N` tokens (the token it feeds next last) appeared
 earlier in its sequence proposes what followed them then, up to the round's width (`--draft-tokens`,
@@ -1033,6 +1056,15 @@ not.
   memory the device has free at startup: in a prompt past eight chunks each layer's uncached experts
   then cross the bus half as often ([Expert placements](#expert-placements)). Weighted expert
   outputs are summed in fixed point, so the result does not depend on the order experts finish in.
+- With device experts on one GPU, prompts run in the same spans: each layer runs its attention over
+  every chunk of the span, then one expert call over the device banks for each run of the span's
+  chunks wider than eight tokens (a chunk of up to eight tokens runs alone, in the decode form).
+  Every row's products and fixed-point sums are those of its chunk alone, so a span computes the
+  bits its chunks would one by one; several prompts' chunks then read each routed expert's weights
+  once. The span and its call's workspace take memory of their own (1.6 GiB for eight 1,024-token
+  chunks on the IQ1_M Coder): at startup, once the caches and the drafter are in, the span is the
+  widest of eight, four and two chunks whose planes and workspace fit the memory then free less
+  1 GiB or a quarter of it, and with none, every prompt step is one chunk.
 - A prompt chunk whose rows produce no logits (each chunk before the prompt's last, and a scoring
   call's chunks before its first scored position) runs the last layer, a sparse attention layer,
   only up to its key/value and indexer-key appends. In a span, the last layer's expert calls run

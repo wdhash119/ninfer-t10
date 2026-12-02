@@ -103,6 +103,18 @@ target_include_directories(ninfer_linear_gguf_mmq_store_test PRIVATE
   "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/include"
   "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
 
+# The fused middle-and-quantize activation of the MoE down products against the BF16 plane and
+# quantize_moe_matrix_activation, byte for byte.
+ninfer_add_op_test(ninfer_linear_gguf_moe_glu_activation_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_moe_glu_activation.cu"
+  LIBRARIES ninfer_ops)
+
+# GGUF NVFP4 routed experts on NVFP4 activations (the 120a default): the activation's bytes against
+# the checkpoint's rule, the products against FP64 sums.
+ninfer_add_op_test(ninfer_linear_gguf_moe_nvfp4_a4_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_moe_nvfp4_a4.cu"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_linear_gguf_mmq_limits_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_mmq_limits.cpp")
 

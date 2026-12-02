@@ -78,7 +78,7 @@ int main() {
     engine_options.kv_cache                                        = options.kv_cache;
     engine_options.speculative                                     = options.speculative;
     engine_options.enable_vision                                   = options.enable_vision;
-    engine_options.use_cuda_graph                                  = options.use_cuda_graph;
+    engine_options.cuda_graph_mode                                 = options.cuda_graph_mode;
     engine_options.context_cache.device_state_slots                = 2;
     engine_options.context_cache.host_state_slots                  = 3;
     engine_options.context_cache.host_kv_capacity_bytes            = 64ULL << 20;
@@ -775,6 +775,7 @@ int main() {
     throughput.current.device_main_kv_lease_pages       = 4;
     throughput.current.device_backend_kv_occupied_pages = 5;
     throughput.current.device_backend_kv_lease_pages    = 2;
+    throughput.current.device_kv_occupied_tokens        = 30452;
     throughput.current.active_captures_skipped          = 1;
     throughput.current.last_selected_frontier_tokens    = 64;
     throughput.current.pressure_spill_pages             = 4;
@@ -901,6 +902,9 @@ int main() {
                     .at("occupancy")
                     .at("device_backend_kv_lease_pages") == 2,
         "Device KV growth lease is not reported separately from occupied pages");
+    failures += check(
+        throughput_json.at("context_cache").at("occupancy").at("device_kv_tokens") == 30452,
+        "the device KV tokens of an Engine without KV pages must be published");
     failures += check(throughput_json.at("context_cache").at("captures").at("skipped") == 1,
                       "feasibility-skipped captures must be counted and published");
 

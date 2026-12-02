@@ -7,7 +7,8 @@
 //
 // Thinking control: a thinking budget counts the tokens of the thought channel the model opens,
 // stops a round at the budget's last token, closes the channel with the guidance and <channel|>,
-// and bans <|channel> for the rest of the response.
+// and bans <|channel> for the rest of the response. A call the model opens before it closes its
+// thought ends the thought when the request declared tools.
 
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/gemma_output.h"
@@ -135,6 +136,54 @@ std::vector<ninfer::TokenId> tokens_of(std::initializer_list<ninfer::TokenId> ma
     std::vector<ninfer::TokenId> out(markers);
     for (const char byte : text) { out.push_back(static_cast<unsigned char>(byte)); }
     return out;
+}
+
+// Commits `tokens` one at a time: '1' where the session reports its reasoning closed after a
+// token, '0' where not.
+std::string closed_after(auto& session, const std::vector<ninfer::TokenId>& tokens) {
+    std::string closed;
+    for (const ninfer::TokenId token : tokens) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        closed += session.reasoning_closed() ? '1' : '0';
+    }
+    return closed;
+}
+
+// Gemma opens its thought channel itself when the request turns thinking on (its template thinks
+// only when asked), and post-thinking sampling switches at <channel|>, or at the first answer byte
+// when it answers without a thought; the channel's header is not a close.
+void test_reasoning_closed() {
+    const auto frontend = gemma_frontend();
+    const auto input    = [](std::optional<bool> thinking) {
+        ninfer::PromptInput prompt;
+        prompt.messages.push_back(
+            {.role  = ninfer::ChatRole::User,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Hi"}}});
+        prompt.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+        prompt.options.enable_thinking = thinking;
+        return prompt;
+    };
+    expect(!frontend.prepare(input(std::nullopt)).summary().model_opens_reasoning,
+           "Gemma's template does not think unless asked");
+    const auto prompt = frontend.prepare(input(true));
+    expect(prompt.summary().model_opens_reasoning && !prompt.summary().starts_in_reasoning,
+           "Gemma opens its reasoning itself with thinking on");
+    {
+        auto session = frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
+        auto tokens = tokens_of({kChannelOpenId}, "thought\nab");
+        tokens.push_back(kChannelCloseId);
+        tokens.push_back('O');
+        const std::string closed = closed_after(session, tokens);
+        expect(closed == std::string(11, '0') + "11", "<channel|> closes the thought: " + closed);
+    }
+    {
+        auto session = frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
+        const std::string closed = closed_after(session, tokens_of({}, "\nHi"));
+        expect(closed == "011", "an answer without a thought closes at its first byte: " + closed);
+    }
 }
 
 void test_thinking_control() {
@@ -430,6 +479,61 @@ void test_bad_words_rewind() {
     }
 }
 
+// A call the model opens before it closes its thought: with tools declared the call ends the
+// reasoning, as <channel|> would, and becomes a structured call; without tools its markup stays in
+// the reasoning, as before.
+void test_call_in_open_thought() {
+    constexpr ninfer::TokenId kCallOpenId = 260, kCallCloseId = 261, kQuoteId = 262;
+    const auto frontend = gemma_frontend();
+    for (const bool tools : {true, false}) {
+        ninfer::PromptInput input;
+        input.messages.push_back(
+            {.role  = ninfer::ChatRole::User,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Weather?"}}});
+        input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+        if (tools) {
+            input.options.tool_jsons = {
+                R"({"type":"function","function":{"name":"get_weather","parameters":)"
+                R"({"type":"object","properties":{"city":{"type":"string"}}}}})"};
+        }
+        const auto prompt = frontend.prepare(std::move(input));
+        auto session      = frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
+        std::string reasoning, content;
+        const auto take = [&](const auto& deltas) {
+            for (const ninfer::OutputDelta& delta : deltas) {
+                (delta.channel == ninfer::OutputChannel::Reasoning ? reasoning : content) +=
+                    delta.text;
+            }
+        };
+        std::vector<ninfer::TokenId> tokens = tokens_of({kChannelOpenId}, "thought\nPlan");
+        for (const ninfer::TokenId id : tokens_of({kCallOpenId}, "call:get_weather{city:")) {
+            tokens.push_back(id);
+        }
+        tokens.push_back(kQuoteId);
+        for (const char byte : std::string_view("Oslo")) {
+            tokens.push_back(static_cast<unsigned char>(byte));
+        }
+        tokens.insert(tokens.end(), {kQuoteId, '}', kCallCloseId, kEosId});
+        (void)session.preview_model(tokens, 256, ninfer::FinishReason::OutputLimit);
+        take(session.commit_preview());
+        const auto calls = session.take_tool_calls();
+        if (tools) {
+            expect(reasoning == "Plan" && content.empty() && calls.size() == 1 &&
+                       calls[0].name == "get_weather" &&
+                       nlohmann::json::parse(calls[0].arguments_json) ==
+                           nlohmann::json({{"city", "Oslo"}}),
+                   "a call in an open thought ends it: reasoning '" + reasoning + "', content '" +
+                       content + "', calls " + std::to_string(calls.size()));
+        } else {
+            expect(reasoning.starts_with("Plan<|tool_call>call:get_weather") && content.empty() &&
+                       calls.empty(),
+                   "without tools the markup stays reasoning: reasoning '" + reasoning +
+                       "', content '" + content + "'");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -454,6 +558,16 @@ int main() {
     {
         ninfer::GeneratedToolCall call;
         expect(!parse_gemma_call("get_weather{city:Paris}", call), "reject a region without call:");
+    }
+    {
+        // Keys the model put in plain quotes name the parameter without them.
+        ninfer::GeneratedToolCall call;
+        expect(parse_gemma_call("call:f{\"a:b\":1,'c':" + q + "x" + q + "}", call),
+               "parse quoted keys");
+        expect(nlohmann::json::parse(call.arguments_json) ==
+                   nlohmann::json({{"a:b", 1}, {"c", "x"}}),
+               "quoted keys keep no quotes: " + call.arguments_json);
+        expect(!parse_gemma_call("call:f{\"a:1}", call), "reject an unclosed quoted key");
     }
     {
         // Streamed with the markers split across feeds, text before the call kept as content.
@@ -612,8 +726,10 @@ int main() {
     }
     try {
         test_thinking_control();
+        test_reasoning_closed();
         test_bad_words();
         test_bad_words_rewind();
+        test_call_in_open_thought();
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';
         ++failures;

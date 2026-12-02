@@ -43,7 +43,7 @@ templates, output parsing and the serving protocols in a DeepSeek dialect.
   E8M0 scales (528 bytes), a compressed latent 256 bytes of E2M1 pairs and 32 E4M3 scales (288
   bytes), an indexer key 64 bytes of E2M1 pairs and 4 E8M0 scales. Attention and the indexer
   decode them to the same values.
-- **Requests.** One to eight concurrent sequences (`--max-concurrency`), prompt chunks of 2048
+- **Requests.** One to 64 concurrent sequences (`--max-concurrency`), prompt chunks of 2048
   tokens (`--prefill-chunk`, at most 4096; narrower on a card without room for them) run block by
   block in spans of up to eight chunks ([below](#prompt-spans)), the last 19 blocks only over the
   prompt rows the output depends on ([below](#the-prefill-tail)), prefix reuse across turns and
@@ -75,7 +75,7 @@ templates, output parsing and the serving protocols in a DeepSeek dialect.
   A reached thinking budget, or the [reasoning-loop guard](serving.md#openai-chat-completions)
   under `conclude`, closes the reasoning with Qwen's early-close guidance and the `</think>` token,
   and the model answers from what it has thought.
-- **Sampling defaults.** The release's: temperature 1.0, top-p 1.0 (top-k 20, the candidates the
+- **Sampling defaults.** The release's: temperature 1.0, top-p 1.0 (top-k 64, the candidates the
   sampler keeps).
 - **Speculative decoding with the DSpark drafter.** An artifact converted with the release's drafter
   (the `dspark` component, from beamster's STQ pack as in the published artifact, or from Unsloth's
@@ -289,9 +289,11 @@ cache and its rounds):
 
 ## The CPU share
 
-A decode or verification call of up to eight tokens leaves part of its missing experts to CPU
-threads, which compute them from the stored blocks while the GPU copies and runs the rest; the GPU
-then adds the CPU's sums to its own:
+A decode or verification call of up to eight tokens, or one of 9 to 64 tokens whose
+experts take the vector kernels ([GGUF products](gguf.md#products)) and that routes to fewer than
+half the block's experts, leaves part of its missing experts to CPU threads, which compute them from
+the stored blocks while the GPU copies and runs the rest; the GPU then adds the CPU's sums to its
+own:
 
 - **The split.** `--expert-dma-share auto` (the default) gives each call the split whose copies and
   CPU products end soonest by the copy and CPU times of earlier calls; a fixed `F` copies that
@@ -311,30 +313,29 @@ then adds the CPU's sums to its own:
   ([measurements](#the-cpu-share-on-one-rtx-4090)), so `auto` copies every miss of disk experts; a
   share below `1` still gives the CPU its part.
 
-Flash-Next's CPU share also covers the missing experts with at most eight pairs in calls of 9 to 64
-tokens ([the CPU share](qwen3-8-flash-next.md#the-cpu-share)); DeepSeek-V4.1 does not have that
-route yet: its expert kernels take one route per call, and the shared expert delivery serves only
-narrow calls.
+A call routing to half the block's experts or more, a call on the matrix kernel and every prompt
+chunk copy every miss.
 
 ## IQ1_M experts in prompt chunks
 
-Calls of more than eight tokens run the routed experts on ggml's integer tensor-core matrix kernel,
-the IQ1_M banks (12 in the IQ1_M build, 44 in the Coder build) once a call routes enough rows to
-each expert: 6 on average for their down products and more than 16 for their gate and up products,
-from 384 and 1,025 tokens with 384 experts a block and from 192 and 513 with the Coder build's 192
-(a 2048-token chunk routes 32 or 64). Below that they run on the vector kernel in groups of eight
-columns: the matrix kernel would leave most of its tile columns empty and gather a row for every
-pair, where the vector kernel reads each token's row once for all of its experts. Up to 16 rows an
-expert its column tiles are 16 wide, and in prompt steps on an RTX 4090 it ran gate and up products
-there at 0.89 to 1.02 times the vector kernel's speed
-([IQ1_M routes per card](#iq1_m-routes-per-card)). Causal scoring (`ninfer-perplexity`) runs
-256-token steps: 8 rows an expert with the Coder build's 192 experts, whose down products take the
-matrix kernel and gate and up products the vector kernel, and 4 with 384 experts, all on the vector
-kernel. llama.cpp multiplies IQ1_M on its vector kernels only; NInfer's tile loader unpacks each
-row of eight grid values g, shifted by ±1/8, into the int8 values 8g ± 1 and each 16 values' scale
-into d (2s + 1) / 8, the integers and scales of its own vector kernel. `--iq1m-experts vector` keeps
-every IQ1_M call on the vector kernel. The two routes keep the activation's scale per 32 values in
-FP32 (matrix) or binary16 (vector) and sum in different orders, so their outputs differ slightly;
+Prompt chunks run the routed experts on ggml's integer tensor-core matrix kernel (decode and
+verification calls of 9 to 64 tokens where the route table has it faster, [GGUF
+products](gguf.md#products)), the IQ1_M banks (12 in the IQ1_M build, 44 in the Coder build) once a
+call routes enough rows to each expert: 6 on average for their down products and more than 16 for
+their gate and up products, from 384 and 1,025 tokens with 384 experts a block and from 192 and 513
+with the Coder build's 192 (a 2048-token chunk routes 32 or 64). Below that they run on the vector
+kernel in groups of eight columns: the matrix kernel would leave most of its tile columns empty and
+gather a row for every pair, where the vector kernel reads each token's row once for all of its
+experts. Up to 16 rows an expert its column tiles are 16 wide, and in prompt steps on an RTX 4090 it
+ran gate and up products there at 0.89 to 1.02 times the vector kernel's speed ([IQ1_M routes per
+card](#iq1_m-routes-per-card)). Causal scoring (`ninfer-perplexity`) runs 256-token steps: 8 rows an
+expert with the Coder build's 192 experts, whose down products take the matrix kernel and gate and
+up products the vector kernel, and 4 with 384 experts, all on the vector kernel. llama.cpp
+multiplies IQ1_M on its vector kernels only; NInfer's tile loader unpacks each row of eight grid
+values g, shifted by ±1/8, into the int8 values 8g ± 1 and each 16 values' scale into d (2s + 1) /
+8, the integers and scales of its own vector kernel. `--iq1m-experts vector` keeps every IQ1_M call
+on the vector kernel. The two routes keep the activation's scale per 32 values in FP32 (matrix) or
+binary16 (vector) and sum in different orders, so their outputs differ slightly;
 `ninfer_linear_gguf_moe_iq1m_test` holds both against FP64 products at the experts' shapes. On the
 Tesla V100 the IQ1_M banks stay on the vector kernel.
 
@@ -478,7 +479,9 @@ model:
 - **A round.** The drafter runs the last accepted token and four noise tokens through its three
   blocks in one pass (each row attends over the ring and over all five rows; the MoE routes each
   row to 3 of 128 experts beside a shared expert), adds a rank-256 Markov term of the previous token
-  to the backbone's head logits and takes each row's greedy token, so five rows give five drafts.
+  to the backbone's head logits and takes each row's greedy token (with `--gumbel-sampling`, a
+  sampled request's draw under the target's keyed noise,
+  [coupled draws](cli.md#speculative-decoding)), so five rows give five drafts.
   A confidence head scores each draft; the round keeps the drafts up to the first scored below
   `--draft-confidence` (0.5 by default, Strata's for this drafter; 0 keeps every draft), at most
   `--draft-tokens`, and with none decodes one token.
@@ -1256,6 +1259,16 @@ step took these times per call, the mean of its 16 gate-and-up and 28 down calls
   two logits are closest (gaps of 0.01 to 0.04). The FP64 forward took 2 h 53 min on the
   Threadripper 3960X. Since then the GPU's IQ1_S, IQ1_M and IQ2_XXS products round step by step as
   the [CPU share](#the-cpu-share) does, which changes the outputs; this check was not rerun.
+- **Shared prompt passes.** `ninfer_deepseek_v41_shared_prompt_real_test`
+  (`NINFER_DEEPSEEK_ARTIFACT`, and `NINFER_DEEPSEEK_ENGRAM_TABLE` for a separate table; the experts
+  from the artifact's files, under the exact prefill tail, with the DSpark drafter when the artifact
+  holds one) runs the prompts
+  of four sequences in one pass, one past the 128-position window, and again with one cut over two
+  passes. A pass repeats bit for bit, and each prompt reads the same bits beside other prompts of
+  the same lengths, Engram rows and drafter taps included. The next decode step lies nearer each
+  prompt run alone than any other prompt run alone, and so do the passes' last logits, all but one
+  in each check. The rows lie up to 3.8 logits from alone (one chunk against two of the same prompt:
+  up to 1.2).
 - **The STQ product.** `ninfer_linear_stq_test` qualifies the STQ drafter's matrix product against
   an FP64 oracle over its own decode of the trellis words and sign vectors, at the drafter's shapes
   and 1 to 8 rows: `fc` (15,360 to 5,120), `wkv`, `wq_b` with BF16 output, `wo_b`, the shared

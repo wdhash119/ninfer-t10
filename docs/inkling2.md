@@ -9,7 +9,7 @@ UD-Q3_K_XL and UD-Q8_K_XL), IsValorum's
 [APEX-I MiniPlus](https://huggingface.co/IsValorum/Inkling-2-Mini-APEX-I-MiniPlus-V2.1-GGUF),
 ISTA-DASLab's [GSQ-RCO](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) IQ2_S and
 IQ3_S or another quantization of the release, with the release's vision tower (BF16 or Q8_0) and DSpark
-drafter. It is the engine's first looped
+drafter, and fine-tunes of the release such as [Tess 4.5](#tess-45). It is the engine's first looped
 transformer and its own model family: its own executor (`src/models/inkling2`) and Engine core
 (`src/runtime/engine/inkling2_core`), sharing the Qwen3.5 frontend in an Inkling dialect for
 tokenization, the chat template, output parsing and the serving protocols.
@@ -19,7 +19,9 @@ tokenization, the chat template, output parsing and the serving protocols.
 - **The model.** 24 stored layers of width 2304 run as 48 visits: the prelude (layers 0-5), the
   core (layers 6-17) three times with the same weights, then the coda (layers 18-23). Every visit
   has its own keys, values and convolution history (`--loop-kv` shares the core's keys and values
-  between its passes, [shared loop KV](#shared-loop-kv)). Attention has no rotation: 24 query heads over
+  between its passes, [shared loop KV](#shared-loop-kv); `--loop-cd-omega` guides the last pass,
+  [LoopCD-Hidden](#loopcd-hidden), or with `--loop-cd-mode` the logits against a second run of the
+  coda, [LoopCD-Logits](#loopcd-logits)). Attention has no rotation: 24 query heads over
   8 key/value heads of width 128, a 16-wide relative feature per query head that scores a learned
   table of 1,024 distances, a sink logit per query and head, Q and K clipped to an L2 norm, V
   RMS-normed, causal 4-tap convolutions over K, V and both residual updates (dynamic per-head taps
@@ -41,20 +43,32 @@ tokenization, the chat template, output parsing and the serving protocols.
   MiniPlus stores its sink and dynamic-tap projections in Q8_0, which the converter decodes to FP32
   exactly; it decodes such a vector from any other ggml block format as well (some GGUFs store
   Q4_K).
-  Vector kernels multiply up to eight tokens, integer matrix kernels the prompt chunks, the expert
+  Vector kernels multiply up to eight tokens (and the routed experts of decode and verification
+  calls of 9 to 64 of host or disk experts the device cache does not hold entirely, while the CPU
+  computes a share of the misses, the default, otherwise where they are no slower), integer
+  matrix kernels the prompt chunks and other wider calls, the FP32 products of the sinks, taps,
+  router and controllers past eight tokens in tiles whose k splits over enough slices to fill the
+  card (FP32 sums of each slice, then of the slices in order; the controllers' down products scale
+  their inputs' rows as they load them instead of writing the normed rows first), the expert
   products the routed experts only; a layer's query, gate, relative, key and value products of one
   format share vector launches ([GGUF products](gguf.md#products)). The NVFP4 experts' matrix
   kernel stages its tiles through `cp.async` where the card's
   [device profile](device-profiles.md#what-is-calibrated) takes it: a 20,430-token prompt
   prefilled at 3.07-3.08k instead of 2.96-2.97k tokens/s on an RTX 3090, 4.61-4.62k instead of
-  4.31-4.33k on an RTX PRO 4500 Blackwell and 6.81-6.82k instead of 6.43k on an RTX 4090. A GGUF's
-  BF16 matrices keep their words: UD-Q8_K_XL stores
+  4.31-4.33k on an RTX PRO 4500 Blackwell and 6.81-6.82k instead of 6.43k on an RTX 4090. On a
+  card that runs the 120a code, that kernel takes NVFP4 activations on the FP4 tensor cores
+  ([NVFP4 activations](gguf.md#products)): on an RTX 5090, UD-IQ4_XS prefilled a 12K-token prompt
+  at 11.3k instead of 9.96-9.97k tokens/s with the same 32 greedy tokens, and scores a mean NLL of
+  1.860303 instead of `q8_1`'s 1.858679 over the first 40,000 bytes of WikiText (`--kv-dtype
+  bf16`, 9,718 tokens); `--nvfp4-w4a8-int` keeps `q8_1`. A GGUF's BF16 matrices keep their words: UD-Q8_K_XL stores
   attention, the token table, the head and layers 20-23's expert banks in BF16. Every value of
   those banks is an MXFP8 value, so the converter stores them as `mxfp8` rows (E4M3 codes, one
   E8M0 scale per 32 values), the same values in 33/64 of the bytes. A model whose attention
   output, experts or head is BF16 or MXFP8 runs every call on BF16 rows: Linear's A16 route
-  multiplies the BF16 matrices into FP32, a SIMT kernel the MXFP8 or BF16 experts (FP32 sums of
-  each expert's pairs, 32 at a time, the same bits from either form), and the integer matrix
+  multiplies the BF16 matrices into FP32, `ops::bf16_expert_rows` and `ops::mxfp8_expert_rows`
+  the BF16 or MXFP8 experts (FP32 sums of each expert's pairs, the same bits from either form: on
+  CUDA cores, and on sm_80 and newer cards on tensor cores from 1,024 pairs a call, or where the
+  [device profile](device-profiles.md#what-is-calibrated) names `mma`), and the integer matrix
   kernels the GGUF matrices at every width. BF16 query, gate, relative, key or value projections
   beside GGUF matrices elsewhere (the GSQ-RCO releases' relative projections) leave the other
   products their q8_1 form: a call of up to eight tokens writes its BF16 rows beside its q8_1 rows,
@@ -70,7 +84,18 @@ tokenization, the chat template, output parsing and the serving protocols.
   took decode on an RTX 3090 from 88.9 to 111.4 tok/s with the same tokens
   ([measurements](#measurements)); the shared launches then added 1.9% without drafts on an RTX
   PRO 4500 Blackwell (126.6 to 129.0 tok/s) and 2.2% on an RTX 4090 (139.4-139.9 to 142.8-142.9
-  tok/s), and 1.1-1.4% with DSpark, again with the same tokens.
+  tok/s), and 1.1-1.4% with DSpark, again with the same tokens. The route kernel ranks each
+  expert among the candidates of its block's warps, each warp's best eight, as Flint's router does
+  ([Flint](flint.md#what-runs)): greedy decode without drafts went from 224.0-224.4 to 224.9-225.0
+  tok/s on an RTX 5090 and from 99.8-99.9 to 100.1 on an RTX A5000, both orders, with the same
+  tokens.
+- **A prompt chunk's MoE update.** A row's residual update convolves its routed-expert output with
+  the three rows before it, which in a prompt chunk are rows of the same call. The chunk forms each
+  row's weighted sum of its pairs once, in pair order from zero as the update would, in the place
+  of its first pair, and the update reads that sum at each tap: the same bits as summing at every
+  tap. An 11,722-token prompt prefilled in 3,688-3,751 ms instead of 3,753-3,819 ms on an A40
+  (four runs each), with the same total NLL over 9,718 tokens of wikitext to the last digit and the
+  same answers at C=1.
 - **Expert read-ahead.** With the experts on the GPU, a decode call of one row guesses each
   visit's experts one visit early: on a side stream, the next visit's router scores the current
   visit's MoE input, and the next visit reads its likeliest experts' rows into L2 while its
@@ -114,14 +139,17 @@ tokenization, the chat template, output parsing and the serving protocols.
   kernel and the far field one block a multiprocessor, and at 2.30k instead of 2.20k on another RTX
   3090 with two groups to a far-field block; after 114,754 tokens decode runs at 86.1 tok/s instead
   of 68.6 with the SIMT decode kernel ([measurements](#long-contexts)).
-- **Requests.** One to eight concurrent sequences (`--max-concurrency`), prompt chunks of 2048
+- **Requests.** One to 64 concurrent sequences (`--max-concurrency`), prompt chunks of 2048
   tokens, prefix reuse across turns and requests with host-memory images
   ([below](#prefix-reuse)), branched reads for [typed decisions](serving.md#typed-decisions) and
   reranking (the prompt opens the answer's text block, so the token read is the answer's: the
   documented ticket's three questions answer at confidences of 0.996 to 1.0), streaming, stop
   strings, causal scoring (`ninfer-perplexity`), and the model's tool calls: a block whose header
   names the function and whose JSON body (`<|content_invoke_tool_json|>{"name":...,"args":{...}}`)
-  becomes an OpenAI tool call. With
+  becomes an OpenAI tool call. A body the model closes with `<|end_message|>` while it lacks only
+  the closing braces or brackets after its last whole value is read with them appended (the
+  request log counts it as a recovered call); a body that ends inside a value, or that the output
+  limit cuts off, returns as text. With
   `--structured-output`, a response format and strict tool arguments hold under their grammars: a
   strict call's JSON names a declared function with its arguments under the tool's schema, and
   beside a response format the turn's call blocks come before the text block that holds the
@@ -136,7 +164,8 @@ tokenization, the chat template, output parsing and the serving protocols.
   reached, the engine closes the open block with Qwen's early-close guidance and `<|end_message|>`,
   masks `<|content_thinking|>` for the rest of the response and decodes it without drafts.
   `--reasoning-loop conclude` closes it the same way ([Serving](serving.md#openai-chat-completions)).
-- **Sampling defaults.** The release's: temperature 1.0.
+- **Sampling defaults.** The release's: temperature 1.0 (top-k 64, the candidates the sampler
+  keeps).
 - **Speculative decoding.** The release's DSpark drafter (the artifact's `dspark` component,
   `--spec dspark`) proposes a block of up to 7 drafts from the target's tapped hidden states: three
   non-causal blocks over the anchor and mask rows, then a recurrent Markov head of rank 256 that
@@ -144,7 +173,9 @@ tokenization, the chat template, output parsing and the serving protocols.
   converter folded with the release's BF16 head. The head scores only each row's 16,384 candidates,
   its largest head logits by their BF16 truncation (the lowest ids among those equal to the
   16,384th), as vLLM's top-k Markov sampling does when a drafter's config asks for it; a draft is
-  the best candidate and its probability is taken over the candidates. Without `--spec`, an artifact
+  the best candidate (with `--gumbel-sampling`, a sampled request's draw among the candidates under
+  the target's keyed noise, [coupled draws](cli.md#speculative-decoding)) and its probability is
+  taken over the candidates. Without `--spec`, an artifact
   that carries the drafter drafts with it while the Engine serves one request at a time: 3 drafts a
   round, the round's width adapting from 1 to 3 by how far the drafts survive and how long the
   rounds take (`--adaptive-mtp`), each proposal ending after its first draft at or below probability
@@ -210,7 +241,11 @@ The conversion writes one 16,595,277,824-byte (15.5 GiB) `.ninfer` file of 1,185
 model, the vision tower (Q8_0 matrices) and the DSpark drafter (Q8_0, its Markov embedding BF16 as
 the GGUF stores it, and its Markov output table BF16; a drafter GGUF with table values that BF16
 does not hold is refused). With Unsloth's `mmproj-BF16.gguf` as the `vision` source the tower keeps
-BF16 matrices and the file is 295,895,040 bytes larger. Unsloth's repository holds each
+BF16 matrices and the file is 295,895,040 bytes larger. A BF16 drafter GGUF (ISTA-DASLab's
+`dspark-Inkling-2-Mini-BF16.gguf`) keeps BF16 matrices too, and the drafter then runs on BF16
+rows: on an RTX 4090 with the GSQ-RCO IQ2_S model and 7 drafts it generated the same tokens as the
+Q8_0 drafter and as `--spec none` for three greedy 200-token answers, accepted 22.4% of its drafts
+against the Q8_0 drafter's 23.2%, and decoded 2-4% slower. Unsloth's repository holds each
 quantization in two layouts: llama.cpp's `inkling2_loop` (24 blocks), the root files since
 2026-11-23, and the earlier `inkling2` (48 unrolled blocks in its metadata), now
 `Old_Support/*.gguf_file`. Both convert to the same artifact: from UD-IQ4_XS the two payloads are
@@ -301,7 +336,7 @@ ninfer-serve models/Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer --model-id inkling
 With its experts on the GPU the model keeps 14.6 GiB of weights (15.1 GiB with the DSpark drafter)
 and 1.2 GiB of workspace, and a sequence of 12,288 tokens takes 418 MiB of MXFP8 keys and values
 (16.5 KiB a token in its 8 full-attention visits), sliding-window rings and convolution histories.
-One such sequence plans 16.3 GiB of the GPU, 16.9 GiB with the drafter. With
+One such sequence plans 16.2 GiB of the GPU, 16.8 GiB with the drafter. With
 `--expert-residency host` the GPU keeps 1.57 GiB of weights (2.04 GiB with the drafter), two
 whole-layer banks of 1,337 MiB and a cache of as many experts as fit, and the host pins 13.1 GiB
 for the routed experts; `disk` reads them from the artifact through the OS page cache.
@@ -430,6 +465,86 @@ positions before a call, beside the last pass's older ones, brought `last-full` 
 longer the context, the less the near rows recover, and each earlier visit would need a second
 ring in every image, checkpoint and rewind, for a cost on the 40,000 bytes still six to eight
 times `rk4v4`'s.
+
+### LoopCD-Hidden
+
+`--loop-cd-omega X` guides the core's last pass away from an earlier one by LoopCD-Hidden
+([arXiv:2610.02185](https://arxiv.org/abs/2610.02185), Eq. 2), as mlx-serve's Inkling 2 plugin does
+([ddalcu/mlx-serve#1348](https://github.com/ddalcu/mlx-serve/pull/1348)). At the end of layer 17 on
+the third pass the current state `h` becomes `h + omega (h - h_ref)` in FP32, and each of the pass's
+finished core blocks after its first, which the coda's depth mixes read, becomes
+`(1 + omega) s(b) - omega s(b_ref)`, with `s` the mixes' unweighted norm; `h_ref` and `b_ref` are the
+states of the same layer on the first pass, or with `--loop-cd-ref prev` the second. The option is
+off unless given (the release did not train with it), applies to every request alike, and enters
+the context cache's identity; `--loop-passes` is refused, since the release runs its core three
+times. It changes the model's output, so the engine warns at startup.
+
+Greedy 200-token answers on an RTX 4090 (UD-IQ4_XS, MXFP8 KV): omega 0 gives the default's bits;
+omega 0.3 changes the answer, and gives the same one with and without CUDA Graphs and with DSpark or
+`--spec none`. DSpark accepts 2.23 tokens a round at omega 0.3 against the first pass, 2.26 against
+the second and 2.06 at omega 2, against 2.41 without LoopCD. Over the first 40,000 bytes of WikiText
+`00.txt` (9,718 tokens, 2,048-token windows at a 1,024-token stride) the mean NLL rises from
+1.880419 to 1.890585 (+0.54%) at omega 0.3 against the first pass and to 1.893730 (+0.71%) against
+the second; LoopCD targets reasoning, which this does not score. Divided over two RTX 3090s
+(`--tensor-parallel`) it gives the same answer with DSpark and without.
+
+### LoopCD-Logits
+
+`--loop-cd-mode logits` guides the logits instead, by LoopCD-Logits
+([arXiv:2610.02185](https://arxiv.org/abs/2610.02185), Eq. 3): the coda and the head run a second
+time from the reference pass's state at the end of layer 17 (the first pass, or with `--loop-cd-ref
+prev` the second), and each logit `z` a request can sample becomes `z + omega (z - z_ref)`, computed
+in FP32 from the softcapped logits and rounded to BF16 once. `--loop-cd-mode adaptive` (Eq. 4)
+weighs each position by `omega (1 - (p1 - p2))`, with `p1` and `p2` the two largest probabilities of
+`softmax(z)`, so a confident position keeps its logits. `--loop-cd-omega` gives the weight, in
+`adaptive` its largest, and both modes need it. As LoopCD-Hidden, the option is off unless given,
+applies to every request alike, enters the context cache's identity and makes the engine warn; it
+guides reasoning and control tokens too, where omlx's implementation can leave thinking blocks out
+([jundot/omlx#5640](https://github.com/jundot/omlx/pull/5640)).
+
+The second coda keeps keys, values, windowed rings and convolution histories of its own: six more
+visits, layers 18-23 again, over every position of every call, prompt chunks included. `z_ref` is
+then the logits of the model with its core run once (or twice), as the paper's formula over the
+whole prefix defines it and as the other implementations with logits keep it
+([llama-modchip](https://github.com/synchopate/llama-modchip), omlx). Reading the main coda's caches
+instead would save memory but give a reference no model computes; it was not built. The own caches
+cost 12.3% more KV: 1,140,621,312 bytes against 1,015,283,712 for two sequences of 4,096 tokens, and
+543 MiB against 484 MiB in the startup's KV line at a 16,384-token context. A sequence's image holds
+them, so the context cache's tiers, the prefix cache file and slot files keep the second coda too.
+Each coda reads its weights in its own pass; one pass over both rows, which would save part of the
+cost, is not built. Every route runs it: prompt chunks and spans, decode, the verification rows of
+DSpark and DFlash2, branches, shared prompt passes, with and without CUDA Graphs, experts on the
+GPU, in host memory or on disk, tensor parallelism and `ninfer-perplexity`.
+
+| LoopCD | Prefill, tok/s | Decode, tok/s | DSpark, tok/s (tokens a round) | DFlash2, tok/s (tokens a round) | Mean NLL, 9,948 tokens |
+|---|---:|---:|---:|---:|---:|
+| off | 7.46k | 140.6 | 144.1 (2.50) | 147.8 (2.62) | 1.867165 |
+| `hidden`, omega 0.3 | 7.44k | 140.6 | 147.2 (2.55) | | 1.878865 (+0.63%) |
+| `logits`, omega 0.5 | 6.71k (-10.1%) | 120.9 (-14.0%) | 107.8 (2.11) | 134.9 (2.68) | 2.030503 (+8.75%) |
+| `adaptive`, omega 1.0 | 6.69k (-10.3%) | 120.7 (-14.2%) | 101.6 (1.98) | 112.6 (2.24) | 2.238236 (+19.87%) |
+
+UD-IQ4_XS on an RTX 4090 (450 W, PCIe 4.0 x16), MXFP8 KV, experts on the GPU, a CUDA 13.4.3 build
+for `75;80;86;89;120a`, December 1, 2026: `ninfer`, greedy, thinking off, 256 tokens after an
+instruction and the first 48,000 characters of WikiText `00.txt` (11,665 tokens), one run each; the
+NLL column `ninfer-perplexity` over the first 40,960 bytes. Without LoopCD the build gives release
+2026-12-01.4's text and NLL bit for bit. In each mode the text is the same with `--spec none`,
+DSpark and DFlash2 and without CUDA Graphs (`logits` 109.5 tok/s, `adaptive` 109.6). With a drafter
+the cost follows the drafts the guided model accepts: DSpark keeps 2.11 and 1.98 tokens a round
+against 2.50 and loses 25.2% and 29.5%, DFlash2 keeps 2.68 and 2.24 against 2.62 and loses 8.7% and
+23.8%. omlx reports 10% of the prefill and 13% of the decode for its adaptive mode on an M5 Max.
+`ninfer-perplexity` scores 12.4% slower (1,906.5 against 2,176.5 tokens a second). LoopCD targets
+reasoning, which this does not score; with llama-modchip, hksdpc255 measured 563 multiple-choice
+questions at 68.21% without LoopCD, 69.27% with LoopCD-Hidden, 71.23% with `logits` at 0.5 and
+71.58% with `adaptive` at 1.0 ([#580](https://github.com/iamwavecut/ninfer-all/issues/580)).
+
+After a 558-token prompt (128 tokens), experts in pinned host memory give the device's text in
+every mode, and `logits` costs them 11.1% of the prefill (5.51k to 4.90k tok/s) and 14.7% of the
+decode (127.0 to 108.3), against 10.4% and 14.1% with the experts on the GPU (6.15k to 5.51k, 148.6
+to 127.6). Divided over two RTX 4090s (`--tensor-parallel`) `logits` gives the same text with
+DSpark and without, prefills at 4.38k against 4.63k (-5.4%) and decodes at 102.3 against 115.0
+(-11.0%), 186.6 against 199.8 with DSpark. The split's text departs from one card's in every mode,
+as without LoopCD ([expert parallelism](#numerical-checks)); its mean NLL lies 0.05% below one
+card's without LoopCD, 0.08% with `logits` and 0.11% with `adaptive`.
 
 ## Measurements
 
@@ -884,6 +999,12 @@ All six runs wrote the same text. With host or disk experts the MXFP8 cache held
 experts (100% hits) and the BF16 cache 2,341 (99.2%), and the 25-token prompt prefilled at 330 to
 344 tok/s against 52 to 109: a prompt chunk copies whole layer banks, half as large in MXFP8.
 
+On sm_80 and newer cards, products of 1,024 expert pairs or more run on tensor cores. On a rented
+RTX 5070 (250 W, Linux, a CUDA 13.4.3 build), November 30, 2026,
+`ninfer_bench -p 4096 -n 32 --expert-residency host` prefilled 4,096 tokens at 1,925.8 and
+1,925.5 tok/s against 1,659.1 and 1,663.3 on CUDA cores (+15.9%, runs ordered A B B A), and
+decoded at 41.63 tok/s in all four runs.
+
 - **Memory.** 17.7 GiB of weights (21.3 with BF16 banks), 18.4 GiB with the tower and DSpark; one
   sequence plans 19.3 GiB of the GPU at 12,288 tokens with `--spec none`, and 20.2, 20.6 and
   21.2 GiB at 12,288, 32,768 and 65,536 tokens with the tower and DSpark, so
@@ -901,6 +1022,42 @@ experts (100% hits) and the BF16 cache 2,341 (99.2%), and the 25-token prompt pr
   40 KB WikiText slice (`--kv-dtype bf16`, 9,718 scored tokens), against UD-IQ4_XS's 1.859871
   (-0.11%). Host, disk and DSpark runs gave the device run's 384 greedy tokens byte for byte; the
   image prompt gives the mailbox's 24 and the sun on the right.
+
+### Tess 4.5
+
+Migel Tissera's [Tess-4.5-26B-A3B](https://huggingface.co/migtissera/Tess-4.5-26B-A3B) is an
+agentic-coding fine-tune of Inkling 2 Mini. Its
+[NVFP4 GGUF](https://huggingface.co/migtissera/Tess-4.5-26B-A3B-GGUF) converts like the other
+quantizations ([converting](#converting)). The
+[published artifact](https://huggingface.co/WaveCut/Tess-4.5-26B-A3B-NVFP4-NInfer-v3) (17.7 GiB)
+keeps that GGUF byte for byte, with incoai's DFlash2 drafter of the base model, ggml-org's Q8_0
+vision tower, as in the Inkling 2 Mini artifacts (Tess's BF16 tower equals the base's, and the
+Q8_0 matrices are its Q8_0 form), and the DSpark drafter re-quantized to IQ4_NL from the
+repository's BF16 file (373 MB, 749 in BF16). On a rented RTX 3090 (350 W, PCIe 4.0 x16), November
+27, 2026, one run each:
+
+| Prompt, greedy, up to 384 tokens | `--spec none` | DSpark (a round) | DFlash2, `--draft-min-p 0.5` | Host experts, DSpark |
+|---|---:|---:|---:|---:|
+| agentic task with tools (a tool call, 46 tokens) | 115.4 tok/s | 203.2 (3.54) | 190.7 | 191.8 |
+| Python task | 116.1 | 142.8 (2.21) | 137.5 | 135.8 |
+| explanation | 116.4 | 139.8 (2.15) | 135.0 | 132.7 |
+| question in Russian | 116.2 | 113.1 (1.67) | 112.1 | 107.1 |
+
+- **Text.** Every drafted and host-memory run wrote its `--spec none` twin's text. In Russian both
+  drafters decode about 3% slower than `--spec none`. The speeds were measured on a file with a
+  4-bit tower, whose objects outside the tower equal the published file's byte for byte; from the
+  published file release `2026-11-27.5` wrote the same text with `--spec none`, DSpark and DFlash2.
+- **Drafter quantization.** At 7 drafts a round over the four prompts the IQ4_NL drafter had 666 of
+  3,637 drafts accepted, the BF16 drafter 667 of 3,628, Q8_0 666 of 3,635 and Q4_K 662 of 3,663.
+- **Vision tower.** Against the BF16 tower's output rows on nine images the Q8_0 tower has a mean
+  cosine of 0.99965, a first percentile of 0.9970 and a relative RMS error of 2.3%; on the five
+  rendered images its greedy answers state the same facts as the BF16 tower's.
+- **Memory.** 16.4 GiB of weights on the GPU, 16.8 GiB with DSpark; one sequence of 8,192 tokens
+  plans 18.0 and 18.4 GiB of the GPU. With `--vision --max-context 65536` the server leaves
+  2.64 GiB of the card free.
+- **Not measured.** No perplexity and no task benchmark. The GGUF was compared with the checkpoint
+  on two experts of layers 0 and 20 only: layer 0's NVFP4 values are equal, layer 20's Q8_0 differs
+  from the checkpoint's MXFP8 by 0.54-0.55% relative RMS.
 
 ### Across cards
 
@@ -1049,7 +1206,8 @@ from the file, and copies brought 47.8 GiB to the card over its 384 tokens.
   the batched controller products and the sorted route against their one-block forms bit for bit;
   verification rows of two to four positions against decode rows bit for bit (FP32 partials of
   every split and the outputs) at every position of two spans, 200 positions with 16 splits and 48
-  with one; the CPU's expert products against the GPU's. `ninfer_inkling2_dspark_kernels_test`
+  with one; the CPU's expert products against the GPU's; LoopCD-Hidden's update of the current
+  state and the core blocks. `ninfer_inkling2_dspark_kernels_test`
   qualifies the drafter's kernels (its uniform-block attention over window rings and full caches,
   its mixes, rotations, the recurrent head's steps, ties to the lower id).
   `ninfer_inkling2_vision_kernels_test` qualifies the tower's kernels.
@@ -1077,6 +1235,26 @@ from the file, and copies brought 47.8 GiB to the card over its 384 tokens.
   rows kept up to its second and a decode step after it give the same logits bit for bit; an image
   holds four of the eight full-attention visits' rows a position (`last-all` also 20 of the 40
   rings), and a sequence loaded from one decodes as the sequence it came from.
+- **LoopCD-Logits.** `ninfer_loop_test` qualifies the combine against an FP64 oracle of Eq. 3 and
+  4 over the 200,058 logits, a narrower sampled vocabulary, ties of the two largest, a largest
+  logit outside the vocabulary, per-lane weights with an idle lane and up to 64 columns: within one
+  BF16 rounding, a column of weight 0 unchanged, a column alone as in its call.
+  `ninfer_inkling2_loop_cd_real_test` (`NINFER_INKLING_ARTIFACT`; with `NINFER_INKLING_EXPERTS=host`
+  or `disk` its experts there and its prompts in spans; `NINFER_INKLING_DRAFTER=dspark`, `dflash2`
+  or `none` the drafter it binds, by default DSpark) takes the reference's oracle from the
+  definition: the artifact's config with one pass, whose executor runs the prelude, the core once
+  and the coda with caches of their own. Two prompt chunks, a decode step, a verification of four
+  rows kept up to its second, a decode step after it, two branches, a shared prompt pass of two
+  sequences and a decode step of both give, bit for bit, the combine of the default executor's
+  logits and the one-pass executor's, fixed (omega 0.5) and adaptive (omega 1.0); omega 0 gives
+  the default's logits, executors without CUDA Graphs and with the DSpark or DFlash2 drafter give
+  the same logits, and a sequence loaded from its image decodes as the sequence it came from.
+- **Shared prompt passes.** `ninfer_inkling2_shared_prompt_real_test` (`NINFER_INKLING_ARTIFACT`)
+  runs the prompts of four sequences in one pass, one past the 1,024-position window, and again with
+  one cut over two passes. A pass repeats bit for bit, and each prompt reads the same bits beside
+  other prompts of the same lengths. The next decode step lies nearer each prompt run alone than any
+  other prompt run alone, and so do the passes' last logits, all but one in each check. The rows lie
+  up to 1.3 logits from alone (one chunk against two of the same prompt: up to 1.25).
 - **The vision tower.** `ninfer_inkling2_vision_real_test` (`NINFER_INKLING_VISION_ARTIFACT`,
   `NINFER_INKLING_VISION_IMAGE` and `NINFER_INKLING_VISION_DIR`, with the rows of
   `tools/reference/inkling2_vision.py` there) runs examples/cli/media/natural_scene.png, a
@@ -1102,10 +1280,15 @@ memory and `disk` in the artifact's files, read through the OS page cache. Both 
 with the resident kernels on the GPU, except the share of decode and verification misses that CPU
 threads compute, through the transport Gemma 4 and Flint use
 ([Gemma 4's expert residency](gemma4.md#expert-residency) describes the layer banks, the cache, its
-rounds and the growing KV): a whole-layer bank for a prompt chunk's missing experts, a cache of the
-experts decode routes most (`--expert-cache-mib`), and a CPU share of a decode call's misses
-(`--expert-dma-share`, `--expert-cpu-threads`) computed from the stored blocks into the same 2^-32
-fixed-point sums as the GPU's, so outputs do not depend on the split. A model whose calls run on
+rounds and the growing KV): a whole-layer bank for a prompt chunk's missing experts, prompt spans
+of up to eight chunks run visit by visit (each visit's missing experts cross the bus once a span,
+and the outputs equal chunk-by-chunk; a span holds a whole chunk call's buffers for each of its
+chunks, 1,800 MiB for 8,192 tokens), a cache of the experts decode routes most
+(`--expert-cache-mib`), and a CPU share of a decode call's misses
+(`--expert-dma-share`, `--expert-cpu-threads`; at 9 to 64 tokens when the call's experts take the
+vector kernels, [GGUF products](gguf.md#products)) computed from the stored blocks into the same
+2^-32 fixed-point sums
+as the GPU's, so outputs do not depend on the split. A model whose calls run on
 BF16 rows (UD-Q8_K_XL, [above](#what-runs)) has no CPU share: the GPU copies every miss. At startup the cache takes
 the most routed experts of the build's routing profile for this geometry, recorded over four chat
 requests unlike the measured ones (`--expert-profile PATH` reads another); from then on it follows

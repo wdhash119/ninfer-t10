@@ -68,7 +68,8 @@ int launch_configuration_tests() {
                           from_file.speculative.draft_tokens == 4 &&
                           from_file.devices == std::vector<int>({0, 1}) &&
                           from_file.stop_strings.size() == 1 && from_file.thinking_budget == 512U &&
-                          !from_file.use_cuda_graph && from_file.enable_vision &&
+                          from_file.cuda_graph_mode == ninfer::CudaGraphMode::Off &&
+                          from_file.enable_vision &&
                           from_file.vision_residency == ninfer::VisionResidency::Overlay,
                       "a configuration file's options, artifact and false switch were not applied");
 
@@ -84,7 +85,8 @@ int launch_configuration_tests() {
     failures += check(overridden.stop_strings.size() == 2 &&
                           overridden.stop_strings[0].text == "beta",
                       "a repeatable option on the command line must replace the file's list");
-    failures += check(overridden.use_cuda_graph, "--cuda-graph must undo a file's false switch");
+    failures += check(overridden.cuda_graph_mode == ninfer::CudaGraphMode::On,
+                      "--cuda-graph must undo a file's false switch");
     failures += check(overridden.speculative.backend == ninfer::SpeculativeBackend::None &&
                           overridden.speculative.draft_tokens == 0,
                       "--spec none must also take the file's draft settings away");
@@ -389,6 +391,19 @@ int run_tests() {
                                        "--embedding-residency", "disk"});
                       }),
                       "CLI accepted an invalid embedding residency");
+    failures += check(!parse({"ninfer-cli", "model.ninfer", "--prompt", "x"}).kv_host_tier.enabled() &&
+                          parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--kv-host-mib",
+                                 "2048"})
+                                  .kv_host_tier.bytes == (2048ULL << 20) &&
+                          parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--kv-host-mib",
+                                 "auto"})
+                                  .kv_host_tier.automatic,
+                      "CLI did not default the KV host tier off or keep --kv-host-mib");
+    failures += check(rejects([] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                       "--kv-host-mib", "-1"});
+                      }),
+                      "CLI accepted an invalid --kv-host-mib");
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-residency",
                              "host"}).hybrid_experts.tail_skip_rank == 0 &&
                           parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
@@ -415,6 +430,21 @@ int run_tests() {
         failures += check(rejects([&] {
             (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-tail-skip", rank});
         }), "CLI accepted an invalid expert tail skip");
+    }
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x"})
+                                  .hybrid_experts.route_bias == 0.0F &&
+                          parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                 "--expert-route-bias", "0.1"})
+                                  .hybrid_experts.route_bias == 0.1F &&
+                          !parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                  "--expert-route-bias", "0.1"})
+                               .hybrid_experts.route_bias_prompts,
+                      "CLI did not leave the route bias off by default or preserve 0.1 for "
+                      "decode calls only");
+    for (const auto* bias : {"-0.1", "1.5", "nan", "0.1x"}) {
+        failures += check(rejects([&] {
+            (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-route-bias", bias});
+        }), "CLI accepted an invalid expert route bias");
     }
     for (const auto* budget : {"0", "32", "4096"}) {
         const auto disk = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
@@ -672,6 +702,7 @@ int run_tests() {
                                         "--kv-capacity",
                                         "--kv-dtype",
                                         "--kv-headroom-mib",
+                                        "--kv-host-mib",
                                         "--lm-head-draft",
                                         "--lm-head-q4",
                                         "--lm-head-q6",
@@ -776,7 +807,7 @@ int run_tests() {
                       "CLI accepted an unknown log level");
     failures +=
         check(rejects([] {
-                  (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--top-k", "21"});
+                  (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--top-k", "65"});
               }),
               "CLI accepted top_k beyond the executable candidate domain");
     failures += check(rejects([] {
@@ -862,6 +893,20 @@ int run_tests() {
                       }),
                       "an unknown --tensor-attention mode was accepted");
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--devices", "0,1",
+                             "--tensor-parallel", "--expert-placement", "hot"})
+                              .expert_placement == ninfer::ExpertPlacement::Hot,
+                      "--expert-placement did not reach the options");
+    failures += check(rejects([&] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                       "--expert-placement", "hot"});
+                      }),
+                      "--expert-placement hot without --tensor-parallel was accepted");
+    failures += check(rejects([&] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--devices",
+                                       "0,1", "--tensor-parallel", "--expert-placement", "cold"});
+                      }),
+                      "an unknown --expert-placement was accepted");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--devices", "0,1",
                              "--tensor-parallel", "--tensor-parallel-transport", "peer-write"})
                               .tensor_parallel_transport ==
                           ninfer::TensorParallelTransport::PeerWrite,
@@ -904,7 +949,16 @@ int run_tests() {
                       "--invariant-attention did not reach the options");
     failures += check(parse({"ninfer", "model.ninfer", "--prompt", "x", "--spec", "mtp",
                              "--draft-tokens", "3", "--mtp-attention-window", "2048"})
-                              .speculative.mtp_attention_window == 2048,
+                              .speculative.mtp_attention_window == 2048 &&
+                          !parse({"ninfer", "model.ninfer", "--prompt", "x", "--spec", "mtp",
+                                  "--draft-tokens", "3"})
+                               .speculative.mtp_attention_window &&
+                          !parse({"ninfer", "model.ninfer", "--prompt", "x", "--spec", "mtp",
+                                  "--draft-tokens", "3", "--mtp-attention-window", "auto"})
+                               .speculative.mtp_attention_window &&
+                          parse({"ninfer", "model.ninfer", "--prompt", "x", "--spec", "mtp",
+                                 "--draft-tokens", "3", "--mtp-attention-window", "0"})
+                                  .speculative.mtp_attention_window == 0U,
                       "CLI --mtp-attention-window not parsed");
     failures += check(rejects([] {
                           (void)parse({"ninfer", "model.ninfer", "--prompt", "x",

@@ -42,6 +42,7 @@
 #include "models/expert_profile.h"
 #include "models/qwen4_exp/ngram_table.h"
 #include "ninfer/model_enums.h"
+#include "ninfer/ops/sampling.h"
 
 #include <cuda_runtime.h>
 
@@ -62,6 +63,10 @@ struct InsufficientMemory : std::runtime_error {
 };
 
 struct ExecutorOptions {
+    // GGUF NVFP4 routed experts take NVFP4 activations in their matrix products on a device that
+    // runs the 120a code (gguf::moe_matrix_fp4); false keeps q8_1 (--nvfp4-w4a16,
+    // --nvfp4-w4a8-int).
+    bool nvfp4_a4               = true;
     std::uint32_t max_context   = 32768;
     std::uint32_t prefill_chunk = 2048; // prompt tokens per forward()
     // The rows of a prompt call the decoder blocks run (Rows: the last prefill_tail_rows, at least
@@ -92,11 +97,18 @@ struct ExecutorOptions {
     // bus times. CPU threads: 0 for one per physical core.
     std::optional<float> expert_dma_share;
     std::uint32_t expert_cpu_threads = 0;
+    // Host or disk experts: the route bias toward the experts the device holds of decode and
+    // verification calls, with `prompts` also of prompt chunks (HybridExpertOptions::route_bias).
+    float expert_route_bias        = 0.0F;
+    bool expert_route_bias_prompts = false;
     // Disk experts: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads expert_disk{};
     // Drafts with the model's DSpine drafter (Model::dspine(), draft_tokens of them at most). When
     // it taps a decoder block, every prompt row runs every block (no prefill tail).
     bool dspine = false;
+    // --gumbel-sampling: the DSpark draft() may take a sampler, whose Markov chain then draws its
+    // drafts (runtime/contract/draft_sampling.h).
+    bool sampled_drafts = false;
     // The Engram table's rows and how they are read; none runs the model without its Engram (a
     // non-standard mode that degrades the output).
     std::optional<qwen4_exp::NgramTableLayout> engram_table;
@@ -126,6 +138,16 @@ struct ImageRows {
 struct NextPromptCall {
     std::span<const std::int32_t> tokens;
     std::span<const std::uint8_t> image_rows;
+};
+
+// One sequence's prompt tokens in a shared prompt pass (Executor::forward_pieces).
+struct PromptPiece {
+    std::uint32_t sequence = 0;
+    std::span<const std::int32_t> tokens;
+    // The logits of the piece's last token: one column of logits() each, in piece order.
+    bool logits = false;
+    // forward()'s state_at for the piece (0: the piece's end).
+    std::uint32_t state_at = 0;
 };
 
 struct ExecutorMemory {
@@ -212,6 +234,22 @@ public:
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ImageRows> images = {},
                  std::uint32_t state_at = 0, NextPromptCall next = {});
+    // Text prompt tokens of several sequences (distinct, at most prefill_chunk tokens in all) in
+    // one pass, each piece at its sequence's next positions as forward() runs it: the Engram,
+    // mixes, products, routers and experts take every piece's rows in one call, the window
+    // latents, compressed rows, index selection and attention each piece's own sequence. A row's
+    // arithmetic follows the call's width, as in a decode step of several sequences. Leaves one
+    // logit column per piece that wants it, in piece order.
+    void forward_pieces(std::span<const PromptPiece> pieces);
+    // Whether forward_pieces() runs: not with a DSpine drafter, whose taps keep one sequence's
+    // rows.
+    [[nodiscard]] bool shares_prompt_passes() const noexcept;
+    // Whether a prompt call of `tokens` at the sequence's next positions (with its last row's
+    // logits, before the kept state at `state_at`, as in PromptPiece) runs every row through the
+    // decoder blocks: always without a prefill tail, and under one where the tail's rows reach the
+    // call's first row. Only such calls share a pass, whose decoder blocks run every row.
+    [[nodiscard]] bool runs_every_row(std::uint32_t sequence, std::uint32_t tokens, bool logits,
+                                      std::uint32_t state_at) const;
     // Whether the sequence's state at its position is complete. Decode, verify, draft, snapshot()
     // and save_image() of the live state need a complete state; reset(), restore() and
     // load_image() leave one.
@@ -248,9 +286,11 @@ public:
     [[nodiscard]] std::uint32_t dspark_block() const noexcept;
     // The drafter's greedy drafts of the dspark_block() positions after the sequence's next token
     // `anchor` (not yet run), and the confidence of each. The sequence's position and backbone
-    // state do not change.
+    // state do not change. With sampled_drafts and a `sampler` that samples, the chain draws draft
+    // i with it at the key length + i + 1 instead.
     void draft(std::uint32_t sequence, std::int32_t anchor, std::span<std::int32_t> drafts,
-               std::span<float> confidence);
+               std::span<float> confidence, const ops::SamplingConfig* sampler = nullptr,
+               std::int32_t length = 0);
     // DSpine (ExecutorOptions::dspine): for each of `sequences` (distinct, at most 8), the greedy
     // drafts of the `k` (1..draft_tokens) positions after its anchor, the token it reads next,
     // and each draft's probability under the drafter, k a sequence in `drafts` and `confidence`;

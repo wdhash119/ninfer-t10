@@ -814,7 +814,7 @@ std::string format_server_start_json(
         {"log_stats_interval_ms", options.log_stats_interval_ms},
         {"kv_cache", kv_cache_name(engine_options.kv_cache)},
         {"vision", engine_options.enable_vision},
-        {"cuda_graph", engine_options.use_cuda_graph},
+        {"cuda_graph", engine_options.cuda_graph_mode == ninfer::CudaGraphMode::On},
         {"lm_head_q4", engine_options.lm_head_q4},
         {"lm_head_q6", engine_options.lm_head_q6},
         {"embedding_q4", engine_options.embedding_q4},
@@ -849,7 +849,10 @@ std::string format_server_start_json(
         {"speculative_draft_window", engine_options.speculative.draft_tokens},
         {"mtp_policy",
          engine_options.speculative.mtp_policy == MtpDraftPolicy::Adaptive ? "adaptive" : "fixed"},
-        {"mtp_attention_window", engine_options.speculative.mtp_attention_window},
+        {"mtp_attention_window",
+         engine_options.speculative.mtp_attention_window
+             ? Json(*engine_options.speculative.mtp_attention_window)
+             : Json("auto")},
         {"ngram_draft_window", engine_options.speculative.ngram_draft_tokens},
         {"ngram_min_match", engine_options.speculative.ngram_min_match},
         {"ngram_archive_bytes", engine_options.speculative.ngram_archive_bytes},
@@ -879,7 +882,7 @@ std::string format_server_start_json(
              {"thorough_admission_search", cache.thorough_admission_search},
              {"recency_eviction", cache.recency_eviction},
              {"value_aware_demote", cache.value_aware_demote},
-             {"kv_lease_growth", cache.kv_lease_growth},
+             {"kv_lease_growth", cache.kv_lease_growth.value_or(false)},
              {"automatic_long_anchors", cache.automatic_long_anchors},
              {"branch_anchors", cache.branch_anchors},
              {"endpoint_anchors", cache.endpoint_anchors},
@@ -925,6 +928,8 @@ std::string format_server_start_json(
                                                ? Json(*memory.cuda_graph_measured_bytes)
                                                : Json(nullptr)},
              {"kv_payload_bytes", memory.kv_payload_bytes},
+             {"kv_host_tier_bytes", memory.kv_host_tier_bytes},
+             {"kv_host_tier_pages", memory.kv_host_tier_pages},
              {"host_state_capacity_slots", memory.host_state_capacity_slots},
              {"host_state_occupied_slots", memory.host_state_occupied_slots},
              {"host_state_image_bytes", memory.host_state_image_bytes},
@@ -998,6 +1003,7 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
              {"bad_words_rewinds", outcome.bad_words.rewinds},
              {"bad_words_dropped_tokens", outcome.bad_words.dropped_tokens},
              {"bad_words_rewind_seconds", outcome.bad_words.rewind_seconds},
+             {"kv_parks", outcome.kv_parks},
              {"tool_call_count", outcome.tool_calls.size()},
              {"tool_call_parse", tool_call_parse_json(outcome.tool_call_parse)}};
     record["timings_seconds"] = Json{
@@ -1218,6 +1224,7 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                            {"device_main_kv_lease_pages", current.device_main_kv_lease_pages},
                            {"device_backend_kv_pages", current.device_backend_kv_occupied_pages},
                            {"device_backend_kv_lease_pages", current.device_backend_kv_lease_pages},
+                           {"device_kv_tokens", current.device_kv_occupied_tokens},
                            {"host_kv_bytes", current.host_kv_occupied_bytes},
                            {"shared_active_references", current.shared_active_references}}},
         {"actual_transfer_seconds", monotonic_delta(previous.actual_context_transfer_seconds,

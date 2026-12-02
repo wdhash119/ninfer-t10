@@ -3,8 +3,10 @@
 #include "core/device_launch.h"
 #include "core/pdl_arch.cuh"
 #include "ops/common/route_order.cuh"
+#include "ops/common/route_rank.cuh"
 #include "ops/kv_cache/row128_codec.cuh"
 #include "ops/common/silu.h"
+#include "ops/linear/gguf/matrix_activation.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -265,17 +267,26 @@ __device__ __forceinline__ int decode_active_splits(int keys, int splits) {
 // The sums of 16 per-lane values v[k] over the warp, by halving exchanges: afterwards lanes 2j and
 // 2j + 1 both hold the total of key (lane & 16 ? 8 : 0) + (lane & 8 ? 4 : 0) + (lane & 4 ? 2 : 0) +
 // (lane & 2 ? 1 : 0).
-__device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
+// One exchange of key_reduce16: lanes with bit 2 Width send v[i] and keep v[i + Width], the others
+// the reverse, for i < Width.
+template <int Width>
+__device__ __forceinline__ void key_exchange(float (&v)[16], int lane) {
+    const bool upper = (lane & (2 * Width)) != 0;
 #pragma unroll
-    for (int width = 8, offset = 16; width >= 1; width >>= 1, offset >>= 1) {
-        const bool upper = (lane & offset) != 0;
-#pragma unroll
-        for (int i = 0; i < width; ++i) {
-            const float send = upper ? v[i] : v[i + width];
-            const float keep = upper ? v[i + width] : v[i];
-            v[i]             = keep + __shfl_xor_sync(0xFFFFFFFFu, send, offset);
-        }
+    for (int i = 0; i < Width; ++i) {
+        const float send = upper ? v[i] : v[i + Width];
+        const float keep = upper ? v[i + Width] : v[i];
+        v[i]             = keep + __shfl_xor_sync(0xFFFFFFFFu, send, 2 * Width);
     }
+}
+
+// Each width a template argument: as a loop variable, the inner loop's trip count was unknown when
+// the compiler unrolled it, so it stayed a loop over v in local memory.
+__device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
+    key_exchange<8>(v, lane);
+    key_exchange<4>(v, lane);
+    key_exchange<2>(v, lane);
+    key_exchange<1>(v, lane);
     return v[0] + __shfl_xor_sync(0xFFFFFFFFu, v[0], 1);
 }
 
@@ -529,58 +540,111 @@ __global__ void kv_load_kernel(KvLoadArgs a) {
 
 // ---- Routing ------------------------------------------------------------------------------------
 
-// Router logits of a prompt chunk, a tiled FP32 product: block (expert tile, token tile) computes
-// kRouteTileT tokens x kRouteTileE experts over K steps of kRouteTileK staged in shared memory;
-// thread (row group ty, expert tx) keeps kRouteTileT / 8 token sums of one expert.
-constexpr int kRouteTileT = 64, kRouteTileE = 32, kRouteTileK = 32;
+// Router logits of a prompt chunk, a tiled FP32 product. Block (expert tile, token tile) computes
+// kRouteTileT tokens x kRouteTileE experts in rounds of kRouteSplit K tiles of kRouteTileK: each
+// group of 64 threads takes one tile of the round, 4 tokens x 4 experts a thread (tokens tq + 8i,
+// experts eq + 8j), and leaves its tile's sums in shared memory, where every logit takes the
+// round's tiles in K order. The next round's inputs load while a round computes.
+constexpr int kRouteTileT = 32, kRouteTileE = 32, kRouteTileK = 32, kRouteSplit = 4;
+constexpr int kRouteThreads = kRouteSplit * 64;
+constexpr int kRouteLd      = kRouteTileK + 4; // 16-byte rows; eight rows' float4s use all banks
 constexpr int kRouteTokens = 8; // decode: the small kernel below covers up to this many tokens
+// A decode or verification call of up to this many tokens runs the small kernel in groups of
+// kRouteTokens: the tiled kernel's few blocks take a router read each and leave most SMs idle.
+constexpr int kRouteDecodeTokens = 64;
 
-__global__ void route_logits_kernel(const float* __restrict__ x, int hidden, int tokens,
-                                    const float* __restrict__ router, int experts,
-                                    float* __restrict__ logits) {
+__global__ void __launch_bounds__(kRouteThreads)
+    route_logits_kernel(const float* __restrict__ x, int hidden, int tokens,
+                        const float* __restrict__ router, int experts, float* __restrict__ logits) {
     ninfer::pdl::arch_enter_glue();
-    __shared__ float xs[kRouteTileT][kRouteTileK + 1];
-    __shared__ float rs[kRouteTileE][kRouteTileK + 1];
-    const int tx = threadIdx.x & 31, ty = threadIdx.x >> 5; // 8 warps
-    const int e0 = blockIdx.x * kRouteTileE, t0 = blockIdx.y * kRouteTileT;
-    constexpr int kPer = kRouteTileT / 8;
-    // Routing turns on near ties, so each K tile's partial sum enters a compensated total: the
-    // logits keep the accuracy of the decode kernel's lane-split sums.
-    float acc[kPer] = {}, err[kPer] = {};
-    for (int k0 = 0; k0 < hidden; k0 += kRouteTileK) {
-        for (int i = threadIdx.x; i < kRouteTileT * kRouteTileK; i += 256) {
-            const int r = i / kRouteTileK, c = i % kRouteTileK;
-            const int t = t0 + r, kk = k0 + c;
-            xs[r][c] = t < tokens && kk < hidden ? x[std::int64_t(t) * hidden + kk] : 0.0f;
+    static_assert(kRouteTileT == 32 && kRouteTileE == 32 && kRouteTileK == 32,
+                  "8 x 8 threads of 4 x 4 logits a group");
+    constexpr int kRound = kRouteSplit * kRouteTileK;                 // K values a round
+    constexpr int kLoads = kRouteTileT * kRound / 4 / kRouteThreads;  // float4s a thread stages
+    constexpr int kOwn   = kRouteTileT * kRouteTileE / kRouteThreads; // logits a thread totals
+    __shared__ __align__(16) float xs[kRouteSplit][kRouteTileT][kRouteLd];
+    __shared__ __align__(16) float rs[kRouteSplit][kRouteTileE][kRouteLd];
+    float* const sums = &xs[0][0][0]; // [kRouteSplit][kRouteTileT][kRouteLd], once xs is read
+    const int group = int(threadIdx.x) / 64, tq = int(threadIdx.x) % 8, eq = int(threadIdx.x) / 8 % 8;
+    const int t0 = int(blockIdx.y) * kRouteTileT, e0 = int(blockIdx.x) * kRouteTileE;
+    const int tiles = (hidden + kRouteTileK - 1) / kRouteTileK;
+    float4 xr[kLoads], rr[kLoads];
+    const auto fetch = [&](int round) {
+#pragma unroll
+        for (int f = 0; f < kLoads; ++f) {
+            const int i = f * kRouteThreads + int(threadIdx.x), row = i / (kRound / 4);
+            const int k = round * kRound + 4 * (i % (kRound / 4));
+            const int t = t0 + row, e = e0 + row;
+            xr[f] = t < tokens && k < hidden
+                        ? *reinterpret_cast<const float4*>(x + std::int64_t(t) * hidden + k)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            rr[f] = e < experts && k < hidden
+                        ? *reinterpret_cast<const float4*>(router + std::int64_t(e) * hidden + k)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
-        for (int i = threadIdx.x; i < kRouteTileE * kRouteTileK; i += 256) {
-            const int r = i / kRouteTileK, c = i % kRouteTileK;
-            const int e = e0 + r, kk = k0 + c;
-            rs[r][c] = e < experts && kk < hidden ? router[std::int64_t(e) * hidden + kk] : 0.0f;
+    };
+    // Routing turns on near ties, so each K tile's 32-term sum enters a compensated total: the
+    // logits keep the accuracy of the decode kernel's lane-split sums.
+    float acc[kOwn] = {}, err[kOwn] = {};
+    fetch(0);
+    for (int round = 0; round * kRouteSplit < tiles; ++round) {
+#pragma unroll
+        for (int f = 0; f < kLoads; ++f) {
+            const int i = f * kRouteThreads + int(threadIdx.x), row = i / (kRound / 4);
+            const int q = i % (kRound / 4); // float4 of the round: tile q / 8, column 4 (q % 8)
+            *reinterpret_cast<float4*>(&xs[q / 8][row][4 * (q % 8)]) = xr[f];
+            *reinterpret_cast<float4*>(&rs[q / 8][row][4 * (q % 8)]) = rr[f];
         }
         __syncthreads();
-        float part[kPer] = {};
-#pragma unroll 8
-        for (int c = 0; c < kRouteTileK; ++c) {
-            const float w = rs[tx][c];
+        if ((round + 1) * kRouteSplit < tiles) { fetch(round + 1); }
+        float part[4][4] = {};
 #pragma unroll
-            for (int i = 0; i < kPer; ++i) { part[i] = fmaf(xs[ty * kPer + i][c], w, part[i]); }
+        for (int c = 0; c < kRouteTileK; c += 4) {
+            float4 xv[4], wv[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                xv[i] = *reinterpret_cast<const float4*>(&xs[group][tq + 8 * i][c]);
+                wv[i] = *reinterpret_cast<const float4*>(&rs[group][eq + 8 * i][c]);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    part[i][j] = fmaf(xv[i].x, wv[j].x, part[i][j]);
+                    part[i][j] = fmaf(xv[i].y, wv[j].y, part[i][j]);
+                    part[i][j] = fmaf(xv[i].z, wv[j].z, part[i][j]);
+                    part[i][j] = fmaf(xv[i].w, wv[j].w, part[i][j]);
+                }
+            }
         }
+        __syncthreads();
 #pragma unroll
-        for (int i = 0; i < kPer; ++i) {
-            const float y = part[i] - err[i];
-            const float t = acc[i] + y;
-            err[i]        = (t - acc[i]) - y;
-            acc[i]        = t;
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                sums[(group * kRouteTileT + tq + 8 * i) * kRouteLd + eq + 8 * j] = part[i][j];
+            }
+        }
+        __syncthreads();
+        const int live = min(kRouteSplit, tiles - round * kRouteSplit);
+#pragma unroll
+        for (int m = 0; m < kOwn; ++m) {
+            const int o = m * kRouteThreads + int(threadIdx.x);
+            for (int s = 0; s < live; ++s) {
+                const float p = sums[(s * kRouteTileT + o / kRouteTileE) * kRouteLd + o % kRouteTileE];
+                const float y = p - err[m];
+                const float t = acc[m] + y;
+                err[m]        = (t - acc[m]) - y;
+                acc[m]        = t;
+            }
         }
         __syncthreads();
     }
-    const int e = e0 + tx;
-    if (e >= experts) { return; }
 #pragma unroll
-    for (int i = 0; i < kPer; ++i) {
-        const int t = t0 + ty * kPer + i;
-        if (t < tokens) { logits[std::int64_t(t) * experts + e] = acc[i]; }
+    for (int m = 0; m < kOwn; ++m) {
+        const int o = m * kRouteThreads + int(threadIdx.x);
+        const int t = t0 + o / kRouteTileE, e = e0 + o % kRouteTileE;
+        if (t < tokens && e < experts) { logits[std::int64_t(t) * experts + e] = acc[m]; }
     }
 }
 
@@ -621,27 +685,40 @@ __device__ __forceinline__ void router_row(const float* __restrict__ x, int hidd
     }
 }
 
+// Block (e, g) computes expert e's logits of the g-th kRouteTokens tokens, so each token's logits
+// are the ones a call of at most kRouteTokens tokens computes, whatever the call's width.
 __global__ void route_logits_small_kernel(const float* __restrict__ x, int hidden, int tokens,
                                           const float* __restrict__ router, int experts,
                                           float* __restrict__ logits) {
     ninfer::pdl::arch_enter_glue();
-    router_row(x, hidden, tokens, router, experts, blockIdx.x, logits);
+    const int first = int(blockIdx.y) * kRouteTokens;
+    router_row(x + std::int64_t(first) * hidden, hidden, min(tokens - first, kRouteTokens), router,
+               experts, blockIdx.x, logits + std::int64_t(first) * experts);
 }
 
 constexpr int kTopkMaxExperts = 256;
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+// An expert's selection value: its logit, or with a route bias (core/expert_route_bias.h) its
+// sigmoid score plus held.bias when the device holds it.
+__device__ __forceinline__ float route_selection(float logit, int e, const ExpertRouteBias& held) {
+    return held.enabled() ? sigmoid(logit) + expert_route_bonus(held, e) : logit;
+}
+
 // One block per token, one thread per expert: each expert's rank among the logits (larger first,
-// lower id on ties) selects the top_k; their sigmoid scores renormalized over the top_k.
+// lower id on ties; with `held`, among route_selection()) selects the top_k; their sigmoid scores
+// renormalized over the top_k.
 __global__ void route_topk_kernel(const float* __restrict__ logits, int experts, int top_k,
-                                  std::int32_t* __restrict__ ids, float* __restrict__ weights) {
+                                  std::int32_t* __restrict__ ids, float* __restrict__ weights,
+                                  ExpertRouteBias held) {
     ninfer::pdl::arch_enter_glue();
     __shared__ float v[kTopkMaxExperts];
     __shared__ float chosen[8];
     __shared__ int chosen_id[8];
     const int t = blockIdx.x, e = threadIdx.x;
-    if (e < experts) { v[e] = ops::route_order(logits[std::int64_t(t) * experts + e]); }
+    const float logit = e < experts ? ops::route_order(logits[std::int64_t(t) * experts + e]) : 0.0f;
+    if (e < experts) { v[e] = route_selection(logit, e, held); }
     __syncthreads();
     if (e < experts) {
         const float mine = v[e];
@@ -651,7 +728,7 @@ __global__ void route_topk_kernel(const float* __restrict__ logits, int experts,
             rank += (other > mine || (other == mine && j < e)) ? 1 : 0;
         }
         if (rank < top_k) {
-            chosen[rank]    = sigmoid(mine);
+            chosen[rank]    = sigmoid(logit);
             chosen_id[rank] = e;
         }
     }
@@ -664,53 +741,52 @@ __global__ void route_topk_kernel(const float* __restrict__ logits, int experts,
     }
 }
 
-// The rank of `mine`, expert e's logit, among values[0, kTopkMaxExperts) (larger first, lower id on
-// equal values), as route_topk_kernel ranks it: the values past the experts are -inf, which never
-// rank before an expert. Unrolled float4 reads keep a lone block's loads in flight.
-__device__ __forceinline__ int rank_among(const float* values, float mine, int e) {
-    const float4* v4 = reinterpret_cast<const float4*>(values);
-    int rank         = 0;
-#pragma unroll
-    for (int j4 = 0; j4 < kTopkMaxExperts / 4; ++j4) {
-        const float4 o = v4[j4];
-        const int j    = 4 * j4;
-        rank += (o.x > mine) | ((o.x == mine) & (j < e));
-        rank += (o.y > mine) | ((o.y == mine) & (j + 1 < e));
-        rank += (o.z > mine) | ((o.z == mine) & (j + 2 < e));
-        rank += (o.w > mine) | ((o.w == mine) & (j + 3 < e));
-    }
-    return rank;
-}
-
 // Decode routing after the logits, by one block of kTopkMaxExperts threads: each token's top_k as
-// route_topk_kernel picks them, then the pairs grouped by expert as moe_sort_routes lists them
-// (bounds, pairs per expert, active experts ascending). Other blocks wrote the logits: they are
-// read from L2.
+// route_topk_kernel picks them (ranked among each warp's best top_k, ops/common/route_rank.cuh),
+// then the pairs grouped by expert as moe_sort_routes lists them (bounds, pairs per expert, active
+// experts ascending). Other blocks wrote the logits: they are read from L2.
 __device__ void select_routes(const float* logits, int tokens, int experts, int top_k,
                               std::int32_t* __restrict__ ids, float* __restrict__ weights,
                               std::int32_t* __restrict__ bounds, std::int32_t* __restrict__ sorted,
                               std::int32_t* __restrict__ active,
-                              std::int32_t* __restrict__ active_count) {
-    __shared__ __align__(16) float v[kTopkMaxExperts];
+                              std::int32_t* __restrict__ active_count,
+                              const ExpertRouteBias& held) {
+    constexpr int kWarps = kTopkMaxExperts / 32;
+    __shared__ float cand[kRouteTokens][kWarps * 8];
+    __shared__ int cand_id[kRouteTokens][kWarps * 8];
     __shared__ float chosen[kRouteTokens * 8];
     __shared__ int chosen_id[kRouteTokens * 8];
     __shared__ int cursor[kTopkMaxExperts];
-    __shared__ int warp_total[kTopkMaxExperts / 32][2];
+    __shared__ int warp_total[kWarps][2];
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
-    for (int t = 0; t < tokens; ++t) {
-        v[e] = e < experts ? ops::route_order(__ldcg(logits + std::int64_t(t) * experts + e))
-                           : -INFINITY;
-        __syncthreads();
-        if (e < experts) {
-            const float mine = v[e];
-            const int rank   = rank_among(v, mine, e);
+    float logit[kRouteTokens], mine[kRouteTokens];
+    int in_warp[kRouteTokens];
+#pragma unroll
+    for (int t = 0; t < kRouteTokens; ++t) {
+        if (t >= tokens) { break; }
+        logit[t] =
+            e < experts ? ops::route_order(__ldcg(logits + std::int64_t(t) * experts + e)) : 0.0f;
+        mine[t] = e < experts ? route_selection(logit[t], e, held) : -INFINITY;
+        in_warp[t] = ops::warp_route_rank(mine[t]);
+        if (in_warp[t] < top_k) {
+            cand[t][warp * top_k + in_warp[t]]    = mine[t];
+            cand_id[t][warp * top_k + in_warp[t]] = e;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < kRouteTokens; ++t) {
+        if (t >= tokens) { break; }
+        if (e < experts && in_warp[t] < top_k) {
+            const int rank =
+                ops::candidate_route_rank(cand[t], cand_id[t], kWarps * top_k, mine[t], e);
             if (rank < top_k) {
-                chosen[t * top_k + rank]    = sigmoid(mine);
+                chosen[t * top_k + rank]    = sigmoid(logit[t]);
                 chosen_id[t * top_k + rank] = e;
             }
         }
-        __syncthreads();
     }
+    __syncthreads();
     const int pairs = tokens * top_k;
     if (e < pairs) {
         const int base = (e / top_k) * top_k;
@@ -769,9 +845,14 @@ __global__ void route_decode_kernel(const float* __restrict__ x, int hidden, int
                                     std::int32_t* __restrict__ sorted,
                                     std::int32_t* __restrict__ active,
                                     std::int32_t* __restrict__ active_count,
-                                    unsigned* __restrict__ done) {
+                                    unsigned* __restrict__ done, ExpertRouteBias held,
+                                    unsigned long long* __restrict__ clear, int clear_count) {
     ninfer::pdl::arch_enter_glue();
     __shared__ bool last;
+    for (int i = int(blockIdx.x * blockDim.x + threadIdx.x); i < clear_count;
+         i += int(gridDim.x * blockDim.x)) {
+        clear[i] = 0;
+    }
     router_row(x, hidden, tokens, router, experts, blockIdx.x, logits);
     __threadfence();
     __syncthreads();
@@ -780,7 +861,7 @@ __global__ void route_decode_kernel(const float* __restrict__ x, int hidden, int
     if (!last) { return; }
     __threadfence();
     select_routes(logits, tokens, experts, top_k, ids, weights, bounds, sorted, active,
-                  active_count);
+                  active_count, held);
     if (threadIdx.x == 0) { *done = 0; }
 }
 
@@ -808,6 +889,23 @@ __global__ void swiglu_rows_kernel(const float* __restrict__ x, int width,
     }
     if (threadIdx.x == 0) { weights[p] *= ldexpf(1.0f, k); }
 }
+
+// swiglu_rows_kernel's middles of pair p without weights, values i0 .. i0 + 3, for
+// quantize_moe_glu_activation.
+struct SwigluMiddle {
+    const float* __restrict__ x;
+    int width;
+
+    __device__ __forceinline__ float4 operator()(int p, int i0) const {
+        const float* row = x + std::int64_t(p) * 2 * width;
+        const float4 g   = *reinterpret_cast<const float4*>(row + i0);
+        const float4 u   = *reinterpret_cast<const float4*>(row + width + i0);
+        const auto one   = [](float a, float b) {
+            return __bfloat162float(__float2bfloat16(ops::portable_silu(a) * b));
+        };
+        return make_float4(one(g.x, u.x), one(g.y, u.y), one(g.z, u.z), one(g.w, u.w));
+    }
+};
 
 // One block per column.
 __global__ void scale_columns_kernel(__nv_bfloat16* __restrict__ x, int rows,
@@ -888,6 +986,7 @@ __global__ void ffn_combine_kernel(FfnCombineArgs a) {
     const float4 zero      = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     // The norm's weight is loaded before the reduction, whose barriers would hold the load.
     const float4 w_next    = i < q ? ld4(a.next_norm, i) : zero;
+    const float4 w_guess   = i < q && a.guess_x != nullptr ? ld4(a.guess_scale, i) : zero;
     float4 h               = zero;
     if (i < q) {
         h = ld4(a.h + row, i);
@@ -905,6 +1004,9 @@ __global__ void ffn_combine_kernel(FfnCombineArgs a) {
     const float4 nxt = i < q ? mul4(scale4(h, inv), w_next) : zero;
     if (i < q && a.next_out != nullptr) { store_bf16x4(a.next_out + row + 4 * i, nxt); }
     if (a.next_q.qs != nullptr) { store_q8x4(a.next_q, a.hidden, blockIdx.x, i, nxt, i < q); }
+    if (i < q && a.guess_x != nullptr) {
+        reinterpret_cast<float4*>(a.guess_x + row)[i] = mul4(scale4(h, inv), w_guess);
+    }
 }
 
 } // namespace
@@ -1024,36 +1126,51 @@ void kv_load(const KvLoadArgs& args, cudaStream_t stream) {
     check_launch("kv_load");
 }
 
+void route_logits(const float* x, int hidden, int tokens, const float* router, int experts,
+                  float* logits, cudaStream_t stream) {
+    if (tokens > kRouteDecodeTokens || hidden % 4 != 0) {
+        throw std::invalid_argument("flint route_logits: at most 64 tokens over whole float4s");
+    }
+    const dim3 grid(unsigned(experts), unsigned(blocks_for(tokens, kRouteTokens)), 1);
+    ninfer::pdl::launch_arch(grid, kRouteSmallThreads, 0, stream, route_logits_small_kernel, x,
+                             hidden, tokens, router, experts, logits);
+    check_launch("route logits");
+}
+
 void route(const float* x, int hidden, int tokens, const float* router, int experts, int top_k,
-           float* logits, std::int32_t* ids, float* weights, cudaStream_t stream) {
+           float* logits, std::int32_t* ids, float* weights, cudaStream_t stream,
+           const ExpertRouteBias& held, bool decode) {
     if (top_k > 8 || top_k > experts || experts > kTopkMaxExperts || hidden % 4 != 0) {
         throw std::invalid_argument("flint route: at most 8 of 256 experts over whole float4s");
     }
-    if (tokens <= kRouteTokens) {
-        ninfer::pdl::launch_arch(experts, kRouteSmallThreads, 0, stream, route_logits_small_kernel,
-                                 x, hidden, tokens, router, experts, logits);
+    if (tokens <= kRouteTokens || (decode && tokens <= kRouteDecodeTokens)) {
+        const dim3 grid(unsigned(experts), unsigned(blocks_for(tokens, kRouteTokens)), 1);
+        ninfer::pdl::launch_arch(grid, kRouteSmallThreads, 0, stream, route_logits_small_kernel, x,
+                                 hidden, tokens, router, experts, logits);
     } else {
         const dim3 grid(blocks_for(experts, kRouteTileE), blocks_for(tokens, kRouteTileT), 1);
-        ninfer::pdl::launch_arch(grid, 256, 0, stream, route_logits_kernel, x, hidden, tokens,
-                                 router, experts, logits);
+        ninfer::pdl::launch_arch(grid, kRouteThreads, 0, stream, route_logits_kernel, x, hidden,
+                                 tokens, router, experts, logits);
     }
     check_launch("route logits");
     ninfer::pdl::launch_arch(tokens, (experts + 31) / 32 * 32, 0, stream, route_topk_kernel, logits,
-                             experts, top_k, ids, weights);
+                             experts, top_k, ids, weights, held);
     check_launch("route top-k");
 }
 
 void route_select(const float* x, int hidden, int tokens, const float* router, int experts,
                   int top_k, float* logits, std::int32_t* ids, float* weights, std::int32_t* bounds,
                   std::int32_t* sorted, std::int32_t* active, std::int32_t* active_count,
-                  std::uint32_t* done, cudaStream_t stream) {
+                  std::uint32_t* done, cudaStream_t stream, const ExpertRouteBias& held,
+                  unsigned long long* clear) {
     if (tokens > kRouteTokens || top_k > 8 || top_k > experts || experts > kTopkMaxExperts ||
         hidden % 4 != 0) {
         throw std::invalid_argument("flint route_select: at most 8 tokens, 8 of 256 experts");
     }
     ninfer::pdl::launch_arch(experts, kTopkMaxExperts, 0, stream, route_decode_kernel, x, hidden,
                              tokens, router, experts, top_k, logits, ids, weights, bounds, sorted,
-                             active, active_count, done);
+                             active, active_count, done, held, clear,
+                             clear != nullptr ? tokens * hidden : 0);
     check_launch("route_select");
 }
 
@@ -1064,6 +1181,16 @@ void swiglu_rows(const float* x, int pairs, int width, __nv_bfloat16* out, float
     ninfer::pdl::launch_arch(pairs, kGuardThreads, 0, stream, swiglu_rows_kernel, x, width, out,
                              weights);
     check_launch("swiglu_rows");
+}
+
+void swiglu_matrix(const float* x, int pairs, int width, const ops::gguf::MoeMatrixActivation& plan,
+                   const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream) {
+    if (width % 32 != 0 || plan.k != width) {
+        throw std::invalid_argument("flint swiglu_matrix: whole 32-value groups of the plan's K");
+    }
+    if (pairs <= 0) { return; }
+    ops::gguf::quantize_moe_glu_activation(plan, routing, pairs, SwigluMiddle{x, width}, out,
+                                           stream);
 }
 
 void scale_columns(__nv_bfloat16* x, int rows, int columns, float* h, int h_rows, float* scale,
