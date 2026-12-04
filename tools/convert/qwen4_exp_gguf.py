@@ -140,10 +140,10 @@ MTP_HEADER = {
 }
 
 
-def untiled_heads() -> RowMap:
+def untiled_heads(k_heads: int = 16, v_heads: int = GDN_VALUE_HEADS) -> RowMap:
     """Grouped value heads of a [heads, k] matrix (one row per head) stored tiled."""
 
-    permutation = tiled_to_grouped_permutation()
+    permutation = tiled_to_grouped_permutation(k_heads, v_heads)
 
     def select(begin: int, end: int) -> np.ndarray:
         return permutation[np.arange(begin, end, dtype=np.int64)]
@@ -155,6 +155,104 @@ def full_attention(layer: int) -> bool:
     return layer % 4 == 3
 
 
+def _geometry(config: dict | None, experts_override: int | None = None) -> dict:
+    """Resolve Qwen4 / Qwen3.8-Flash-Next geometry from an artifact text config (or Flash-Next 80B
+    defaults when config is None)."""
+
+    if config is None:
+        return {
+            "dense": False,
+            "hidden": HIDDEN,
+            "layers": LAYERS,
+            "vocab": VOCABULARY,
+            "streams": STREAMS,
+            "width": WIDTH,
+            "lowrank": LOWRANK,
+            "q_heads": 24,
+            "kv_heads": 2,
+            "head_dim": HEAD_DIM,
+            "query_rows": QUERY_ROWS,
+            "kv_rows": KV_ROWS,
+            "idx_heads": INDEXER_HEADS,
+            "idx_dim": INDEXER_DIM,
+            "idx_budget": 2048,
+            "gdn_k_heads": 16,
+            "gdn_v_heads": GDN_VALUE_HEADS,
+            "gdn_head_dim": GDN_HEAD_DIM,
+            "gdn_k_dim": GDN_KEY_DIM,
+            "gdn_v_dim": GDN_VALUE_DIM,
+            "gdn_channels": GDN_CHANNELS,
+            "gdn_conv": 4,
+            "intermediate": 0,
+            "experts": EXPERTS if experts_override is None else experts_override,
+            "top_k": 10,
+            "expert_width": EXPERT_WIDTH,
+            "shared_width": SHARED_WIDTH,
+            "layer_types": ["full_attention" if full_attention(i) else "linear_attention"
+                            for i in range(LAYERS)],
+            "ple_layers": (1,),
+            "ngram_size": 3,
+            "heads_per_ngram": 8,
+            "ple_conv": 4,
+            "ngram_width": NGRAM_WIDTH,
+            "gdn_gate_silu": True,
+        }
+    dense = config.get("architectures") == ["Qwen4ForCausalLM"] or not config.get("num_experts")
+    hidden = int(config["hidden_size"])
+    streams = int(config["hc_count"])
+    q_heads = int(config["num_attention_heads"])
+    kv_heads = int(config["num_key_value_heads"])
+    head_dim = int(config["head_dim"])
+    gdn_k_heads = int(config["linear_num_key_heads"])
+    gdn_v_heads = int(config["linear_num_value_heads"])
+    gdn_head_dim = int(config["linear_value_head_dim"])
+    gdn_k_dim = gdn_k_heads * int(config["linear_key_head_dim"])
+    gdn_v_dim = gdn_v_heads * gdn_head_dim
+    ple_layers = tuple(config.get("ple_layers", ()))
+    ngram_size = int(config.get("ngram_size", 3))
+    heads_per_ngram = int(config.get("heads_per_ngram", 8))
+    ple_embed_dim = int(config.get("ple_embed_dim", 0))
+    ngram_heads = (ngram_size - 1) * heads_per_ngram
+    ngram_width = ple_embed_dim // ngram_heads if ple_embed_dim and ngram_heads else 0
+    return {
+        "dense": dense,
+        "hidden": hidden,
+        "layers": int(config["num_hidden_layers"]),
+        "vocab": int(config["vocab_size"]),
+        "streams": streams,
+        "width": streams * hidden,
+        "lowrank": int(config["hc_lowrank"]),
+        "q_heads": q_heads,
+        "kv_heads": kv_heads,
+        "head_dim": head_dim,
+        "query_rows": q_heads * head_dim,
+        "kv_rows": kv_heads * head_dim,
+        "idx_heads": int(config["indexer_n_heads"]),
+        "idx_dim": int(config["indexer_head_dim"]),
+        "idx_budget": int(config["indexer_budget"]),
+        "gdn_k_heads": gdn_k_heads,
+        "gdn_v_heads": gdn_v_heads,
+        "gdn_head_dim": gdn_head_dim,
+        "gdn_k_dim": gdn_k_dim,
+        "gdn_v_dim": gdn_v_dim,
+        "gdn_channels": 2 * gdn_k_dim + gdn_v_dim,
+        "gdn_conv": int(config["linear_conv_kernel_dim"]),
+        "intermediate": int(config.get("intermediate_size", 0)),
+        "experts": 0 if dense else (int(config["num_experts"]) if experts_override is None
+                                    else experts_override),
+        "top_k": 0 if dense else int(config["num_experts_per_tok"]),
+        "expert_width": 0 if dense else int(config["moe_intermediate_size"]),
+        "shared_width": 0 if dense else int(config["shared_expert_intermediate_size"]),
+        "layer_types": list(config["layer_types"]),
+        "ple_layers": ple_layers,
+        "ngram_size": ngram_size,
+        "heads_per_ngram": heads_per_ngram,
+        "ple_conv": int(config.get("ple_conv_kernel_size", 4)),
+        "ngram_width": ngram_width,
+        "gdn_gate_silu": bool(config.get("gdn_gate_silu", True)),
+    }
+
+
 def _hc(prefix: str) -> dict[str, tuple[tuple[int, ...], str]]:
     return {
         prefix + "norm.weight": ((WIDTH,), "direct"),
@@ -164,74 +262,102 @@ def _hc(prefix: str) -> dict[str, tuple[tuple[int, ...], str]]:
 
 
 def expected_tensors(
-    ple_layers: tuple[int, ...] = (1,), experts: int = EXPERTS, routed: bool = True
+    ple_layers: tuple[int, ...] = (1,),
+    experts: int = EXPERTS,
+    routed: bool = True,
+    *,
+    config: dict | None = None,
+    separate_q_gate: bool = False,
 ) -> dict[str, tuple[tuple[int, ...], str]]:
     """Row-major shape and kind of every tensor of the model shard; an expert-pruned release keeps
     `experts` of the 512 (and one router row for each). A skeleton GGUF, whose routed experts are
-    stored elsewhere (an Edge0 release), has none of the three expert banks (`routed` false)."""
+    stored elsewhere (an Edge0 release), has none of the three expert banks (`routed` false). Pass
+    `config` to derive geometry for dense Qwen4 or Qwen4-35B-A3B instead of Flash-Next 80B."""
 
+    g = _geometry(config, None if config is not None else experts)
+    hidden, width, lowrank, streams = g["hidden"], g["width"], g["lowrank"], g["streams"]
+    query_rows, kv_rows, head_dim = g["query_rows"], g["kv_rows"], g["head_dim"]
+    idx_heads, idx_dim = g["idx_heads"], g["idx_dim"]
+    gdn_channels, gdn_v_dim, gdn_v_heads = g["gdn_channels"], g["gdn_v_dim"], g["gdn_v_heads"]
+    gdn_head_dim, gdn_conv = g["gdn_head_dim"], g["gdn_conv"]
+    ple = g["ple_layers"] if config is not None else ple_layers
     out = {
-        "token_embd.weight": ((VOCABULARY, HIDDEN), MATRIX),
-        "output.weight": ((VOCABULARY, HIDDEN), MATRIX),
-        "output_hc_norm.weight": ((WIDTH,), "direct"),
-        "output_hc_down.weight": ((LOWRANK, WIDTH), MATRIX),
-        "output_hc_up.weight": ((WIDTH, LOWRANK), MATRIX),
+        "token_embd.weight": ((g["vocab"], hidden), MATRIX),
+        "output.weight": ((g["vocab"], hidden), MATRIX),
+        "output_hc_norm.weight": ((width,), "direct"),
+        "output_hc_down.weight": ((lowrank, width), MATRIX),
+        "output_hc_up.weight": ((width, lowrank), MATRIX),
     }
-    for layer in range(LAYERS):
+    for layer in range(g["layers"]):
         p = f"blk.{layer}."
         for half in ("attn", "ffn"):
             out |= {
-                p + f"hc_{half}_norm.weight": ((WIDTH,), "direct"),
-                p + f"hc_{half}_down.weight": ((LOWRANK, WIDTH), MATRIX),
-                p + f"hc_{half}_up.weight": ((WIDTH, LOWRANK), MATRIX),
-                p + f"hc_{half}_inject.weight": ((STREAMS, WIDTH), MATRIX),
+                p + f"hc_{half}_norm.weight": ((width,), "direct"),
+                p + f"hc_{half}_down.weight": ((lowrank, width), MATRIX),
+                p + f"hc_{half}_up.weight": ((width, lowrank), MATRIX),
+                p + f"hc_{half}_inject.weight": ((streams, width), MATRIX),
             }
-        out |= {
-            p + "ffn_gate_inp.weight": ((experts, HIDDEN), MATRIX),
-            p + "ffn_gate_inp_shexp.weight": ((HIDDEN,), "direct"),
-            p + "ffn_gate_shexp.weight": ((SHARED_WIDTH, HIDDEN), MATRIX),
-            p + "ffn_up_shexp.weight": ((SHARED_WIDTH, HIDDEN), MATRIX),
-            p + "ffn_down_shexp.weight": ((HIDDEN, SHARED_WIDTH), MATRIX),
-        }
-        if routed:
+        if g["dense"]:
+            inter = g["intermediate"]
             out |= {
-                p + "ffn_gate_exps.weight": ((experts, EXPERT_WIDTH, HIDDEN), MATRIX),
-                p + "ffn_up_exps.weight": ((experts, EXPERT_WIDTH, HIDDEN), MATRIX),
-                p + "ffn_down_exps.weight": ((experts, HIDDEN, EXPERT_WIDTH), MATRIX),
+                p + "ffn_gate.weight": ((inter, hidden), MATRIX),
+                p + "ffn_up.weight": ((inter, hidden), MATRIX),
+                p + "ffn_down.weight": ((hidden, inter), MATRIX),
             }
-        if full_attention(layer):
+        else:
+            n_exp, e_w, s_w = g["experts"], g["expert_width"], g["shared_width"]
             out |= {
-                p + "attn_q.weight": ((2 * QUERY_ROWS, HIDDEN), MATRIX),
-                p + "attn_k.weight": ((KV_ROWS, HIDDEN), MATRIX),
-                p + "attn_v.weight": ((KV_ROWS, HIDDEN), MATRIX),
-                p + "attn_output.weight": ((HIDDEN, QUERY_ROWS), MATRIX),
-                p + "attn_q_norm.weight": ((HEAD_DIM,), "direct"),
-                p + "attn_k_norm.weight": ((HEAD_DIM,), "direct"),
-                p + "indexer.q_proj.weight": ((INDEXER_HEADS * INDEXER_DIM, HIDDEN), MATRIX),
-                p + "indexer.k_proj.weight": ((INDEXER_DIM, HIDDEN), MATRIX),
-                p + "indexer.q_norm.weight": ((INDEXER_DIM,), "direct"),
-                p + "indexer.k_norm.weight": ((INDEXER_DIM,), "direct"),
+                p + "ffn_gate_inp.weight": ((n_exp, hidden), MATRIX),
+                p + "ffn_gate_inp_shexp.weight": ((hidden,), "direct"),
+                p + "ffn_gate_shexp.weight": ((s_w, hidden), MATRIX),
+                p + "ffn_up_shexp.weight": ((s_w, hidden), MATRIX),
+                p + "ffn_down_shexp.weight": ((hidden, s_w), MATRIX),
+            }
+            if routed:
+                out |= {
+                    p + "ffn_gate_exps.weight": ((n_exp, e_w, hidden), MATRIX),
+                    p + "ffn_up_exps.weight": ((n_exp, e_w, hidden), MATRIX),
+                    p + "ffn_down_exps.weight": ((n_exp, hidden, e_w), MATRIX),
+                }
+        if g["layer_types"][layer] == "full_attention":
+            if separate_q_gate:
+                out |= {
+                    p + "attn_q.weight": ((query_rows, hidden), MATRIX),
+                    p + "attn_q_gate.weight": ((query_rows, hidden), MATRIX),
+                }
+            else:
+                out[p + "attn_q.weight"] = ((2 * query_rows, hidden), MATRIX)
+            out |= {
+                p + "attn_k.weight": ((kv_rows, hidden), MATRIX),
+                p + "attn_v.weight": ((kv_rows, hidden), MATRIX),
+                p + "attn_output.weight": ((hidden, query_rows), MATRIX),
+                p + "attn_q_norm.weight": ((head_dim,), "direct"),
+                p + "attn_k_norm.weight": ((head_dim,), "direct"),
+                p + "indexer.q_proj.weight": ((idx_heads * idx_dim, hidden), MATRIX),
+                p + "indexer.k_proj.weight": ((idx_dim, hidden), MATRIX),
+                p + "indexer.q_norm.weight": ((idx_dim,), "direct"),
+                p + "indexer.k_norm.weight": ((idx_dim,), "direct"),
             }
         else:
             out |= {
-                p + "attn_qkv.weight": ((GDN_CHANNELS, HIDDEN), MATRIX),
-                p + "attn_gate.weight": ((GDN_VALUE_DIM, HIDDEN), MATRIX),
-                p + "ssm_out.weight": ((HIDDEN, GDN_VALUE_DIM), MATRIX),
-                p + "ssm_alpha.weight": ((GDN_VALUE_HEADS, HIDDEN), MATRIX),
-                p + "ssm_beta.weight": ((GDN_VALUE_HEADS, HIDDEN), MATRIX),
-                p + "ssm_a": ((GDN_VALUE_HEADS,), "direct"),
-                p + "ssm_dt.bias": ((GDN_VALUE_HEADS,), "direct"),
-                p + "ssm_conv1d.weight": ((GDN_CHANNELS, 4), "direct"),
-                p + "ssm_norm.weight": ((GDN_HEAD_DIM,), "direct"),
+                p + "attn_qkv.weight": ((gdn_channels, hidden), MATRIX),
+                p + "attn_gate.weight": ((gdn_v_dim, hidden), MATRIX),
+                p + "ssm_out.weight": ((hidden, gdn_v_dim), MATRIX),
+                p + "ssm_alpha.weight": ((gdn_v_heads, hidden), MATRIX),
+                p + "ssm_beta.weight": ((gdn_v_heads, hidden), MATRIX),
+                p + "ssm_a": ((gdn_v_heads,), "direct"),
+                p + "ssm_dt.bias": ((gdn_v_heads,), "direct"),
+                p + "ssm_conv1d.weight": ((gdn_channels, gdn_conv), "direct"),
+                p + "ssm_norm.weight": ((gdn_head_dim,), "direct"),
             }
-        if layer in ple_layers:
+        if layer in ple:
             out |= {
-                p + "ple_key.weight": ((WIDTH, HIDDEN), MATRIX),
-                p + "ple_value.weight": ((HIDDEN, HIDDEN), MATRIX),
-                p + "ple_norm_key.weight": ((WIDTH,), "direct"),
-                p + "ple_norm_query.weight": ((WIDTH,), "direct"),
-                p + "ple_norm_conv.weight": ((WIDTH,), "direct"),
-                p + "ple_conv1d.weight": ((WIDTH, 4), "direct"),
+                p + "ple_key.weight": ((width, hidden), MATRIX),
+                p + "ple_value.weight": ((hidden, hidden), MATRIX),
+                p + "ple_norm_key.weight": ((width,), "direct"),
+                p + "ple_norm_query.weight": ((width,), "direct"),
+                p + "ple_norm_conv.weight": ((width,), "direct"),
+                p + "ple_conv1d.weight": ((width, g["ple_conv"]), "direct"),
             }
     return out
 
@@ -291,31 +417,105 @@ def _stored(info, kind: str) -> bool:
     return info.type_id in DIRECT
 
 
+def _has_separate_q_gate(gguf: GGUFFile, layer_types: list[str],
+                         source_layers: tuple[int, ...]) -> bool:
+    for source_layer, kind in zip(source_layers, layer_types):
+        if kind == "full_attention":
+            return f"blk.{source_layer}.attn_q_gate.weight" in gguf.tensors
+    return False
+
+
 def validate(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | None = None,
              routed: bool = True) -> None:
-    """Refuse any GGUF that is not the Flash-Next text model this config describes (without its
-    routed expert banks when `routed` is false)."""
+    """Refuse any GGUF that is not the Qwen4 / Qwen3.8-Flash-Next text model this config describes
+    (without its routed expert banks when `routed` is false)."""
 
-    for key, expected in EXPECTED_HEADER.items():
-        if gguf.kv.get(key) != expected:
-            raise ValueError(f"{gguf.path}: {key} = {gguf.kv.get(key)!r}, expected {expected!r}")
-    if gguf.kv.get("qwen4exp.expert_count") != config["num_experts"]:
-        raise ValueError(
-            f"{gguf.path}: {gguf.kv.get('qwen4exp.expert_count')} experts per layer, the model config "
-            f"{config['num_experts']} (convert an expert-pruned release with its GGUF as --source gguf)"
-        )
-    if gguf.kv.get("qwen4exp.ple.eos_token_id") != config["eos_token_id"]:
-        raise ValueError(f"{gguf.path}: the PLE EOS differs from the model's")
-    indices = tuple(range(LAYERS)) if source_layers is None else source_layers
-    if (not indices or any(not 0 <= i < LAYERS for i in indices)
+    g = _geometry(config)
+    arch = gguf.kv.get("general.architecture")
+    valid_arches = ("qwen4exp", "qwen4") if g["dense"] else ("qwen4exp",)
+    if arch not in valid_arches:
+        raise ValueError(f"{gguf.path}: general.architecture = {arch!r}, expected one of {valid_arches!r}")
+    pfx = arch + "."
+    block_count = gguf.kv.get(pfx + "block_count")
+    if type(block_count) is not int or block_count <= 0:
+        raise ValueError(f"{gguf.path}: {pfx}block_count = {block_count!r}")
+    indices = tuple(range(block_count)) if source_layers is None else source_layers
+    if (not indices or any(not 0 <= i < block_count for i in indices)
             or indices != tuple(range(indices[0], indices[-1] + 1))
-            or config["num_hidden_layers"] != len(indices)
-            or config["ple_layers"] != [i for i, source in enumerate(indices) if source == 1]):
-        raise ValueError("the qwen4exp GGUF recipe implements slices of 48 blocks with PLE on block 1")
+            or config["num_hidden_layers"] != len(indices)):
+        raise ValueError(
+            f"{gguf.path}: layer slice {indices!r} does not fit {block_count} GGUF blocks"
+        )
+    header = {
+        pfx + "embedding_length": g["hidden"],
+        pfx + "attention.head_count": g["q_heads"],
+        pfx + "attention.head_count_kv": g["kv_heads"],
+        pfx + "attention.key_length": g["head_dim"],
+        pfx + "attention.value_length": g["head_dim"],
+        pfx + "ssm.conv_kernel": g["gdn_conv"],
+        pfx + "ssm.state_size": g["gdn_head_dim"],
+        pfx + "ssm.group_count": g["gdn_k_heads"],
+        pfx + "ssm.time_step_rank": g["gdn_v_heads"],
+        pfx + "ssm.inner_size": g["gdn_v_dim"],
+        pfx + "hyper_connection.count": g["streams"],
+        pfx + "hyper_connection.low_rank": g["lowrank"],
+        pfx + "attention.indexer.head_count": g["idx_heads"],
+        pfx + "attention.indexer.key_length": g["idx_dim"],
+        pfx + "attention.indexer.top_k": g["idx_budget"],
+    }
+    if g["dense"]:
+        header[pfx + "feed_forward_length"] = g["intermediate"]
+        exp_count = gguf.kv.get(pfx + "expert_count")
+        if exp_count not in (None, 0):
+            raise ValueError(f"{gguf.path}: dense Qwen4 expects no experts, got {exp_count!r}")
+    else:
+        header |= {
+            pfx + "expert_count": g["experts"],
+            pfx + "expert_used_count": g["top_k"],
+            pfx + "expert_feed_forward_length": g["expert_width"],
+            pfx + "expert_shared_feed_forward_length": g["shared_width"],
+        }
+    for key, expected_val in header.items():
+        if gguf.kv.get(key) != expected_val:
+            raise ValueError(f"{gguf.path}: {key} = {gguf.kv.get(key)!r}, expected {expected_val!r}")
+    out_gate = gguf.kv.get(pfx + "ssm.output_gate")
+    if out_gate is not None:
+        expected_gate = "silu" if g["gdn_gate_silu"] else "sigmoid"
+        if out_gate != expected_gate:
+            raise ValueError(
+                f"{gguf.path}: {pfx}ssm.output_gate = {out_gate!r}, expected {expected_gate!r}"
+            )
+    gguf_ple = list(gguf.kv.get(pfx + "ple.layers") or ())
+    if gguf_ple:
+        for key, expected_val in {
+            pfx + "ple.ngram_size": g["ngram_size"],
+            pfx + "ple.heads_per_ngram": g["heads_per_ngram"],
+            pfx + "ple.conv_kernel": g["ple_conv"],
+            pfx + "embedding_length_per_layer_input": g["ngram_width"],
+        }.items():
+            if gguf.kv.get(key) != expected_val:
+                raise ValueError(f"{gguf.path}: {key} = {gguf.kv.get(key)!r}, expected {expected_val!r}")
+        if gguf.kv.get(pfx + "ple.eos_token_id") != config["eos_token_id"]:
+            raise ValueError(f"{gguf.path}: the PLE EOS differs from the model's")
+        expected_ple = [i for i, source in enumerate(indices) if source in gguf_ple]
+        if list(g["ple_layers"]) != expected_ple:
+            raise ValueError(f"{gguf.path}: PLE layers {list(g['ple_layers'])} != {expected_ple}")
+    elif g["ple_layers"]:
+        raise ValueError(f"{gguf.path}: config declares PLE layers {list(g['ple_layers'])}, GGUF has none")
+    interval = gguf.kv.get(pfx + "full_attention_interval", 4)
     for layer, kind in zip(indices, config["layer_types"], strict=True):
-        if (kind == "full_attention") != full_attention(layer):
-            raise ValueError("the qwen4exp GGUF recipe needs QSA on every fourth block")
-    expected = expected_tensors((1,), config["num_experts"], routed)
+        if (kind == "full_attention") != (layer % interval == interval - 1):
+            raise ValueError(f"{gguf.path}: full_attention_interval={interval} disagrees with layer_types")
+    full_config = dict(config)
+    full_config["num_hidden_layers"] = block_count
+    full_config["layer_types"] = [
+        "full_attention" if i % interval == interval - 1 else "linear_attention"
+        for i in range(block_count)
+    ]
+    full_config["ple_layers"] = gguf_ple
+    sep_q = _has_separate_q_gate(gguf, config["layer_types"], indices)
+    expected = expected_tensors(tuple(gguf_ple), g["experts"], routed,
+                                config=full_config, separate_q_gate=sep_q)
     model = {name for name in gguf.tensors if name != NGRAM_TENSOR}
     if model != set(expected):
         missing = sorted(set(expected) - model)[:5]
@@ -550,27 +750,28 @@ def mtp_sources(gguf: GGUFFile, experts: int, *, norm_source=None) -> dict[str, 
 
 
 def _moe_sources(out: dict, gguf: GGUFFile, g: str, m: str, experts: int,
-                 routed: bool = True) -> None:
-    out[m + "router"] = matrix_source(gguf, g + "ffn_gate_inp.weight", (experts, HIDDEN), rows())
+                 routed: bool = True, *, hidden: int = HIDDEN,
+                 expert_width: int = EXPERT_WIDTH, shared_width: int = SHARED_WIDTH) -> None:
+    out[m + "router"] = matrix_source(gguf, g + "ffn_gate_inp.weight", (experts, hidden), rows())
     out[m + "shared_score"] = (
-        _direct(_words(gguf, g + "ffn_gate_inp_shexp.weight").reshape(1, HIDDEN),
+        _direct(_words(gguf, g + "ffn_gate_inp_shexp.weight").reshape(1, hidden),
                 torch.bfloat16, g + "ffn_gate_inp_shexp.weight"),
         False,
     )
     for expert in range(experts if routed else 0):
         e = m + f"experts/{expert}/"
-        out[e + "gate"] = matrix_source(gguf, g + "ffn_gate_exps.weight", (EXPERT_WIDTH, HIDDEN),
-                                        rows(expert * EXPERT_WIDTH))
-        out[e + "up"] = matrix_source(gguf, g + "ffn_up_exps.weight", (EXPERT_WIDTH, HIDDEN),
-                                      rows(expert * EXPERT_WIDTH))
-        out[e + "down"] = matrix_source(gguf, g + "ffn_down_exps.weight", (HIDDEN, EXPERT_WIDTH),
-                                        rows(expert * HIDDEN))
+        out[e + "gate"] = matrix_source(gguf, g + "ffn_gate_exps.weight", (expert_width, hidden),
+                                        rows(expert * expert_width))
+        out[e + "up"] = matrix_source(gguf, g + "ffn_up_exps.weight", (expert_width, hidden),
+                                      rows(expert * expert_width))
+        out[e + "down"] = matrix_source(gguf, g + "ffn_down_exps.weight", (hidden, expert_width),
+                                        rows(expert * hidden))
     out[m + "shared/gate"] = matrix_source(gguf, g + "ffn_gate_shexp.weight",
-                                           (SHARED_WIDTH, HIDDEN), rows())
-    out[m + "shared/up"] = matrix_source(gguf, g + "ffn_up_shexp.weight", (SHARED_WIDTH, HIDDEN),
+                                           (shared_width, hidden), rows())
+    out[m + "shared/up"] = matrix_source(gguf, g + "ffn_up_shexp.weight", (shared_width, hidden),
                                          rows())
     out[m + "shared/down"] = matrix_source(gguf, g + "ffn_down_shexp.weight",
-                                           (HIDDEN, SHARED_WIDTH), rows())
+                                           (hidden, shared_width), rows())
 
 
 def text_sources(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | None = None,
@@ -579,6 +780,13 @@ def text_sources(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | 
     """Every text parameter's GGUF source; True marks encoded block rows. A skeleton GGUF supplies
     every parameter but the routed experts (`routed` false)."""
 
+    geom = _geometry(config)
+    hidden, width, lowrank, streams = geom["hidden"], geom["width"], geom["lowrank"], geom["streams"]
+    vocab = geom["vocab"]
+    query_rows, kv_rows, head_dim = geom["query_rows"], geom["kv_rows"], geom["head_dim"]
+    idx_heads, idx_dim = geom["idx_heads"], geom["idx_dim"]
+    gdn_k_heads, gdn_v_heads = geom["gdn_k_heads"], geom["gdn_v_heads"]
+    gdn_k_dim, gdn_v_dim, gdn_head_dim = geom["gdn_k_dim"], geom["gdn_v_dim"], geom["gdn_head_dim"]
     out: dict[str, tuple[LogicalSource, bool]] = {}
 
     norm = norm_source or _norm
@@ -592,49 +800,59 @@ def text_sources(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | 
 
     def hc(prefix: str, stored: str, inject: bool):
         direct(prefix + "norm", norm(gguf, stored + "norm.weight", True))
-        out[prefix + "down"] = hc_matrix_source(gguf, stored + "down.weight", (LOWRANK, WIDTH)), True
-        out[prefix + "up"] = hc_matrix_source(gguf, stored + "up.weight", (WIDTH, LOWRANK)), True
+        out[prefix + "down"] = hc_matrix_source(gguf, stored + "down.weight", (lowrank, width)), True
+        out[prefix + "up"] = hc_matrix_source(gguf, stored + "up.weight", (width, lowrank)), True
         if inject:
             out[prefix + "inject"] = (
-                hc_matrix_source(gguf, stored + "inject.weight", (STREAMS, WIDTH)), True
+                hc_matrix_source(gguf, stored + "inject.weight", (streams, width)), True
             )
 
-    matrix("text/token_embedding", "token_embd.weight", (VOCABULARY, HIDDEN))
-    matrix("text/output_head", "output.weight", (VOCABULARY, HIDDEN))
+    matrix("text/token_embedding", "token_embd.weight", (vocab, hidden))
+    matrix("text/output_head", "output.weight", (vocab, hidden))
     hc("text/final_mixer/", "output_hc_", inject=False)
-    indices = range(config["num_hidden_layers"]) if source_layers is None else source_layers
+    indices = tuple(range(config["num_hidden_layers"])) if source_layers is None else tuple(source_layers)
+    sep_q = _has_separate_q_gate(gguf, config["layer_types"], indices)
     for layer, source_layer in enumerate(indices):
         g, p = f"blk.{source_layer}.", f"text/layers/{layer}/"
         hc(p + "attn_hc/", g + "hc_attn_", inject=True)
         hc(p + "mlp_hc/", g + "hc_ffn_", inject=True)
         if config["layer_types"][layer] == "full_attention":
             a = p + "attention/"
-            matrix(a + "query", g + "attn_q.weight", (QUERY_ROWS, HIDDEN), attention_rows(False))
-            matrix(a + "gate", g + "attn_q.weight", (QUERY_ROWS, HIDDEN), attention_rows(True))
-            matrix(a + "key", g + "attn_k.weight", (KV_ROWS, HIDDEN))
-            matrix(a + "value", g + "attn_v.weight", (KV_ROWS, HIDDEN))
-            matrix(a + "output", g + "attn_output.weight", (HIDDEN, QUERY_ROWS))
+            if sep_q:
+                matrix(a + "query", g + "attn_q.weight", (query_rows, hidden))
+                matrix(a + "gate", g + "attn_q_gate.weight", (query_rows, hidden))
+            else:
+                matrix(a + "query", g + "attn_q.weight", (query_rows, hidden),
+                       attention_rows(False, head_dim))
+                matrix(a + "gate", g + "attn_q.weight", (query_rows, hidden),
+                       attention_rows(True, head_dim))
+            matrix(a + "key", g + "attn_k.weight", (kv_rows, hidden))
+            matrix(a + "value", g + "attn_v.weight", (kv_rows, hidden))
+            matrix(a + "output", g + "attn_output.weight", (hidden, query_rows))
             direct(a + "query_norm", norm(gguf, g + "attn_q_norm.weight", True))
             direct(a + "key_norm", norm(gguf, g + "attn_k_norm.weight", True))
             i = p + "indexer/"
-            matrix(i + "query", g + "indexer.q_proj.weight", (INDEXER_HEADS * INDEXER_DIM, HIDDEN))
-            matrix(i + "key", g + "indexer.k_proj.weight", (INDEXER_DIM, HIDDEN))
+            matrix(i + "query", g + "indexer.q_proj.weight", (idx_heads * idx_dim, hidden))
+            matrix(i + "key", g + "indexer.k_proj.weight", (idx_dim, hidden))
             direct(i + "query_norm", norm(gguf, g + "indexer.q_norm.weight", True))
             direct(i + "key_norm", norm(gguf, g + "indexer.k_norm.weight", True))
         else:
             n = p + "gdn/"
             qkv = g + "attn_qkv.weight"
-            matrix(n + "query", qkv, (GDN_KEY_DIM, HIDDEN))
-            matrix(n + "key", qkv, (GDN_KEY_DIM, HIDDEN), rows(GDN_KEY_DIM))
-            matrix(n + "value", qkv, (GDN_VALUE_DIM, HIDDEN), untiled_rows(2 * GDN_KEY_DIM))
-            matrix(n + "z", g + "attn_gate.weight", (GDN_VALUE_DIM, HIDDEN), untiled_rows(0))
+            matrix(n + "query", qkv, (gdn_k_dim, hidden))
+            matrix(n + "key", qkv, (gdn_k_dim, hidden), rows(gdn_k_dim))
+            matrix(n + "value", qkv, (gdn_v_dim, hidden),
+                   untiled_rows(2 * gdn_k_dim, gdn_k_heads, gdn_v_heads, gdn_head_dim))
+            matrix(n + "z", g + "attn_gate.weight", (gdn_v_dim, hidden),
+                   untiled_rows(0, gdn_k_heads, gdn_v_heads, gdn_head_dim))
             # Tiled input columns: an import keeps them and its Use gathers the grouped activation.
-            matrix(n + "output", g + "ssm_out.weight", (HIDDEN, GDN_VALUE_DIM), rows(),
-                   tiled_input_columns())
+            matrix(n + "output", g + "ssm_out.weight", (hidden, gdn_v_dim), rows(),
+                   tiled_input_columns(gdn_k_heads, gdn_v_heads, gdn_head_dim))
             for role, tensor in (("a_projection", "ssm_alpha.weight"),
                                  ("b_projection", "ssm_beta.weight")):
-                matrix(n + role, g + tensor, (GDN_VALUE_HEADS, HIDDEN), untiled_heads())
-            ssm_a = untile(_words(gguf, g + "ssm_a"), 1).astype(np.float64)
+                matrix(n + role, g + tensor, (gdn_v_heads, hidden),
+                       untiled_heads(gdn_k_heads, gdn_v_heads))
+            ssm_a = untile(_words(gguf, g + "ssm_a"), 1, gdn_k_heads, gdn_v_heads).astype(np.float64)
             if not np.all(ssm_a < 0):
                 raise ValueError(f"{g}ssm_a must be strictly negative (-exp(A_log))")
             if config.get("gdn_a_is_log", True):
@@ -642,18 +860,29 @@ def text_sources(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | 
                                             g + "ssm_a"))
             else:
                 direct(n + "decay", _direct(ssm_a.astype(np.float32), torch.float32, g + "ssm_a"))
-            direct(n + "dt_bias", _direct(untile(_words(gguf, g + "ssm_dt.bias"), 1),
+            direct(n + "dt_bias", _direct(untile(_words(gguf, g + "ssm_dt.bias"), 1,
+                                                 gdn_k_heads, gdn_v_heads),
                                           torch.float32, g + "ssm_dt.bias"))
             taps = _words(gguf, g + "ssm_conv1d.weight")
-            channels = np.concatenate([taps[: 2 * GDN_KEY_DIM],
-                                       untile(taps[2 * GDN_KEY_DIM:], GDN_HEAD_DIM)])
+            channels = np.concatenate([taps[: 2 * gdn_k_dim],
+                                       untile(taps[2 * gdn_k_dim:], gdn_head_dim,
+                                              gdn_k_heads, gdn_v_heads)])
             direct(n + "convolution", _direct(channels.T, direct_dtype, g + "ssm_conv1d.weight"))
             direct(n + "norm", norm(gguf, g + "ssm_norm.weight", False))
-        _moe_sources(out, gguf, g, p + "moe/", config["num_experts"], routed)
+        if geom["dense"]:
+            m = p + "mlp/"
+            inter = geom["intermediate"]
+            matrix(m + "gate", g + "ffn_gate.weight", (inter, hidden))
+            matrix(m + "up", g + "ffn_up.weight", (inter, hidden))
+            matrix(m + "down", g + "ffn_down.weight", (hidden, inter))
+        else:
+            _moe_sources(out, gguf, g, p + "moe/", geom["experts"], routed,
+                         hidden=hidden, expert_width=geom["expert_width"],
+                         shared_width=geom["shared_width"])
         if layer in config["ple_layers"]:
             q = p + "ple/"
-            matrix(q + "key", g + "ple_key.weight", (WIDTH, HIDDEN))
-            matrix(q + "value", g + "ple_value.weight", (HIDDEN, HIDDEN))
+            matrix(q + "key", g + "ple_key.weight", (width, hidden))
+            matrix(q + "value", g + "ple_value.weight", (hidden, hidden))
             for role in ("norm_key", "norm_query", "norm_conv"):
                 direct(q + role, norm(gguf, g + f"ple_{role}.weight", True))
             # Each channel's taps stay contiguous, oldest first (the HF conv squeezed).
@@ -707,7 +936,7 @@ def configure_ngram_gguf(model, recipe, table):
     if not isinstance(table, GGUFFile):
         raise ValueError("--source ngram must name the release's n-gram table shard (.gguf)")
     descriptor = model.components["ngram"]["config"]
-    source = ngram_source(table, descriptor["rows"])
+    source = ngram_source(table, descriptor["rows"], descriptor.get("row_width", NGRAM_WIDTH))
     descriptor["format"] = source.read_encoded(0, 1).format
     if descriptor["format"] not in ("gguf_iq4_nl", "gguf_q8_0"):
         raise ValueError("the n-gram GGUF table must contain IQ4_NL or Q8_0 rows")
@@ -720,13 +949,12 @@ def configure_ngram_gguf(model, recipe, table):
 
 
 def qwen3_8_flash_next_gguf(model, recipe, sources, *, preserve=False, compat_bf16=False):
-    """A Qwen3.8-Flash-Next GGUF release (GSQ-RCO's two shards or a llama.cpp split) in its own
-    block formats: the first shard as `--source gguf=SHARD1.gguf` (for the text component) and the
-    n-gram table shard, the release's last, as `--source ngram=SHARD.gguf`, which is always read, since the model records the digest of the
-    table it reads even when the table's rows go into an artifact of their own. The Vision tower
-    comes from the release's BF16 `mmproj` GGUF (`--source vision=mmproj.gguf`) and stays BF16; the
-    MTP block from an MTP GGUF (`--source mtp=mtp-*.gguf`), whose matrices keep their blocks. Every
-    hyper-connection matrix is stored as ggml Q8_0 rows (hc_matrix_source)."""
+    """A Qwen4 / Qwen3.8-Flash-Next GGUF release (GSQ-RCO's two shards or a llama.cpp split) in its
+    own block formats: the first shard as `--source gguf=SHARD1.gguf` (for the text component) and
+    the n-gram table shard (when the model has PLE), as `--source ngram=SHARD.gguf`. The Vision
+    tower comes from the release's BF16 `mmproj` GGUF (`--source vision=mmproj.gguf`) and stays
+    BF16; the MTP block from an MTP GGUF (`--source mtp=mtp-*.gguf`), whose matrices keep their
+    blocks. Every hyper-connection matrix is stored as ggml Q8_0 rows (hc_matrix_source)."""
 
     from .qwen4_exp_ngram import configure_ngram
 
@@ -734,12 +962,13 @@ def qwen3_8_flash_next_gguf(model, recipe, sources, *, preserve=False, compat_bf
         configure_ngram(model, recipe, sources["ngram"])
         return
     config = model.config
-    if config.get("architectures") != ["Qwen4ExpForCausalLM"]:
-        raise ValueError("the qwen4exp GGUF recipe requires a Qwen3.8-Flash-Next model")
+    if config.get("architectures") not in (["Qwen4ExpForCausalLM"], ["Qwen4ForCausalLM"]):
+        raise ValueError("the qwen4exp GGUF recipe requires a Qwen4 or Qwen3.8-Flash-Next model")
     gguf = sources["gguf"]
     if not isinstance(gguf, GGUFFile):
         raise ValueError("--source gguf must name the model's first .gguf shard")
     validate(gguf, config, model.source_layers)
+    dense = config.get("architectures") == ["Qwen4ForCausalLM"] or not config.get("num_experts")
     from . import qwen4_exp_preserve as kept
     formats: dict[str, str] = {}
     found = (kept.text_sources(gguf, model, compat_bf16=compat_bf16) if preserve
@@ -751,7 +980,7 @@ def qwen3_8_flash_next_gguf(model, recipe, sources, *, preserve=False, compat_bf
         from .sources.safetensors import SafetensorsSource
 
         mtp = sources["mtp"]
-        experts = model.components["mtp"]["config"]["num_experts"]
+        experts = model.components["mtp"]["config"].get("num_experts", 0)
         if isinstance(mtp, SafetensorsSource):
             if preserve:
                 raise ValueError("the preservation recipe requires an MTP GGUF; "
@@ -789,13 +1018,19 @@ def qwen3_8_flash_next_gguf(model, recipe, sources, *, preserve=False, compat_bf
             qkv = [n + "query", n + "key", n + "value"]
             recipe.group(qkv + [n + "z"] if formats[n + "z"] == formats[n + "query"] else qkv)
             recipe.group([n + "a_projection", n + "b_projection"])
-        _group_moe(recipe, p + "moe/", config["num_experts"], formats)
+        if dense:
+            _group_same_format(recipe, [p + "mlp/gate", p + "mlp/up"], formats)
+        else:
+            _group_moe(recipe, p + "moe/", config["num_experts"], formats)
         if layer in config["ple_layers"]:
             _group_same_format(recipe, [p + "ple/key", p + "ple/value"], formats)
     if "mtp" in model.components:
         _group_attention(recipe, "mtp/layer/", formats)
-        _group_moe(recipe, "mtp/layer/moe/", model.components["mtp"]["config"]["num_experts"],
-                   formats)
+        if not dense:
+            _group_moe(recipe, "mtp/layer/moe/", model.components["mtp"]["config"]["num_experts"],
+                       formats)
+        else:
+            _group_same_format(recipe, ["mtp/layer/mlp/gate", "mtp/layer/mlp/up"], formats)
 
 
 def qwen3_8_flash_next_gguf_preserve(model, recipe, sources, *, compat_bf16=False):
@@ -895,11 +1130,11 @@ def with_gguf_expert_count(config: dict, path) -> dict:
     return out
 
 
-def ngram_source(gguf: GGUFFile, rows_count: int) -> LogicalSource:
+def ngram_source(gguf: GGUFFile, rows_count: int, row_width: int = NGRAM_WIDTH) -> LogicalSource:
     info = gguf.info(NGRAM_TENSOR)
-    if info.shape != (rows_count, NGRAM_WIDTH) or info.type_id not in GGUF_FORMATS_BY_TYPE:
+    if info.shape != (rows_count, row_width) or info.type_id not in GGUF_FORMATS_BY_TYPE:
         raise ValueError(f"{gguf.path}: {NGRAM_TENSOR} is {info.type_name} {info.shape}")
-    return block_source(gguf, NGRAM_TENSOR, (rows_count, NGRAM_WIDTH), rows())
+    return block_source(gguf, NGRAM_TENSOR, (rows_count, row_width), rows())
 
 
 def table_digest(gguf: GGUFFile) -> str:
@@ -917,6 +1152,7 @@ RECIPES = {
     "qwen3_8_flash_next_gguf": qwen3_8_flash_next_gguf,
     "qwen3_8_flash_next_gguf_preserve": qwen3_8_flash_next_gguf_preserve,
     "qwen3_8_flash_next_gsq_q2": qwen3_8_flash_next_gsq_q2,
+    "qwen4_gguf": qwen3_8_flash_next_gguf,
 }
 
 __all__ = [
