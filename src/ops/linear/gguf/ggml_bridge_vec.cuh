@@ -1838,13 +1838,13 @@ inline constexpr int kUpRows   = kUpWarps * kUpPasses;
 // order, so every row's sums are moe_kernel's. With prepared middles the block then quantizes
 // its 32 middle values of every pair itself (one warp per pair, quantize_vector_kernel's
 // arithmetic), else it stores the middles.
-template <ggml_type type, int T, bool Cooperative = false>
+template <ggml_type type, int T, bool Cooperative = false, int K = kDecodeK>
 __launch_bounds__(kUpWarps * 32, 1) __global__ void moe_decode_up_kernel(MoeDecodeUpArgs p) {
     ninfer::pdl::arch_enter();
     using D                   = Decoder<type>;
     constexpr int kTable      = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int kPerBlock   = D::kBlockElems / 32;
-    constexpr int k           = kDecodeK; // the launch checks p.k
+    constexpr int k           = K; // the launch checks p.k
     constexpr int slices      = k / 32;
     constexpr int kSliceIters = (slices + 31) / 32;
     constexpr bool kT         = transposed<D>::value;
@@ -2018,7 +2018,7 @@ __launch_bounds__(kUpWarps * 32, 1) __global__ void moe_decode_up_kernel(MoeDeco
         for (int o = 16; o > 0; o >>= 1) { qtotal += __shfl_xor_sync(0xFFFFFFFFu, qtotal, o); }
         const int pair  = pairs[j];
         const int g     = blockIdx.x; // the group: 32 rows
-        constexpr int kMiddle = 640, groups = kMiddle / QK8_1;
+        const int kMiddle = p.rows, groups = kMiddle / QK8_1;
         // Transposed: value v of a 16-value half h sits at word 4h + v % 4, byte (v % 16) / 4.
         const int at = p.middle_transposed
                            ? (lane >> 4) * 16 + (lane & 3) * 4 + ((lane >> 2) & 3)
@@ -2034,14 +2034,14 @@ __launch_bounds__(kUpWarps * 32, 1) __global__ void moe_decode_up_kernel(MoeDeco
 // Block (x, y) takes kDecodeRowPasses passes of kVecWarps row pairs of slot y's down rows; every
 // pass and slice is unrolled with unconditional loads as in moe_decode_up, and a warp's two rows
 // share each input load.
-template <ggml_type type, int T>
+template <ggml_type type, int T, int Width = 640>
 __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDecodeDownArgs p) {
     ninfer::pdl::arch_enter();
     using D                 = Decoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int kPerBlock = D::kBlockElems / 32;
     constexpr int kRows     = 2;
-    constexpr int kWidth    = 640;
+    constexpr int kWidth    = Width;
     constexpr int slices    = kWidth / 32;
     constexpr bool kT       = transposed<D>::value;
     __shared__ __align__(16) std::int8_t qs[kDecodeTokens * kWidth];
@@ -2213,14 +2213,14 @@ inline constexpr int kDownWarps = 8;
 inline constexpr int kDownGroup = 4;
 inline constexpr int kDownSlots = kDecodeTokens * 10;
 
-template <ggml_type type, int T>
+template <ggml_type type, int T, int Width = 640>
 __launch_bounds__(kDownWarps * 32) __global__ void moe_decode_down_rows_kernel(MoeDecodeDownArgs p) {
     ninfer::pdl::arch_enter();
     using D                 = Decoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int kPerBlock = D::kBlockElems / 32;
     constexpr int kRows     = 2;
-    constexpr int kWidth    = 640;
+    constexpr int kWidth    = Width;
     constexpr int slices    = kWidth / 32;
     __shared__ MoeDecodeRecord records[kDownSlots];
     __shared__ const std::uint8_t* bases[kDownSlots];
@@ -2325,7 +2325,7 @@ __launch_bounds__(kDownWarps * 32) __global__ void moe_decode_down_rows_kernel(M
     }
 }
 
-template <ggml_type type, int T, bool Cooperative = false>
+template <ggml_type type, int T, bool Cooperative = false, int K = kDecodeK>
 void moe_decode_up_chunk(const MoeDecodeUpArgs& args, cudaStream_t stream) {
     if (args.middle_qs != nullptr && args.rows % kUpRows != 0) {
         throw std::invalid_argument("gguf moe decode: quantized middles need whole groups");
@@ -2334,42 +2334,44 @@ void moe_decode_up_chunk(const MoeDecodeUpArgs& args, cudaStream_t stream) {
     const int columns   = args.slots / args.per_token;
     const std::size_t shared_bytes =
         args.qs != nullptr ? 0
-                           : std::size_t(columns) * kDecodeK +
-                                 std::size_t(columns) * (kDecodeK / QK8_1) * (sizeof(half2) + sizeof(int));
+        : std::size_t(columns) * K +
+              std::size_t(columns) * (K / QK8_1) * (sizeof(half2) + sizeof(int));
     ninfer::pdl::launch_arch(dim3(groups, args.slots, 1), kUpWarps * 32, shared_bytes, stream,
-                             moe_decode_up_kernel<type, T, Cooperative>, args);
+                             moe_decode_up_kernel<type, T, Cooperative, K>, args);
+
     check(cudaGetLastError(), "moe decode up launch");
 }
 
-template <ggml_type type, int T>
+template <ggml_type type, int T, int Width = 640>
 void moe_decode_down_chunk(const MoeDecodeDownArgs& args, cudaStream_t stream) {
     if (T == 1 && args.records != nullptr && args.y == nullptr) {
         if (args.slots > kDownSlots) { throw std::invalid_argument("gguf moe decode: too many slots"); }
         const int per_block = kDownWarps * 2;
         ninfer::pdl::launch_arch((args.rows + per_block - 1) / per_block, kDownWarps * 32, 0,
-                                 stream, moe_decode_down_rows_kernel<type, T>, args);
+                                 stream, moe_decode_down_rows_kernel<type, T, Width>, args);
         check(cudaGetLastError(), "moe decode down launch");
         return;
     }
     const int per_block = 2 * kVecWarps * kDecodeRowPasses;
     const int groups    = (args.rows + per_block - 1) / per_block;
     ninfer::pdl::launch_arch(dim3(groups, args.slots, 1), kVecWarps * 32, 0, stream,
-                             moe_decode_down_kernel<type, T>, args);
+                             moe_decode_down_kernel<type, T, Width>, args);
     check(cudaGetLastError(), "moe decode down launch");
 }
 
 // moe_decode_prep: blocks 0 .. tokens - 1 quantize one token's input each, the last block lists
 // every slot of the first stage's set and zeroes the sum.
-template <bool Transposed>
+template <bool Transposed, int K = kDecodeK>
 __launch_bounds__(256) __global__ void moe_decode_prep_kernel(MoeDecodePrepArgs p) {
     ninfer::pdl::arch_enter();
     __shared__ int column;
     if (int(blockIdx.x) < p.tokens) {
         if (threadIdx.x == 0) { column = blockIdx.x; }
         __syncthreads();
-        constexpr int groups = kDecodeK / QK8_1;
-        decode_quantize<Transposed>(p.m, kDecodeK, &column, 1, kDecodeK,
-                                    p.qs + std::int64_t(blockIdx.x) * kDecodeK,
+    constexpr int groups = K / QK8_1;
+    decode_quantize<Transposed>(p.m, K, &column, 1, K,
+                                p.qs + std::int64_t(blockIdx.x) * K,
+
                                     p.ds + blockIdx.x * groups, p.qsum + blockIdx.x * groups);
         return;
     }
@@ -2395,17 +2397,23 @@ __launch_bounds__(256) __global__ void moe_decode_prep_kernel(MoeDecodePrepArgs 
 template <ggml_type type>
 void moe_decode_up_launch(const MoeDecodeUpArgs& args, int chunk, cudaStream_t stream) {
     using D = vec::Decoder<type>;
-    if (args.k != vec::kDecodeK || args.k % D::kBlockElems != 0 || args.slots <= 0 ||
-        args.slots > 65535) {
+    if ((args.k != vec::kDecodeK && args.k != 2048) || args.k % D::kBlockElems != 0 ||
+        args.slots <= 0 || args.slots > 65535) {
         throw std::invalid_argument("gguf moe decode: unsupported geometry");
     }
     // Eight columns at once spill the unrolled loads out of registers: wider calls take four at
     // a time.
     const auto launch = [&]<bool Cooperative>() {
         switch (chunk) {
-        case 1: return vec::moe_decode_up_chunk<type, 1, Cooperative>(args, stream);
-        case 2: return vec::moe_decode_up_chunk<type, 2, Cooperative>(args, stream);
-        default: return vec::moe_decode_up_chunk<type, 4, Cooperative>(args, stream);
+        case 1:
+            if (args.k == 2048) return vec::moe_decode_up_chunk<type, 1, Cooperative, 2048>(args, stream);
+            return vec::moe_decode_up_chunk<type, 1, Cooperative, 2560>(args, stream);
+        case 2:
+            if (args.k == 2048) return vec::moe_decode_up_chunk<type, 2, Cooperative, 2048>(args, stream);
+            return vec::moe_decode_up_chunk<type, 2, Cooperative, 2560>(args, stream);
+        default:
+            if (args.k == 2048) return vec::moe_decode_up_chunk<type, 4, Cooperative, 2048>(args, stream);
+            return vec::moe_decode_up_chunk<type, 4, Cooperative, 2560>(args, stream);
         }
     };
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
@@ -2419,26 +2427,41 @@ void moe_decode_up_launch(const MoeDecodeUpArgs& args, int chunk, cudaStream_t s
 template <ggml_type type>
 void moe_decode_down_launch(const MoeDecodeDownArgs& args, int chunk, cudaStream_t stream) {
     using D = vec::Decoder<type>;
-    if (640 % D::kBlockElems != 0 || args.slots <= 0 || args.slots > 65535) {
+    if ((args.k != 640 && args.k != 512) || args.k % D::kBlockElems != 0 || args.slots <= 0 ||
+        args.slots > 65535) {
         throw std::invalid_argument("gguf moe decode: unsupported geometry");
     }
     switch (chunk) {
-    case 1: return vec::moe_decode_down_chunk<type, 1>(args, stream);
-    case 2: return vec::moe_decode_down_chunk<type, 2>(args, stream);
-    case 4: return vec::moe_decode_down_chunk<type, 4>(args, stream);
-    default: return vec::moe_decode_down_chunk<type, 8>(args, stream);
+    case 1:
+        if (args.k == 512) return vec::moe_decode_down_chunk<type, 1, 512>(args, stream);
+        return vec::moe_decode_down_chunk<type, 1, 640>(args, stream);
+    case 2:
+        if (args.k == 512) return vec::moe_decode_down_chunk<type, 2, 512>(args, stream);
+        return vec::moe_decode_down_chunk<type, 2, 640>(args, stream);
+    case 4:
+        if (args.k == 512) return vec::moe_decode_down_chunk<type, 4, 512>(args, stream);
+        return vec::moe_decode_down_chunk<type, 4, 640>(args, stream);
+    default:
+        if (args.k == 512) return vec::moe_decode_down_chunk<type, 8, 512>(args, stream);
+        return vec::moe_decode_down_chunk<type, 8, 640>(args, stream);
     }
 }
 
 template <ggml_type type>
 void moe_decode_prep_launch(const MoeDecodePrepArgs& args, cudaStream_t stream) {
     if (args.tokens <= 0 || args.tokens > vec::kDecodeTokens || args.slots <= 0 ||
-        args.records == nullptr || args.qs == nullptr) {
+        (args.k != 2560 && args.k != 2048) || args.records == nullptr || args.qs == nullptr) {
         throw std::invalid_argument("gguf moe decode: invalid preparation");
     }
-    ninfer::pdl::launch_arch(
-        args.tokens + 1, 256, 0, stream,
-        vec::moe_decode_prep_kernel<vec::transposed<vec::Decoder<type>>::value>, args);
+    if (args.k == 2048) {
+        ninfer::pdl::launch_arch(
+            args.tokens + 1, 256, 0, stream,
+            vec::moe_decode_prep_kernel<vec::transposed<vec::Decoder<type>>::value, 2048>, args);
+    } else {
+        ninfer::pdl::launch_arch(
+            args.tokens + 1, 256, 0, stream,
+            vec::moe_decode_prep_kernel<vec::transposed<vec::Decoder<type>>::value, 2560>, args);
+    }
     check(cudaGetLastError(), "moe decode prep launch");
 }
 

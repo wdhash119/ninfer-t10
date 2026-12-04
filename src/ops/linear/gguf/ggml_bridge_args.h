@@ -65,6 +65,7 @@ struct MoeDecodePrepArgs {
     int* qsum                = nullptr;
     unsigned long long* zero = nullptr; // zeroed when given
     int zero_count           = 0;
+    int k                    = 2560; // Flash-Next or Qwen4-35B-A3B (2048)
 };
 struct MoeDecodeUpArgs {
     const __nv_bfloat16* m = nullptr; // BF16 [tokens][k]
@@ -95,7 +96,7 @@ struct MoeDecodeUpArgs {
     int record_source              = 1;
 };
 struct MoeDecodeDownArgs {
-    int rows = 2560; // the down projection's outputs; its k is 640
+    int rows = 2560, k = 640; // outputs and expert width; A3B uses 2048 and 512
     // A slot is served from table_a when ids_a[slot] >= 0, else from table_b when ids_b[slot] >= 0.
     const std::int32_t* ids_a = nullptr; // null: all expert 0
     const std::int32_t* ids_b = nullptr;

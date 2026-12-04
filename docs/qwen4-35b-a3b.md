@@ -139,21 +139,23 @@ in pinned host memory with a device cache (`--expert-residency host`) or in the 
 drafting (`--spec mtp`), pipeline stages (`--devices`) and tensor parallelism (`--tensor-parallel`:
 Gated DeltaNet key heads, sparse-attention KV heads and routed experts), every Flash-Next
 `--kv-dtype`, one to 64 concurrent requests and the context cache. Disk residency and tensor
-parallelism need the `qwen3_8_flash_next_q8` artifact ([Converting](#converting)).
+parallelism run GGUF block banks: both `qwen3_8_flash_next_q8` and the converted GGUF satisfy that
+requirement ([Converting](#converting)).
 
 What differs at hidden 2048:
 
-- The GGUF experts' decode form (the few-launch path Flash-Next takes up to eight tokens) is
-  implemented for hidden 2560 only; Qwen4-35B-A3B's GGUF experts decode through the staged
-  kernels. The native experts of `qwen3_8_flash_next` have kernels of their own geometry.
+- The GGUF experts' few-launch decode form has compile-time geometry for both hidden 2560/width
+  640 and hidden 2048/width 512. Up to eight tokens take it; larger verification calls use the
+  staged kernels. The native experts of `qwen3_8_flash_next` have kernels of their own geometry.
 - A KV head of the sparse attention serves eight query heads. Prompt calls of more than eight
   tokens attend on tensor cores where that measured faster than the SIMT kernel
   ([measurements](#prompt-attention-on-tensor-cores)).
 - The released `mmproj-F16.gguf` converts as the model's own 1152-wide, 27-layer Vision tower.
   Enable it with `--vision`; text-only serving leaves it disabled.
-- On four Tesla T10 cards, the converted GGUF runs as four pipeline stages (not TP), with device
-  experts, disk n-gram rows, INT8 KV, MTP and `--prefill-cublas`. A 2026-12-04 smoke test produced
-  104 tokens at 54.4 decode tok/s with 43/134 MTP drafts accepted.
+- On four Tesla T10 cards, TP uses every card on every layer and substantially outperforms four
+  pipeline stages for one stream. With device experts, disk n-gram rows, INT8 KV and prompt
+  partials, `--prefill-cublas` and seven MTP drafts, the same real-weight request improved from
+  54.4 to 87.6 decode tok/s. See the [T10 Qwen4 measurements](performance/tesla-t10-qwen4-2026-12-04.md).
 
 ## Checks on a synthetic checkpoint
 
