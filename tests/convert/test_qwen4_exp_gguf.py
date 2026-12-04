@@ -5,9 +5,9 @@ import hashlib
 import json
 from pathlib import Path
 
-import numpy as np
-import pytest
-import torch
+import numpy as np  # type: ignore[reportMissingImports]
+import pytest  # type: ignore[reportMissingImports]
+import torch  # type: ignore[reportMissingImports]
 
 from tools.convert import gguf_blocks, qwen4_exp, qwen4_exp_gguf
 from tools.convert.sources.gguf import TYPE_BF16, GGUFFile, write_gguf
@@ -53,6 +53,7 @@ def test_expert_bank_rows_are_addressed_matrix_major(tmp_path):
     with GGUFFile(path) as gguf:
         assert gguf.info("bank").shape == (experts, rows, columns)
         source = gguf_blocks.block_source(gguf, "bank", (rows, columns), qwen4_exp_gguf.rows(2 * rows))
+        assert source.read_encoded is not None
         encoded = source.read_encoded(0, rows)
         assert encoded.format == "gguf_q2_0"
         assert torch.equal(encoded.codes, torch.from_numpy(blocks.reshape(experts * rows, -1)[2 * rows:]))
@@ -205,6 +206,7 @@ def test_eh_proj_splits_into_its_two_projections_between_blocks(tmp_path):
         first, encoded = qwen4_exp_gguf.column_source(gguf, "eh", 0, 64)
         second, _ = qwen4_exp_gguf.column_source(gguf, "eh", 64, 128)
         assert encoded and first.shape == (3, 64)
+        assert first.read_encoded is not None and second.read_encoded is not None
         assert torch.equal(first.read_encoded(1, 3).codes,
                            torch.from_numpy(blocks.reshape(rows, -1)[1:3, :68]))
         assert torch.equal(second.read_encoded(0, 3).codes,
@@ -274,6 +276,7 @@ def test_hyper_connection_matrices_become_ggml_q8_0_rows(tmp_path):
     represented = (words.astype(np.uint32) << 16).view(np.float32)
     with GGUFFile(path) as gguf:
         quantized = qwen4_exp_gguf.hc_matrix_source(gguf, "bf16", (rows, columns))
+        assert quantized.read_encoded is not None
         encoded = quantized.read_encoded(1, 4)
         assert encoded.format == "gguf_q8_0"
         assert encoded.codes.numpy().tobytes() == b"".join(
@@ -281,6 +284,7 @@ def test_hyper_connection_matrices_become_ggml_q8_0_rows(tmp_path):
         assert torch.equal(quantized.rows(1, 4),
                            torch.from_numpy(gguf_blocks.dequantize_q8_0(encoded.codes.numpy())))
         kept = qwen4_exp_gguf.hc_matrix_source(gguf, "q8", (rows, columns))
+        assert kept.read_encoded is not None
         assert torch.equal(kept.read_encoded(0, rows).codes,
                            torch.from_numpy(blocks.reshape(rows, -1)))
 
@@ -300,3 +304,80 @@ def test_bf16_ssm_out_rows_take_the_grouped_column_order(tmp_path):
         grouped = source.rows(0, 3).view(torch.int16).numpy().view(np.uint16)
     assert not encoded and source.read_encoded is None
     assert np.array_equal(grouped[:, gguf_blocks.tiled_input_columns()], words)
+
+
+def test_released_qwen4_merged_tensors_keep_row_views(tmp_path):
+    # The released Unsloth Qwen4 GGUF concatenates matrices that consume the same input. NInfer
+    # keeps its logical parameters separate, but an encoded view must retain the exact ggml blocks.
+    expected = {
+        "blk.0.attn_qkv.weight": ((6, 96), "matrix"),
+        "blk.0.attn_gate.weight": ((2, 96), "matrix"),
+        "blk.0.ssm_beta.weight": ((2, 96), "matrix"),
+        "blk.0.ssm_alpha.weight": ((2, 96), "matrix"),
+        "blk.0.hc_attn_down.weight": ((5, 96), "matrix"),
+        "blk.0.hc_attn_inject.weight": ((3, 96), "matrix"),
+    }
+    available = {
+        "blk.0.attn_qkv_gate.weight": None,
+        "blk.0.ssm_beta_alpha.weight": None,
+        "blk.0.hc_attn_down_inject.weight": None,
+    }
+    merged = qwen4_exp_gguf._merged_expected_tensors(expected, available)
+    assert merged["blk.0.attn_qkv_gate.weight"] == ((8, 96), "matrix")
+    assert merged["blk.0.ssm_beta_alpha.weight"] == ((4, 96), "matrix")
+    assert merged["blk.0.hc_attn_down_inject.weight"] == ((8, 96), "matrix")
+
+    blocks = _q8_0_blocks(np.random.default_rng(12), 8, 96)
+    path = tmp_path / "merged.gguf"
+    write_gguf(path, {"general.architecture": "qwen4exp"},
+               [("blk.0.hc_attn_down_inject.weight", (8, 96), TYPE_Q8_0, blocks.tobytes())])
+    with GGUFFile(path) as gguf:
+        down = qwen4_exp_gguf.hc_matrix_source(
+            gguf, "blk.0.hc_attn_down_inject.weight", (5, 96))
+        inject = qwen4_exp_gguf.hc_matrix_source(
+            gguf, "blk.0.hc_attn_down_inject.weight", (3, 96), qwen4_exp_gguf.rows(5))
+        assert down.read_encoded is not None and inject.read_encoded is not None
+        assert torch.equal(down.read_encoded(0, 5).codes,
+                           torch.from_numpy(blocks[:5].reshape(5, -1)))
+        assert torch.equal(inject.read_encoded(0, 3).codes,
+                           torch.from_numpy(blocks[5:].reshape(3, -1)))
+
+
+def test_qwen4_mtp_uses_the_text_models_geometry():
+    config = {
+        "architectures": ["Qwen4MoeForCausalLM"],
+        "num_hidden_layers": 40,
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "hidden_size": 2048,
+        "vocab_size": 248320,
+        "hc_count": 4,
+        "hc_lowrank": 256,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+        "indexer_n_heads": 4,
+        "indexer_head_dim": 128,
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4,
+        "intermediate_size": 512,
+        "layer_types": ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(40)],
+        "ple_layers": [1],
+    }
+    tensors = qwen4_exp_gguf.expected_mtp_tensors(256, config)
+    assert "blk.40.nextn.eh_proj.weight" in tensors
+    assert "blk.48.nextn.eh_proj.weight" not in tensors
+    assert tensors["blk.40.nextn.eh_proj.weight"] == ((2048, 4096), "matrix")
+    assert tensors["blk.40.attn_q.weight"] == ((8192, 2048), "matrix")
+    assert tensors["blk.40.ffn_gate_exps.weight"] == ((256, 512, 2048), "matrix")
+    header = qwen4_exp_gguf._mtp_header(config, 256)
+    assert header["qwen4exp.block_count"] == 41
+    assert header["qwen4exp.embedding_length"] == 2048
+    assert header["qwen4exp.attention.head_count"] == 16

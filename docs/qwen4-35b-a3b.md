@@ -7,7 +7,9 @@ expert in every block and an MTP block, at hidden 2048 instead of 2560. It uses 
 executor, Engine core, frontend, n-gram table, context cache, expert placements, CPU share, MTP
 drafting, pipeline stages and tensor parallelism.
 
-No Qwen4-35B-A3B checkpoint is public (checked 2026-12-03). transformers implements the family as
+Qwen4-35B-A3B was released on 2026-12-04; the release and its Unsloth GGUF are supported. The
+following paragraphs retain the pre-release provenance of the geometry. transformers implements
+the family as
 Qwen4 MoE since its pull request 51678 (merged 2026-12-03; `Qwen4MoeConfig`,
 `Qwen4MoeForConditionalGeneration`, model types `qwen4_moe` and `qwen4_moe_text`): Flash-Next's
 mathematics under these names, with PLE optional. The FP64 reference matches it
@@ -34,7 +36,8 @@ only if the 105 GB include the table. The synthetic checkpoint below takes Flash
 converter reads the release's from its config. Until a release exists, the code is checked on a
 synthetic checkpoint of that geometry ([checks](#checks-on-a-synthetic-checkpoint)); a release whose
 config or tensor names differ needs the converter and the config parser adjusted, and its weights
-need the checks below.
+need the checks below. The released config and GGUF confirmed these values, including the 10
+million-base-row n-gram table and the 1152-wide Vision tower.
 
 The internal checkpoint's tokenizer at its root has no Jinja chat template: a remote-code
 `Qwen4Tokenizer` over a tiktoken vocabulary renders the messages in Python. It reads
@@ -86,7 +89,7 @@ text config; `src/models/qwen4_exp/config.cpp` checks it. A MoE text config at h
 
 ## Converting
 
-Two recipes read the safetensors checkpoint. Both write the attention, Gated DeltaNet and
+Two recipes read the safetensors checkpoint; the GGUF recipe below imports the released quant. Both write the attention, Gated DeltaNet and
 embedding Q8, the head Q6 and the n-gram table as FP8 rows; they differ in the experts:
 
 | Recipe | Routed and shared experts | Routed experts of the 40 layers | Placements |
@@ -108,8 +111,25 @@ python3.11 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_
 
 `--components text` writes the model without its table, and `--components ngram` the table
 artifact, as for Flash-Next. A model without PLE converts with `--components text,mtp` and has no
-table. No GGUF of the model exists; `tools/convert/qwen4_exp_gguf.py` reads
-Flash-Next's GGUF metadata only.
+table.
+
+The released Unsloth split GGUF imports without re-quantising its routed experts. Its text GGUF
+also carries a duplicate trailing MTP block; the text component excludes it and the standalone
+MTP GGUF supplies the `mtp` component. The converter accepts its fused QKV/gate, beta/alpha and
+HC down/inject tensors. It encodes the BF16 shared experts as GGUF Q8_0 and stores the 32-row GDN
+beta/alpha projections as BF16, because the MMQ prompt kernel requires a multiple of 128 rows.
+Keep the official model's config and tokenizer resources (including `tokenizer-compat`) in
+`models/Qwen4-35B-A3B`:
+
+```bash
+python3.11 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_next_gguf \
+  --components text,ngram,vision,mtp \
+  --source gguf=models/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
+  --source ngram=models/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf \
+  --source vision=models/mmproj-F16.gguf \
+  --source mtp=models/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+  --device cpu --rows-per-chunk 65536 --out models/qwen4-35b-a3b-ud-q8_k_xl.ninfer
+```
 
 ## Running
 
@@ -129,8 +149,11 @@ What differs at hidden 2048:
 - A KV head of the sparse attention serves eight query heads. Prompt calls of more than eight
   tokens attend on tensor cores where that measured faster than the SIMT kernel
   ([measurements](#prompt-attention-on-tensor-cores)).
-- The Vision tower is not known; `--components vision` from Flash-Next's mmproj does not fit a
-  2048-wide model.
+- The released `mmproj-F16.gguf` converts as the model's own 1152-wide, 27-layer Vision tower.
+  Enable it with `--vision`; text-only serving leaves it disabled.
+- On four Tesla T10 cards, the converted GGUF runs as four pipeline stages (not TP), with device
+  experts, disk n-gram rows, INT8 KV, MTP and `--prefill-cublas`. A 2026-12-04 smoke test produced
+  104 tokens at 54.4 decode tok/s with 43/134 MTP drafts accepted.
 
 ## Checks on a synthetic checkpoint
 
