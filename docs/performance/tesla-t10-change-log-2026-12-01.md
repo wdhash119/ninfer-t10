@@ -162,14 +162,15 @@
 ## 6. 现场状态
 
 ```
-HEAD              f5c095fc（合入 upstream 6a5a4feb）+ 未提交的两片 prefill 改动
+HEAD              e3a6947（两片 prefill 已提交；其父 f5c095fc 合入 upstream 6a5a4feb）
 线上              用户已停服务供 A/B；测试用 18080，结束后无 listener、四卡显存均为 0
-服务端            build/apps/ninfer-serve  2026-12-02.2-63-gf5c095fc-dirty（nvcc 13.4.92 / sm_75）
+服务端            build/apps/ninfer-serve  2026-12-02.2-63-gf5c095fc-dirty（nvcc 13.4.92 / sm_75；
+                  测的是未提交的两片代码，即现 HEAD e3a6947 的内容）
 权重              qwen3.8-27b-coder390-q4lynnstyle-q8mtp.ninfer
 启动脚本          /public/llm/ninfer-qwen3.8-27b-tuned.sh   [start|stop|status|restart]
 已验证据          NINFER_TP_PROMPT_PIECES=1；Turing 默认两片；8K/64K NIAH 答案逐字一致；
                   C2 8K 最终无实验变量对照 1,700.9 tok/s；runtime_mechanisms_test 通过
-回退              git diff 中 text.cpp 的 maximum_pieces 由 2 改回 kPieces
+回退              git revert e3a6947（或把 text.cpp 的 maximum_pieces 由 2 改回 kPieces）
 历史档位          .bak-20261127-pre-c4（C2）→ .bak-20261128-pre-c8（C4）
                   → .bak-20261129-pre-int8partials（C8）→ tuned（pieces）→ 现两片
 ```
