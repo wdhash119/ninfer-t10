@@ -2,7 +2,6 @@
 
 #include "artifact/binder.h"
 #include "artifact/reader.h"
-#include "artifact/views.h"
 #include "core/qtype.h"
 #include "core/tensor_split.h"
 #include "models/expert_parallel.h"
@@ -480,7 +479,7 @@ bool one_object(const artifact::Reader& reader, const std::string& a, const std:
 // expert's projections views into it. Fills every expert's gate, up and down.
 void bind_expert_shares(Bindings& b, const TextConfig& c, const std::string& m,
                         const std::string& input, std::span<const std::uint64_t> ends,
-                        MoeWeights& out) {
+                        MoeWeights& out, std::size_t rank_offset = 0) {
     const std::uint64_t h = c.hidden_size, w = c.moe_intermediate_size;
     out.gate.resize(c.num_experts);
     out.up.resize(c.num_experts);
@@ -503,18 +502,18 @@ void bind_expert_shares(Bindings& b, const TextConfig& c, const std::string& m,
             downs.push_back({x + "down", {h, w}, {x + "product"}});
         }
         if (joint) {
-            const auto ids = b.joint_piece(gate_up, rank);
+            const auto ids = b.joint_piece(gate_up, rank_offset + rank);
             for (std::size_t i = 0; i < ids.size() / 2; ++i) {
                 out.gate[ends[rank] + i] = ids[2 * i];
                 out.up[ends[rank] + i]   = ids[2 * i + 1];
             }
         } else {
-            const auto gate_ids = b.joint_piece(gates, rank);
-            const auto up_ids   = b.joint_piece(ups, rank);
+            const auto gate_ids = b.joint_piece(gates, rank_offset + rank);
+            const auto up_ids   = b.joint_piece(ups, rank_offset + rank);
             std::copy(gate_ids.begin(), gate_ids.end(), out.gate.begin() + ends[rank]);
             std::copy(up_ids.begin(), up_ids.end(), out.up.begin() + ends[rank]);
         }
-        const auto down_ids = b.joint_piece(downs, rank);
+        const auto down_ids = b.joint_piece(downs, rank_offset + rank);
         std::copy(down_ids.begin(), down_ids.end(), out.down.begin() + ends[rank]);
     }
 }
@@ -649,7 +648,8 @@ void bind_latent_experts(Bindings& b, const TextConfig& c, const std::string& p,
 // `split` divides the routed experts over the ranks (expert parallelism; device residency only),
 // a latent MoE's by whole groups (latent_group_ends).
 MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
-                    ExpertResidency residency, std::span<const double> split = {}) {
+                    ExpertResidency residency, std::span<const double> split = {},
+                    std::size_t rank_offset = 0) {
     const std::uint64_t h = c.hidden_size, w = c.moe_intermediate_size;
     const std::string m = p + "moe/", input = p + "ffn_input";
     MoeWeights out;
@@ -684,7 +684,7 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
         expert_input = m + "latent/input";
     }
     if (!split.empty() && !c.latent_moe) {
-        bind_expert_shares(b, c, m, input, expert_ends(c.num_experts, split), out);
+        bind_expert_shares(b, c, m, input, expert_ends(c.num_experts, split), out, rank_offset);
     }
     for (std::uint32_t e = 0; e < c.num_experts && split.empty(); ++e) {
         const std::string x = m + "experts/" + std::to_string(e) + "/";
@@ -998,18 +998,40 @@ PleWeights bind_ple(Bindings& b, const TextConfig& c, const std::string& p) {
 }
 
 MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
-                    ExpertResidency residency, std::span<const double> split) {
+                    ExpertResidency residency, std::span<const double> split,
+                    std::size_t rank = 0) {
     const std::uint64_t h = c.hidden_size, width = std::uint64_t(c.hc_count) * h;
     MtpWeights out;
-    out.embedding_norm  = b.direct("mtp/embedding_norm", {h}, scalar_format(c));
-    out.hidden_norm     = b.direct("mtp/hidden_norm", {width}, scalar_format(c));
-    out.fc_embedding    = b.parameter("mtp/fc_embedding", {h, h}, {"mtp/embedding_normalized"});
-    out.fc_hidden       = b.parameter("mtp/fc_hidden", {h, h}, {"mtp/hidden_normalized"});
+    const auto direct = [&](const std::string& name, const Shape& shape) {
+        return rank == 0 ? b.direct(name, shape, scalar_format(c))
+                         : replica(b, name, shape, {}, scalar_format(c), rank);
+    };
+    const auto parameter = [&](const std::string& name, const Shape& shape,
+                               const std::vector<std::string>& inputs) {
+        return rank == 0 ? b.parameter(name, shape, inputs)
+                         : replica(b, name, shape, inputs, {}, rank);
+    };
+    out.embedding_norm  = direct("mtp/embedding_norm", {h});
+    out.hidden_norm     = direct("mtp/hidden_norm", {width});
+    out.fc_embedding    = parameter("mtp/fc_embedding", {h, h}, {"mtp/embedding_normalized"});
+    out.fc_hidden       = parameter("mtp/fc_hidden", {h, h}, {"mtp/hidden_normalized"});
     const std::string p = "mtp/layer/";
-    out.layer.attn_hc   = bind_hc(b, c, p + "attn_hc/", true);
-    out.layer.mlp_hc    = bind_hc(b, c, p + "mlp_hc/", true);
-    out.layer.mixer     = bind_attention(b, c, p);
+    out.layer.attn_hc   = rank == 0 ? bind_hc(b, c, p + "attn_hc/", true)
+                                    : bind_hc_replica(b, c, p + "attn_hc/", true, rank);
+    out.layer.mlp_hc    = rank == 0 ? bind_hc(b, c, p + "mlp_hc/", true)
+                                    : bind_hc_replica(b, c, p + "mlp_hc/", true, rank);
+    if (rank == 0) {
+        out.layer.mixer = bind_attention(b, c, p);
+    } else {
+        TensorShare full;
+        full.key_head_end = c.num_attention_heads;
+        full.kv_head_end  = c.num_key_value_heads;
+        out.layer.mixer   = bind_attention_share(b, c, p, full, rank);
+    }
     if (c.dense()) {
+        if (rank != 0) {
+            throw std::invalid_argument("dense Qwen4 TP+pipeline is not implemented");
+        }
         out.layer.dense = bind_dense(b, c, p, mtp.intermediate_size);
         out.final_mixer = bind_hc(b, c, "mtp/final_mixer/", false);
         return out;
@@ -1019,8 +1041,20 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
     // The MTP block keeps the base model's experts.
     experts.latent_moe.reset();
     experts.expert_output_scales = false;
-    out.layer.moe       = bind_moe(b, experts, p, residency, split);
-    out.final_mixer     = bind_hc(b, c, "mtp/final_mixer/", false);
+    if (rank == 0) {
+        out.layer.moe = bind_moe(b, experts, p, residency, split);
+    } else {
+        const std::string m = p + "moe/", input = p + "ffn_input";
+        out.layer.moe.router = replica(b, m + "router", {experts.num_experts, h}, {input}, {}, rank);
+        out.layer.moe.shared_score = replica(b, m + "shared_score", {1, h}, {input}, {}, rank);
+        TensorShare shared;
+        shared.shared_end = c.shared_expert_intermediate_size;
+        bind_shared_run(b, c, p, shared, rank, out.layer.moe);
+        bind_expert_shares(b, experts, m, input, expert_ends(experts.num_experts, split),
+                           out.layer.moe, rank);
+    }
+    out.final_mixer     = rank == 0 ? bind_hc(b, c, "mtp/final_mixer/", false)
+                                    : bind_hc_replica(b, c, "mtp/final_mixer/", false, rank);
     return out;
 }
 
@@ -1278,6 +1312,13 @@ const LayerWeights& Model::layer_weights(std::size_t rank, std::size_t layer) co
     return rank == 0 ? weights_.layers.at(layer) : weights_.rank_layers.at(rank - 1).at(layer);
 }
 
+const MoeWeights& Model::moe_weights(std::size_t rank, std::uint32_t layer) const {
+    const std::size_t stage = rank / tensor_group_size();
+    return stage == 0
+               ? weights_.layers.at(layer).moe
+               : weights_.moe_stages.at(layer - options_.stage_layers.front());
+}
+
 WeightId Model::embedding(std::size_t rank) const {
     return rank == 0 ? weights_.token_embedding : weights_.rank_embeddings.at(rank - 1);
 }
@@ -1442,8 +1483,28 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                         "'s layers over the devices: it needs "
                                         "--expert-residency device");
         }
-        if (!options.stage_layers.empty()) {
-            throw std::invalid_argument("--tensor-parallel and --stage-layers exclude each other");
+    }
+    const std::size_t stage_count = std::max<std::size_t>(1, options.stage_layers.size());
+    if (options.ranks % stage_count != 0) {
+        throw std::invalid_argument("--stage-layers must divide the devices into equal TP groups");
+    }
+    const std::size_t group_size = tensor_parallel ? options.ranks / stage_count : 1;
+    if (tensor_parallel && group_size < 2) {
+        throw std::invalid_argument("tensor parallelism needs at least two devices per stage");
+    }
+    if (tensor_parallel && stage_count > 1 && config.latent_moe) {
+        throw std::invalid_argument("latent MoE does not yet support TP+pipeline");
+    }
+    std::vector<double> tp_split = options.tensor_split;
+    if (tensor_parallel && stage_count > 1) {
+        tp_split.assign(options.tensor_split.begin(), options.tensor_split.begin() + group_size);
+        for (std::size_t stage = 1; stage < stage_count; ++stage) {
+            for (std::size_t rank = 0; rank < group_size; ++rank) {
+                if (options.tensor_split[stage * group_size + rank] != tp_split[rank]) {
+                    throw std::invalid_argument(
+                        "every pipeline stage's TP group needs the same --tensor-split proportions");
+                }
+            }
         }
     }
     artifact::Binder binder(reader);
@@ -1510,11 +1571,12 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         for (std::uint64_t row = 128; row < config.vocab_size; row += 128) {
             if (allowed[row]) { ends.push_back(row); }
         }
-        weights.head_rows = split_shares(config.vocab_size, ends, options.tensor_split);
+        weights.head_rows = split_shares(config.vocab_size, ends, tp_split);
         for (std::size_t rank = 0; rank < options.ranks; ++rank) {
+            const std::size_t local = rank % group_size;
             weights.head_shares.push_back(
                 b.piece("text/output_head", shape, head_uses, {}, rank,
-                        row_piece({weights.head_rows[rank], weights.head_rows[rank + 1]})));
+                        row_piece({weights.head_rows[local], weights.head_rows[local + 1]})));
         }
         head_uses = {"text/final_hidden"};
     }
@@ -1522,12 +1584,26 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     if (dflash2_config) { head_uses.emplace_back("dflash2/final_hidden"); }
     weights.output_head = b.parameter("text/output_head", {config.vocab_size, config.hidden_size},
                                       std::move(head_uses));
+    if (tensor_parallel && stage_count > 1) {
+        const std::size_t head = (stage_count - 1) * group_size;
+        weights.pipeline_head = replica(b, "text/output_head",
+                                        {config.vocab_size, config.hidden_size},
+                                        {"text/final_hidden"}, {}, head);
+    }
     weights.final_mixer = bind_hc(b, config, "text/final_mixer/", false);
     std::vector<TensorShare> shares;
-    if (tensor_parallel) { shares = plan_tensor_shares(b, config, options.tensor_split); }
+    if (tensor_parallel) { shares = plan_tensor_shares(b, config, tp_split); }
     const auto ple_layer = [&](std::uint32_t i) {
         return std::find(config.ple_layers.begin(), config.ple_layers.end(), i) !=
                config.ple_layers.end();
+    };
+    const auto pipeline_stage = [&](std::uint32_t layer) {
+        std::uint32_t boundary = 0;
+        for (std::size_t stage = 0; stage < stage_count; ++stage) {
+            boundary += options.stage_layers[stage];
+            if (layer < boundary) { return stage; }
+        }
+        return stage_count - 1;
     };
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
         const std::string p = "text/layers/" + std::to_string(i) + "/";
@@ -1548,7 +1624,20 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                               ? bind_dense_share(b, config, p, shares[0], 0)
                               : bind_dense(b, config, p, config.intermediate_size);
         } else {
-            layer.moe = bind_moe(b, config, p, options.experts, options.tensor_split);
+            if (tensor_parallel && stage_count > 1) {
+                if (pipeline_stage(i) == 0) {
+                    layer.moe = bind_moe(b, config, p, options.experts, tp_split);
+                } else {
+                    const std::size_t stage = pipeline_stage(i);
+                    MoeWeights moe;
+                    bind_expert_shares(b, config, p + "moe/", p + "ffn_input",
+                                       expert_ends(config.num_experts, tp_split), moe,
+                                       stage * group_size);
+                    weights.moe_stages.push_back(std::move(moe));
+                }
+            } else {
+                layer.moe = bind_moe(b, config, p, options.experts, tp_split);
+            }
             if (tensor_parallel) { bind_shared_run(b, config, p, shares[0], 0, layer.moe); }
         }
         if (ple_layer(i)) { layer.ple = bind_ple(b, config, p); }
@@ -1559,7 +1648,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     }
     // Every other rank's replicas and runs of each layer.
     for (std::size_t rank = 1; tensor_parallel && rank < options.ranks; ++rank) {
-        const TensorShare& share = shares[rank];
+        const TensorShare& share = shares[rank % group_size];
         weights.rank_embeddings.push_back(
             replica(b, "text/token_embedding", {config.vocab_size, config.hidden_size}, {}, {}, rank));
         weights.rank_final_mixers.push_back(
@@ -1589,8 +1678,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             layer.moe.shared_score =
                 replica(b, m + "shared_score", {1, config.hidden_size}, {input}, {}, rank);
             if (config.latent_moe) {
-                const auto ends  = latent_ends(b, config, p, options.tensor_split);
-                layer.moe.latent = bind_latent_share(b, config, p, ends[rank], ends[rank + 1], rank);
+                const auto ends  = latent_ends(b, config, p, tp_split);
+                const std::size_t local = rank % group_size;
+                layer.moe.latent =
+                    bind_latent_share(b, config, p, ends[local], ends[local + 1], rank);
             }
             bind_shared_run(b, config, p, share, rank, layer.moe);
             if (ple_layer(i)) { layer.ple = bind_ple_replica(b, config, p, rank); }
@@ -1606,6 +1697,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             mtp_weights->proposal = bind_proposal(b, config, resources.public_token_count);
         }
     }
+    std::optional<MtpWeights> pipeline_mtp_weights;
+    if (mtp_config && stage_count > 1) {
+        pipeline_mtp_weights = bind_mtp(b, config, *mtp_config, options.experts, tp_split,
+                                       (stage_count - 1) * group_size);
+    }
     std::optional<DFlash2Weights> dflash2_weights;
     if (dflash2_config) { dflash2_weights = bind_dflash2(b, config, *dflash2_config); }
     // The tower stays on rank 0, with the token embedding its output joins.
@@ -1618,13 +1714,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     // The stage split: what was asked, or the even split of the bytes each device would hold.
     const bool device_experts = options.experts == ExpertResidency::Device;
     StagePlan stages(config.num_hidden_layers);
-    if (options.ranks > 1 && !tensor_parallel) {
+    if (options.ranks > 1) {
         if (!options.stage_layers.empty()) {
-            if (options.stage_layers.size() != options.ranks) {
+            if (!tensor_parallel && options.stage_layers.size() != options.ranks) {
                 throw std::invalid_argument("--stage-layers must list one count per device");
             }
             stages = StagePlan::from_layer_counts(config.num_hidden_layers, options.stage_layers);
-        } else {
+        } else if (!tensor_parallel) {
             std::set<std::size_t> seen;
             std::vector<std::uint64_t> layer_bytes;
             for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
@@ -1651,18 +1747,20 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                           config.loop ? &*config.loop : nullptr);
         }
         if (config.loop) { check_loop_stages(*config.loop, stages); }
-        for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
-            const std::size_t rank = stages.placement(i).stage;
-            for (const WeightId id : layer_weights(weights.layers[i], device_experts)) {
-                b.place(id, rank);
-            }
-            if (weights.loop) {
-                for (const WeightId id : loop_layer_weights(*weights.loop, *config.loop, i)) {
+        if (!tensor_parallel) {
+            for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+                const std::size_t rank = stages.placement(i).stage;
+                for (const WeightId id : layer_weights(weights.layers[i], device_experts)) {
                     b.place(id, rank);
+                }
+                if (weights.loop) {
+                    for (const WeightId id : loop_layer_weights(*weights.loop, *config.loop, i)) {
+                        b.place(id, rank);
+                    }
                 }
             }
         }
-        b.place(weights.token_embedding, 0);
+        if (!tensor_parallel) { b.place(weights.token_embedding, 0); }
         std::vector<WeightId> head{weights.output_head, weights.final_mixer.norm,
                                    weights.final_mixer.down, weights.final_mixer.up};
         if (mtp_weights) {
@@ -1673,7 +1771,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             const auto drafter = dflash2_parameters(*dflash2_weights);
             head.insert(head.end(), drafter.begin(), drafter.end());
         }
-        for (const WeightId id : head) { b.place(id, stages.stages() - 1); }
+        if (!tensor_parallel) {
+            for (const WeightId id : head) { b.place(id, stages.stages() - 1); }
+        }
     } else if (options.ranks == 1 && !options.stage_layers.empty()) {
         throw std::invalid_argument("--stage-layers needs --devices naming more than one device");
     }
@@ -1707,6 +1807,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->vision_weights_ = std::move(vision_weights);
     model->mtp_config_     = std::move(mtp_config);
     model->mtp_weights_    = std::move(mtp_weights);
+    model->pipeline_mtp_weights_ = std::move(pipeline_mtp_weights);
     model->dflash2_config_  = std::move(dflash2_config);
     model->dflash2_weights_ = std::move(dflash2_weights);
     if (!options.dspine.empty()) {

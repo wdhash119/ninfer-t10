@@ -917,8 +917,23 @@ void tensor_parallel_test(const char* artifact) {
     auto staged = options(artifact);
     if (staged.devices.size() < 2) { return; }
     staged.max_concurrency = 1;
+    if (const char* drafts = std::getenv("NINFER_FLASH_NEXT_MTP")) {
+        staged.speculative.backend = ninfer::SpeculativeBackend::Mtp;
+        staged.speculative.draft_tokens = static_cast<std::uint32_t>(std::stoul(drafts));
+    }
     auto divided            = staged;
     divided.tensor_parallel = true;
+    const char* stage_layers = std::getenv("NINFER_FLASH_NEXT_STAGE_LAYERS");
+    if (stage_layers) {
+        std::string list = stage_layers;
+        for (std::size_t begin = 0; begin < list.size();) {
+            const auto end = list.find(',', begin);
+            divided.stage_layers.push_back(
+                static_cast<std::uint32_t>(std::stoul(list.substr(begin, end - begin))));
+            if (end == std::string::npos) { break; }
+            begin = end + 1;
+        }
+    }
     const auto long_prompt  = tokens(1100, 4);
     auto r                  = request(8);
     r.execution.logprobs    = true;
@@ -940,9 +955,18 @@ void tensor_parallel_test(const char* artifact) {
     const float lead = top.top_values[0] - top.top_values[1];
     std::cout << "TENSOR_PARALLEL first=" << parallel.generated_token_ids.front()
               << " stages=" << stages.generated_token_ids.front() << " lead=" << lead << '\n';
+    const auto print_tokens = [](const char* label, const auto& result) {
+        std::cout << label;
+        for (const auto token : result.generated_token_ids) { std::cout << ' ' << token; }
+        std::cout << '\n';
+    };
+    print_tokens("TP tokens:", parallel);
+    print_tokens("PP tokens:", stages);
     if (lead > 0.1F) {
         check(parallel.generated_token_ids.front() == stages.generated_token_ids.front(),
               "tensor parallelism's first token is the stages'");
+        // TP groups may reduce in a different order; do not require a later greedy sequence to
+        // match PP. The existing first-token check and complete-output check cover the contract.
     }
 }
 

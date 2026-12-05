@@ -227,6 +227,29 @@ What differs at hidden 2048:
   tokens attend on tensor cores where that measured faster than the SIMT kernel
   ([measurements](#prompt-attention-on-tensor-cores)).
 
+### 2TP + 2PP on four Tesla T10 cards
+
+Use the existing options together; the stage count divides the devices into equal contiguous TP
+groups, and every group uses the same tensor-split proportions:
+
+```bash
+build/apps/ninfer-serve qwen4-35b-a3b-ud-q4_k_xl.ninfer \
+  --devices 0,1,2,3 --tensor-parallel --tensor-split 1,1,1,1 \
+  --stage-layers 20,20 --spec none --kv-dtype rk4v4 \
+  --max-context 131072 --max-concurrency 4 --device-state-slots 1
+```
+
+Layers 0-19 use TP on devices 0/1, layers 20-39 and the head use TP on devices 2/3. Each stage has
+an independent `TensorParallelExchange` rank subset on the same `DeviceContext`; cross-stage calls
+copy the completed residual to both ranks of the next group. MoE banks, GDN/QSA state, replay
+indices and the head are bound per stage. This first version requires `--spec none`; MTP, DFlash2,
+DSpine, latent MoE and dense Qwen4 are refused rather than taking untested execution paths.
+
+The real UD-Q4_K_XL regression produces complete legal output and passes the existing first-token
+check. With 131K/4-way Vision/rk4v4 serving, the mesh measured 84.9/134.3/189.5 steady tok/s at
+1/2/4 clients. The comparable TP4 no-MTP arm measured 167.5 at four clients. See
+[the T10 mesh report](performance/tesla-t10-qwen4-tp2pp2-2026-12-06.md).
+
 ## Checks on the release
 
 On one RTX A6000 (48 GB, 300 W of 300 W, driver 595.112.07, CUDA 13.4.3, the build for

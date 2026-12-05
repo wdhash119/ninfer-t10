@@ -439,7 +439,9 @@ __device__ __forceinline__ void await_flags(unsigned char* const* areas, std::in
         for (std::uint32_t spins = 0; *flag != epoch;) {
             // A poll is a read across the bus; spaced out, the polls leave it to the data
             // (41.0-41.9 us at 80 KiB against 42.5-43.0 without the pause).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             __nanosleep(200);
+#endif
             if ((++spins & 1023U) == 0 &&
                 words_clock() - begun > TensorParallelExchange::kWordsTimeoutNs) {
                 printf("ninfer: a tensor-parallel exchange waited %llu s for epoch %u\n",
@@ -1333,6 +1335,10 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
     if (slot_bytes_ == 0 || slot_bytes_ % sizeof(float) != 0) {
         throw std::invalid_argument("a tensor-parallel slot holds a positive number of floats");
     }
+    const std::size_t count = options.rank_count == 0 ? context.size() : options.rank_count;
+    if (count < 2 || options.rank_offset + count > context.size()) {
+        throw std::invalid_argument("tensor-parallel rank subset is outside the DeviceContext");
+    }
     peer_ = context.peer_access();
     const bool peer_transport = options.transport == TensorParallelTransport::PeerRead ||
                                 options.transport == TensorParallelTransport::PeerWrite;
@@ -1343,20 +1349,20 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
     }
     // Words need every rank on its own card.
     bool own_cards = true;
-    for (std::size_t a = 0; a < context.size(); ++a) {
-        for (std::size_t b = a + 1; b < context.size(); ++b) {
+    for (std::size_t a = options.rank_offset; a < options.rank_offset + count; ++a) {
+        for (std::size_t b = a + 1; b < options.rank_offset + count; ++b) {
             if (context.same_physical_device(a, b)) { own_cards = false; }
         }
     }
     words_values_ = own_cards ? words_values(options.words_bytes, slot_bytes_) : 0;
     scatter_flags_values_ =
         own_cards ? std::min(kScatterFlagsBytes, slot_bytes_) / sizeof(float) : 0;
-    inbox_values_ = inbox_values(slot_bytes_ / sizeof(float), context.size());
-    ranks_.resize(context.size());
+    inbox_values_ = inbox_values(slot_bytes_ / sizeof(float), count);
+    ranks_.resize(count);
     try {
         for (std::size_t r = 0; r < ranks_.size(); ++r) {
             Rank& rank  = ranks_[r];
-            rank.device = context.rank(r).device;
+            rank.device = context.rank(options.rank_offset + r).device;
             DeviceBinding bind(rank.device);
             for (std::size_t slot = 0; slot < kSlots; ++slot) {
                 check(cudaMalloc(reinterpret_cast<void**>(&rank.device_slot[slot]), slot_bytes_),

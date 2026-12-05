@@ -217,6 +217,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     const bool dflash2 = speculative.backend == SpeculativeBackend::DFlash2;
     const bool dspine  = speculative.backend == SpeculativeBackend::DSpine;
     const bool drafts  = mtp || dflash2 || dspine;
+    if (options.tensor_parallel && options.stage_layers.size() > 1 && drafts) {
+        throw std::invalid_argument(
+            "Qwen4 TP+pipeline currently requires --spec none; MTP/DFlash2/DSpine are not yet supported");
+    }
     const float floor  = speculative.draft_min_p.value_or(0.0F);
     if (!std::isfinite(floor) || floor < 0 || floor > 1 || (!drafts && floor != 0)) {
         throw std::invalid_argument(
@@ -549,7 +553,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             range(experts, rank, share.expert_begin, share.expert_end);
             range(shared, rank, share.shared_begin, share.shared_end);
             range(rows, rank, share.ffn_begin, share.ffn_end);
-            range(head, rank, head_rows.at(rank), head_rows.at(rank + 1));
+            const std::size_t local = rank % model->tensor_group_size();
+            range(head, rank, head_rows.at(local), head_rows.at(local + 1));
         }
         if (text.dense()) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,

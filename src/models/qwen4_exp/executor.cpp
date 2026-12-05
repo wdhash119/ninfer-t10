@@ -235,7 +235,20 @@ std::size_t projections_workspace(std::initializer_list<const Projection*> list,
 Tensor direct(const Model& model, WeightId id, std::initializer_list<std::int32_t> shape,
               DType dtype = DType::BF16) {
     const auto& view = model.weight(id).view;
-    Tensor tensor    = weight_tensor(view, shape);
+    Tensor tensor;
+    try {
+        tensor = weight_tensor(view, shape);
+    } catch (const std::exception&) {
+        std::fprintf(stderr, "TP_MESH direct mismatch name=%s expected=",
+                     model.weight(id).name.c_str());
+        for (const auto dim : shape) { std::fprintf(stderr, "%d,", dim); }
+        std::fprintf(stderr, " actual=");
+        for (const auto dim : view.shape) {
+            std::fprintf(stderr, "%lld,", static_cast<long long>(dim));
+        }
+        std::fprintf(stderr, "\n");
+        throw;
+    }
     if (tensor.dtype != dtype) {
         throw std::invalid_argument(model.weight(id).name + " must be stored as " +
                                     (dtype == DType::BF16  ? "bf16"
@@ -458,7 +471,18 @@ ExpertTable make_rank_table(const Model& model, std::span<const WeightId> ids, s
     for (std::size_t e = 0; e < ids.size(); ++e) {
         const auto& bound = model.weight(ids[e]);
         if (bound.rank != rank) { continue; }
-        const Weight w = native_weight(bound.view);
+        Weight w;
+        try {
+            w = native_weight(bound.view);
+        } catch (const std::exception&) {
+            std::fprintf(stderr, "TP_MESH weight mismatch rank=%zu name=%s shape=",
+                         rank, bound.name.c_str());
+            for (const auto dim : bound.view.shape) {
+                std::fprintf(stderr, "%lld,", static_cast<long long>(dim));
+            }
+            std::fprintf(stderr, "\n");
+            throw;
+        }
         if (!is_gguf(w.qtype)) {
             throw std::invalid_argument(bound.name + ": tensor parallelism takes GGUF block banks");
         }
@@ -919,6 +943,8 @@ struct RankState {
     // to its pool layer).
     DeviceBuffer gdn_backing;
     std::unique_ptr<LinearAttentionStatePool> gdn;
+    std::vector<std::uint32_t> gdn_local;
+    std::vector<std::uint32_t> qsa_local;
     DeviceBuffer slot_ids; // I32 [sequences] = 0, 1, ...: a sequence's pool slot on the device
     DeviceBuffer route_done; // the router's completion counter (moe_route), zero between calls
     // Speculative verification (an executor with drafts): the replay records of the rank's Gated
@@ -1257,7 +1283,7 @@ struct Executor::Impl {
     std::vector<std::vector<LayerPlan>> rank_layers;
     std::vector<Weight> rank_embedding_tables;
     std::vector<DeviceBuffer> rank_vision_embeddings;
-    std::unique_ptr<TensorParallelExchange> tensor_exchange;
+    std::vector<std::unique_ptr<TensorParallelExchange>> tensor_exchanges;
     std::size_t exchange_next = 0; // the next exchange's slot within a pass
     // The divided head (run_divided_head): `head` holds rank 0's rows, and each rank after the
     // first projects its rows (rank_heads[rank - 1]) from its own final mixer's read of its stack
@@ -1265,7 +1291,8 @@ struct Executor::Impl {
     // columns at a time.
     std::vector<Projection> rank_heads;
     std::vector<HcPlan> rank_final_mixers;
-    std::vector<StageLink> head_links;
+    std::vector<std::unique_ptr<StageLink>> head_links;
+    std::vector<std::unique_ptr<StageLink>> mtp_head_links;
     std::int32_t head_columns = 0;
     // The columns rank 0's whole head projects at once (run_whole_head): the most, halving from
     // max_logit_rows, that fit in the workspace rank 0 needs anyway, and at least head_columns.
@@ -1572,7 +1599,7 @@ struct Executor::Impl {
         }
         const auto reset_segments = [&](PassGraphs& shape) {
             for (std::size_t i = 0; i < shape.graphs.size(); ++i) {
-                RankBinding bind(device, segments[i].rank);
+                RankBinding bind(device, tensor() ? group_begin(segments[i].rank) : segments[i].rank);
                 shape.graphs[i].reset();
             }
         };
@@ -1793,7 +1820,8 @@ struct Executor::Impl {
     // Tensor parallelism: the head rows rank `rank` projects.
     [[nodiscard]] std::uint64_t head_rows(std::size_t rank) const {
         const auto& rows = model.weights().head_rows;
-        return rows.at(rank + 1) - rows.at(rank);
+        const std::size_t local = rank % model.tensor_group_size();
+        return rows.at(local + 1) - rows.at(local);
     }
 
     // A rank's plan and a sequence's state of layer `i`: under tensor parallelism every rank has
@@ -1817,16 +1845,29 @@ struct Executor::Impl {
         }
     }
 
-    // The ranks a pass runs a layer on.
-    [[nodiscard]] std::size_t parts() const noexcept { return rank_layers.size() + 1; }
+    // TP ranks in the current stage, and the physical rank where its group begins.
+    [[nodiscard]] std::size_t parts() const noexcept {
+        return tensor() ? model.tensor_group_size() : rank_layers.size() + 1;
+    }
+    [[nodiscard]] std::size_t group_begin(std::size_t stage) const noexcept {
+        return stage * model.tensor_group_size();
+    }
+    [[nodiscard]] std::size_t head_group_begin() const noexcept {
+        return model.head_rank();
+    }
+    [[nodiscard]] TensorParallelExchange& exchange_for(std::size_t stage) {
+        return *tensor_exchanges.at(stage);
+    }
 
     // A sequence's layer states, layer by layer and within a layer rank by rank: a snapshot's
     // layers.
-    [[nodiscard]] std::size_t state_count() const noexcept { return layers.size() * parts(); }
+    [[nodiscard]] std::size_t state_count() const noexcept {
+        return layers.size() * (rank_layers.size() + 1);
+    }
 
-    // The snapshot layer of rank `rank`'s state of layer `i`.
+    // Snapshots stay in physical-rank order even when a pipeline stage uses a smaller TP group.
     [[nodiscard]] std::size_t state_slot(std::size_t i, std::size_t rank) const noexcept {
-        return i * parts() + (tensor() ? rank : 0);
+        return i * (rank_layers.size() + 1) + (tensor() ? rank : 0);
     }
 
     // Whether `rank` runs a PLE layer: its stage's, or under tensor parallelism every rank.
@@ -1841,13 +1882,17 @@ struct Executor::Impl {
         embedding_table = native_weight(model.weight(w.token_embedding).view);
         {
             RankBinding bind(device, model.head_rank());
-            head = make_projection(std::vector{
-                model.input(tensor() ? w.head_shares[0] : w.output_head, "text/final_hidden")});
+            head = make_projection(std::vector{model.input(
+                tensor() ? w.head_shares[model.head_rank()] : w.output_head, "text/final_hidden")});
             if (tensor()) {
-                whole_head =
-                    make_projection(std::vector{model.input(w.output_head, "text/final_hidden")});
+                whole_head = make_projection(std::vector{model.input(
+                    w.pipeline_head.value_or(w.output_head), "text/final_hidden")});
             }
-            final_mixer = make_hc(model, w.final_mixer, config);
+            final_mixer = make_hc(
+                model, tensor() && model.head_rank() > 0
+                           ? w.rank_final_mixers[model.head_rank() - 1]
+                           : w.final_mixer,
+                config);
         }
         for (std::size_t r = 1; tensor() && r < device.size(); ++r) {
             RankBinding bind(device, r);
@@ -1867,9 +1912,14 @@ struct Executor::Impl {
         }
         std::vector<LayerPlan> stored;
         for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+            const bool owns = !tensor() || model.stages().placement(i).stage == 0;
+            if (!owns) {
+                stored.push_back(LayerPlan{.rank = model.stages().placement(i).stage, .layer = i});
+                continue;
+            }
             stored.push_back(make_layer_plan(w.layers[i], model.stages().placement(i).stage,
                                              config.num_experts,
-                                             tensor() ? &w.layers[i].moe : nullptr));
+                                             tensor() ? &model.moe_weights(0, i) : nullptr));
             finish_layer_plan(stored.back(), i, 0);
         }
         layers = visit_plans(std::move(stored), 0);
@@ -1877,8 +1927,14 @@ struct Executor::Impl {
             rank_embedding_tables.push_back(native_weight(model.weight(model.embedding(r)).view));
             std::vector<LayerPlan> plans;
             for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+                const bool owns = !tensor() ||
+                                  model.stages().placement(i).stage == r / model.tensor_group_size();
+                if (!owns) {
+                    plans.push_back(LayerPlan{.rank = r, .layer = i});
+                    continue;
+                }
                 plans.push_back(make_layer_plan(model.layer_weights(r, i), r, config.num_experts,
-                                                &w.layers[i].moe));
+                                                &model.moe_weights(r, i)));
                 finish_layer_plan(plans.back(), i, r);
             }
             rank_layers.push_back(visit_plans(std::move(plans), r));
@@ -2014,7 +2070,9 @@ struct Executor::Impl {
     }
 
     void plan_mtp() {
-        const MtpWeights& w = *model.mtp_weights();
+        const MtpWeights& w = model.pipeline_mtp_weights()
+                                  ? *model.pipeline_mtp_weights()
+                                  : *model.mtp_weights();
         RankBinding bind(device, model.head_rank());
         const auto h = static_cast<std::int32_t>(config.hidden_size);
         MtpPlan plan;
@@ -2025,7 +2083,8 @@ struct Executor::Impl {
         plan.fc_hidden    = make_projection(model, {w.fc_hidden});
         const auto& weights = model.weights();
         plan.head           = make_projection(std::vector{model.input(
-            tensor() ? weights.head_shares[0] : weights.output_head, "mtp/final_hidden")});
+            tensor() ? weights.head_shares[model.head_rank()] : weights.output_head,
+            "mtp/final_hidden")});
         for (std::size_t r = 1; tensor() && r < device.size(); ++r) {
             RankBinding on_rank(device, r);
             plan.rank_heads.push_back(make_projection(
@@ -2317,10 +2376,10 @@ struct Executor::Impl {
             }
             current.end = i + 1;
         }
-        if (current.rank != model.head_rank()) {
+        if (current.rank != model.head_stage()) {
             segments.push_back(current);
             current =
-                Segment{.rank = model.head_rank(), .begin = layers.size(), .end = layers.size()};
+                Segment{.rank = model.head_stage(), .begin = layers.size(), .end = layers.size()};
         }
         current.head = true;
         segments.push_back(current);
@@ -2678,18 +2737,43 @@ struct Executor::Impl {
     void allocate_exchange() {
         if (!tensor()) { return; }
         const std::size_t bytes = std::size_t(config.hidden_size) * options.prefill_chunk * 4;
-        tensor_exchange         = std::make_unique<TensorParallelExchange>(
-            device, TensorParallelExchangeOptions{.slot_bytes = bytes,
-                                                  .transport  = options.tensor_parallel_transport,
-                                                  .rounded_partials =
-                                                      options.tensor_parallel_prompt_partials});
-        for (std::size_t r = 0; r < device.size(); ++r) {
-            memory.ranks[r].workspace_bytes += tensor_exchange->device_bytes();
+        const std::size_t groups = device.size() / model.tensor_group_size();
+        for (std::size_t stage = 0; stage < groups; ++stage) {
+            const std::size_t begin = group_begin(stage);
+            auto exchange = std::make_unique<TensorParallelExchange>(
+                device, TensorParallelExchangeOptions{.slot_bytes = bytes,
+                    .transport = options.tensor_parallel_transport,
+                    .rounded_partials = options.tensor_parallel_prompt_partials,
+                    .rank_offset = begin,
+                    .rank_count = model.tensor_group_size()});
+            for (std::size_t r = 0; r < model.tensor_group_size(); ++r) {
+                memory.ranks[begin + r].workspace_bytes += exchange->device_bytes();
+            }
+            tensor_exchanges.push_back(std::move(exchange));
+        }
+        head_links.resize(device.size());
+        const std::size_t head = model.head_rank();
+        for (std::size_t r = head_group_begin();
+             r < head_group_begin() + model.tensor_group_size(); ++r) {
+            if (r != head) {
+                head_links[r] = std::make_unique<StageLink>(
+                    device, r, head,
+                    StageLinkOptions{.slot_bytes = head_rows(r) * std::size_t(head_columns) * 2});
+            }
+        }
+        if (mtp) {
+            mtp_head_links.resize(device.size());
+            for (std::size_t r = head_group_begin();
+                 r < head_group_begin() + model.tensor_group_size(); ++r) {
+                if (r != head) {
+                    mtp_head_links[r] = std::make_unique<StageLink>(
+                        device, head, r,
+                        StageLinkOptions{.slot_bytes =
+                            std::size_t(config.hidden_size) * options.sequences * 2});
+                }
+            }
         }
         for (std::size_t r = 1; r < device.size(); ++r) {
-            head_links.emplace_back(
-                device, r, 0,
-                StageLinkOptions{.slot_bytes = head_rows(r) * std::size_t(head_columns) * 2});
             if (mtp) {
                 draft_links.emplace_back(
                     device, 0, r,
@@ -2916,15 +3000,15 @@ struct Executor::Impl {
         gdn_local.assign(layers.size(), 0);
         std::vector<std::uint32_t> count(ranks.size(), 0);
         std::vector<const GdnPlan*> geometry(ranks.size(), nullptr);
-        for (std::size_t i = 0; i < layers.size(); ++i) {
-            if (!layers[i].gdn) { continue; }
-            gdn_local[i] = count[layers[i].rank]++;
-            for (std::size_t r = 0; r < ranks.size(); ++r) {
-                if (plan_of(r, i).rank == r) { geometry[r] = &*plan_of(r, i).gdn; }
+        for (RankState& rank : ranks) {
+            rank.gdn_local.assign(layers.size(), 0);
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                const auto& plan = plan_of(rank.rank, i);
+                if (!plan.gdn) { continue; }
+                rank.gdn_local[i] = count[rank.rank]++;
+                if (geometry[rank.rank] == nullptr) { geometry[rank.rank] = &*plan.gdn; }
             }
         }
-        // Under tensor parallelism every rank pools its run of every layer, at rank 0's indices.
-        if (tensor()) { std::fill(count.begin(), count.end(), count[0]); }
         for (RankState& rank : ranks) {
             if (count[rank.rank] == 0) { continue; }
             RankBinding bind(device, rank.rank);
@@ -2956,8 +3040,8 @@ struct Executor::Impl {
             LayerState state;
             if (plan.gdn) {
                 const auto slot = static_cast<std::int32_t>(s);
-                state.ssm       = ranks[plan.rank].gdn->recurrent_slot(gdn_local[i], slot);
-                state.conv      = ranks[plan.rank].gdn->conv_slot(gdn_local[i], slot);
+                state.ssm       = ranks[plan.rank].gdn->recurrent_slot(ranks[plan.rank].gdn_local[i], slot);
+                state.conv      = ranks[plan.rank].gdn->conv_slot(ranks[plan.rank].gdn_local[i], slot);
             }
             if (plan.qsa) {
                 allocate_attention_state(state, plan.rank,
@@ -3006,13 +3090,19 @@ struct Executor::Impl {
         const std::uint64_t stack_width = std::uint64_t(config.hc_count) * config.hidden_size;
         qsa_local.assign(layers.size(), 0);
         std::vector<std::uint32_t> attention(ranks.size(), 0);
-        for (std::size_t i = 0; i < layers.size(); ++i) {
-            if (layers[i].qsa) { qsa_local[i] = attention[layers[i].rank]++; }
+        for (RankState& rank : ranks) {
+            rank.qsa_local.assign(layers.size(), 0);
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                const auto& plan = plan_of(rank.rank, i);
+                if (plan.qsa) { rank.qsa_local[i] = attention[rank.rank]++; }
+            }
         }
-        // Under tensor parallelism each attention rank records every sparse-attention layer at
-        // rank 0's indices.
-        for (std::size_t r = 1; tensor() && r < ranks.size(); ++r) {
-            attention[r] = r < model.attention_ranks() ? attention[0] : 0;
+        static const bool debug_mesh = std::getenv("NINFER_DEBUG_TP_MESH") != nullptr;
+        if (debug_mesh) {
+            for (std::size_t r = 0; r < ranks.size(); ++r) {
+                std::fprintf(stderr, "TP_MESH attention rank=%zu layers=%u local=%zu\n", r,
+                             attention[r], r % model.tensor_group_size());
+            }
         }
         for (RankState& rank : ranks) {
             RankBinding bind(device, rank.rank);
@@ -4402,7 +4492,7 @@ struct Executor::Impl {
         std::optional<GdnReplayRecordLayer> record;
         if (verifying) {
             const auto row = record_row(part);
-            const auto all = rank.records->layer(static_cast<std::int32_t>(gdn_local[index]),
+            const auto all = rank.records->layer(static_cast<std::int32_t>(rank.gdn_local[index]),
                                                  static_cast<std::int32_t>(verified.size()),
                                                  static_cast<std::int32_t>(active_verify_width));
             record = GdnReplayRecordLayer{all.conv.slice(2, row, 1).slice(1, 0, n),
@@ -4521,7 +4611,7 @@ struct Executor::Impl {
             std::uint64_t(config.indexer_n_heads + 1) * config.indexer_head_dim;
         const std::uint64_t columns = std::uint64_t(verify_width) * speculative_rows();
         return static_cast<std::byte*>(rank.index_records.p) +
-               (qsa_local[index] * columns + std::uint64_t(column)) * rows * 2;
+               (rank.qsa_local[index] * columns + std::uint64_t(column)) * rows * 2;
     }
 
     [[nodiscard]] AttentionInputs target_inputs(std::size_t index, LayerState& state,
@@ -4532,6 +4622,13 @@ struct Executor::Impl {
                            .tail      = state.tail.p,
                            .first     = part.sequence->position + part.offset};
         if (verifying) {
+            static const bool debug_mesh = std::getenv("NINFER_DEBUG_TP_MESH") != nullptr;
+            if (debug_mesh) {
+                std::fprintf(stderr,
+                             "TP_MESH tail layer=%zu rank=%zu state=%p scratch=%p bytes=%zu\n",
+                             index, rank.rank, state.tail.p, rank.tail_scratch.p,
+                             std::size_t(state.tail.bytes));
+            }
             CUDA_CHECK(cudaMemcpyAsync(rank.tail_scratch.p, state.tail.p, state.tail.bytes,
                                        cudaMemcpyDeviceToDevice, rank.stream));
             in.tail = rank.tail_scratch.p;
@@ -5528,24 +5625,38 @@ struct Executor::Impl {
     // its rows and every other rank's, which come over that rank's link, into the logits,
     // head_columns columns at a time.
     void run_divided_head(std::span<const Part> parts, std::int32_t t, std::uint32_t logit_rows) {
-        const std::size_t n = device.size();
+        const std::size_t n = this->parts();
+        const std::size_t base = head_group_begin();
+        const std::size_t lead = model.head_rank() - base;
         const auto h        = static_cast<std::int32_t>(config.hidden_size);
         const auto vocab    = static_cast<std::size_t>(config.vocab_size);
         const auto columns  = static_cast<std::int32_t>(logit_rows);
         const auto& bounds  = model.weights().head_rows;
+        static const bool debug_mesh = std::getenv("NINFER_DEBUG_TP_MESH") != nullptr;
+        if (debug_mesh) {
+            std::fprintf(stderr, "TP_MESH head n=%zu base=%zu lead=%zu\n", n, base, lead);
+            for (std::size_t r = 0; r < n; ++r) {
+                if (r != lead) {
+                    std::fprintf(stderr, "TP_MESH head link r=%zu slots=%zu bytes=%zu\n", r,
+                                 head_links[base + r]->slots(),
+                                 head_links[base + r]->slot_bytes());
+                }
+            }
+        }
         const auto rows_of = [&](std::size_t r) { return static_cast<std::int32_t>(head_rows(r)); };
         const auto on      = [&](std::size_t r, const auto& f) {
-            RankBinding bind(device, r);
-            f(ranks[r]);
+            RankBinding bind(device, base + r);
+            f(ranks[base + r]);
         };
         std::vector<Tensor> mixed(n);
         for (std::size_t r = 0; r < n; ++r) {
             on(r, [&](RankState& rank) {
-                mixed[r] = head_input(parts, rank, r == 0 ? final_mixer : rank_final_mixers[r - 1],
-                                      t, logit_rows);
+                const auto& mixer =
+                    r == lead ? final_mixer : rank_final_mixers.at(base + r - 1);
+                mixed[r] = head_input(parts, rank, mixer, t, logit_rows);
             });
         }
-        RankState& first    = ranks[0];
+        RankState& first    = ranks[model.head_rank()];
         auto scope          = first.workspace->scope();
         std::int32_t widest = 0;
         for (std::size_t r = 0; r < n; ++r) { widest = std::max(widest, rows_of(r)); }
@@ -5557,14 +5668,16 @@ struct Executor::Impl {
                 return Tensor(static_cast<std::byte*>(mixed[r].data) + std::size_t(c) * h * 2,
                               DType::BF16, {h, count});
             };
-            for (std::size_t r = 1; r < n; ++r) {
+            for (std::size_t r = 0; r < n; ++r) {
+                if (r == lead) { continue; }
                 on(r, [&](RankState& rank) {
                     Tensor part(rank.logits, DType::BF16, {rows_of(r), count});
-                    project(rank_heads[r - 1], input(r), part, *rank.workspace, rank.stream);
-                    head_links[r - 1].send(part.data, part.bytes(), slot, rank.stream);
+                    project(rank_heads.at(base + r - 1), input(r), part, *rank.workspace,
+                            rank.stream);
+                    head_links[base + r]->send(part.data, part.bytes(), slot, rank.stream);
                 });
             }
-            on(0, [&](RankState& rank) {
+            on(lead, [&](RankState& rank) {
                 const auto place = [&](std::size_t r) {
                     const std::size_t row_bytes = std::size_t(rows_of(r)) * 2;
                     CUDA_CHECK(cudaMemcpy2DAsync(static_cast<std::byte*>(rank.logits) +
@@ -5573,13 +5686,14 @@ struct Executor::Impl {
                                                  std::size_t(count), cudaMemcpyDeviceToDevice,
                                                  rank.stream));
                 };
-                Tensor own(buffer.data, DType::BF16, {rows_of(0), count});
-                project(head, input(0), own, *rank.workspace, rank.stream);
-                place(0);
-                for (std::size_t r = 1; r < n; ++r) {
-                    head_links[r - 1].recv(buffer.data,
-                                           std::size_t(rows_of(r)) * std::size_t(count) * 2, slot,
-                                           rank.stream);
+                Tensor own(buffer.data, DType::BF16, {rows_of(lead), count});
+                project(head, input(lead), own, *rank.workspace, rank.stream);
+                place(lead);
+                for (std::size_t r = 0; r < n; ++r) {
+                    if (r == lead) { continue; }
+                    head_links[base + r]->recv(
+                        buffer.data, std::size_t(rows_of(r)) * std::size_t(count) * 2, slot,
+                        rank.stream);
                     place(r);
                 }
             });
@@ -5634,17 +5748,30 @@ struct Executor::Impl {
         const auto h                     = static_cast<std::int32_t>(config.hidden_size);
         const auto hc                    = static_cast<std::int32_t>(config.hc_count);
         const std::size_t n              = this->parts();
+        const std::size_t base           = group_begin(segment.rank);
         const std::size_t bytes          = std::size_t(h) * std::size_t(t) * 4;
         const std::size_t first_branch   = branch_capture != nullptr ? 1 : 0;
-        TensorParallelExchange& exchange = *tensor_exchange;
+        TensorParallelExchange& exchange = exchange_for(segment.rank);
+        static const bool debug_mesh = std::getenv("NINFER_DEBUG_TP_MESH") != nullptr;
+        if (debug_mesh) {
+            std::fprintf(stderr, "TP_MESH stage=%zu base=%zu layers=%zu..%zu t=%d head=%d\n",
+                         segment.rank, base, segment.begin, segment.end, t, int(segment.head));
+        }
         const auto on = [&](std::size_t r, const auto& f) {
-            RankBinding bind(device, r);
-            f(ranks[r]);
+            RankBinding bind(device, base + r);
+            f(ranks[base + r]);
+        };
+        const auto plan_of = [&](std::size_t r, std::size_t i) -> const LayerPlan& {
+            return this->plan_of(base + r, i);
+        };
+        const auto state_of = [&](SequenceState& sequence, std::size_t r,
+                                  std::size_t i) -> LayerState& {
+            return this->state_of(sequence, base + r, i);
         };
         on(0, [&](RankState& rank) { CUDA_CHECK(cudaEventRecord(rank.fork, rank.stream)); });
         for (std::size_t r = 1; r < n; ++r) {
             on(r, [&](RankState& rank) {
-                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[0].fork, 0));
+                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[base].fork, 0));
             });
         }
         // One exchange: ranks [0, contributors) write their partials, every rank stores the sum.
@@ -5654,7 +5781,9 @@ struct Executor::Impl {
                                        const auto& partial) {
             const std::size_t slot = exchange_next;
             exchange_next ^= 1U;
+            if (debug_mesh) { std::fprintf(stderr, "TP_MESH exchange begin\n"); }
             for (std::size_t r = 0; r < n; ++r) {
+                if (debug_mesh) { std::fprintf(stderr, "TP_MESH publish r=%zu\n", r); }
                 on(r, [&](RankState& rank) {
                     const bool contributes = r < contributors;
                     if (contributes) { partial(r, rank, exchange.partial(r, slot)); }
@@ -5663,17 +5792,20 @@ struct Executor::Impl {
                 });
             }
             for (std::size_t r = 0; r < n; ++r) {
+                if (debug_mesh) { std::fprintf(stderr, "TP_MESH reduce r=%zu\n", r); }
                 on(r, [&](RankState& rank) {
                     exchange.reduce(r, slot, rank.y, std::int64_t(h) * t, contributors, rank.stream,
                                     sum, {}, partials);
                 });
             }
             for (std::size_t r = 0; r < n; ++r) {
+                if (debug_mesh) { std::fprintf(stderr, "TP_MESH complete r=%zu\n", r); }
                 on(r, [&](RankState& rank) {
                     exchange.complete(r, slot, rank.y, std::int64_t(h) * t, rank.stream, sum, {},
                                       partials);
                 });
             }
+            if (debug_mesh) { std::fprintf(stderr, "TP_MESH exchange end\n"); }
         };
         const auto stack_of = [&](RankState& rank) {
             return Tensor(rank.stack, DType::FP32, {h, hc, t});
@@ -5698,6 +5830,7 @@ struct Executor::Impl {
         // comes between.
         bool pending = false;
         for (std::size_t i = segment.begin; i < segment.end; ++i) {
+            if (debug_mesh) { std::fprintf(stderr, "TP_MESH layer=%zu stage=%zu\n", i, segment.rank); }
             for (std::size_t r = 0; r < n; ++r) {
                 on(r, [&](RankState& rank) {
                     const LayerPlan& plan = plan_of(r, i);
@@ -5760,6 +5893,7 @@ struct Executor::Impl {
                 pending = false;
                 break;
             }
+            if (debug_mesh) { std::fprintf(stderr, "TP_MESH mixers done layer=%zu\n", i); }
             exchange_step(mixers, TensorParallelSum::StoreBf16,
                           [&](std::size_t r, RankState& rank, float* partial) {
                               run_mixer(plan_of(r, i), i, rank, parts, t, state_slot(i, r),
@@ -5785,6 +5919,7 @@ struct Executor::Impl {
                               run_moe_share(plan_of(r, i), rank, i, partial,
                                             ColumnRun{.column = 0, .count = t});
                           });
+            if (debug_mesh) { std::fprintf(stderr, "TP_MESH moe done layer=%zu\n", i); }
             pending = true;
             if (loop_exits(layers[i])) {
                 // Every replica completes its stack and takes the adapter's step.
@@ -5823,14 +5958,15 @@ struct Executor::Impl {
             });
         }
         if (segment.head && prompt_pass && logit_rows > std::uint32_t(head_columns)) {
-            on(0, [&](RankState& rank) { run_whole_head(parts, rank, t, logit_rows); });
+            on(model.head_rank() - base,
+           [&](RankState& rank) { run_whole_head(parts, rank, t, logit_rows); });
         } else if (segment.head && logit_rows > 0) {
             run_divided_head(parts, t, logit_rows);
         }
         for (std::size_t r = 1; r < n; ++r) {
             on(r, [&](RankState& rank) { CUDA_CHECK(cudaEventRecord(rank.join, rank.stream)); });
             on(0, [&](RankState& rank) {
-                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[r].join, 0));
+                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[base + r].join, 0));
             });
         }
     }
@@ -5868,10 +6004,18 @@ struct Executor::Impl {
         const auto h                     = static_cast<std::int32_t>(config.hidden_size);
         const auto hc                    = static_cast<std::int32_t>(config.hc_count);
         const std::size_t n              = this->parts();
-        TensorParallelExchange& exchange = *tensor_exchange;
+        const std::size_t base           = group_begin(segment.rank);
+        TensorParallelExchange& exchange = exchange_for(segment.rank);
         const auto on = [&](std::size_t r, const auto& f) {
-            RankBinding bind(device, r);
-            f(ranks[r]);
+            RankBinding bind(device, base + r);
+            f(ranks[base + r]);
+        };
+        const auto plan_of = [&](std::size_t r, std::size_t i) -> const LayerPlan& {
+            return this->plan_of(base + r, i);
+        };
+        const auto state_of = [&](SequenceState& sequence, std::size_t r,
+                                  std::size_t i) -> LayerState& {
+            return this->state_of(sequence, base + r, i);
         };
         std::vector<Part> parts;
         for (const ColumnRun& run : pieces) {
@@ -5901,7 +6045,7 @@ struct Executor::Impl {
         on(0, [&](RankState& rank) { CUDA_CHECK(cudaEventRecord(rank.fork, rank.stream)); });
         for (std::size_t r = 1; r < n; ++r) {
             on(r, [&](RankState& rank) {
-                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[0].fork, 0));
+                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[base].fork, 0));
             });
         }
         // Whether the pieces' last exchanges may still be crossing.
@@ -6143,14 +6287,15 @@ struct Executor::Impl {
         }
         const std::span<const Part> chunk(&whole, 1);
         if (segment.head && prompt_pass && logit_rows > std::uint32_t(head_columns)) {
-            on(0, [&](RankState& rank) { run_whole_head(chunk, rank, t, logit_rows); });
+            on(model.head_rank() - base,
+           [&](RankState& rank) { run_whole_head(chunk, rank, t, logit_rows); });
         } else if (segment.head && logit_rows > 0) {
             run_divided_head(chunk, t, logit_rows);
         }
         for (std::size_t r = 1; r < n; ++r) {
             on(r, [&](RankState& rank) { CUDA_CHECK(cudaEventRecord(rank.join, rank.stream)); });
             on(0, [&](RankState& rank) {
-                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[r].join, 0));
+                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[base + r].join, 0));
             });
         }
     }
@@ -6216,10 +6361,11 @@ struct Executor::Impl {
         shape.graphs.resize(segments.size());
         for (std::size_t i = 0; i < segments.size(); ++i) {
             const Segment& segment = segments[i];
-            RankBinding bind(device, segment.rank);
+            const std::size_t leader = tensor() ? group_begin(segment.rank) : segment.rank;
+            RankBinding bind(device, leader);
             DecodeGraphDefinition definition;
             const Part part{.sequence = &sequence, .column = 0, .count = t};
-            definition.capture(ranks[segment.rank].stream, [&] {
+            definition.capture(ranks[leader].stream, [&] {
                 run_segment(std::span(&part, 1), segment, t, std::uint32_t(t));
             });
             if (shape.graphs[i].ready()) {
@@ -6298,9 +6444,16 @@ struct Executor::Impl {
         for (std::size_t i = 0; i < segments.size(); ++i) {
             const Segment& segment = segments[i];
             if (i > 0 && segments[i - 1].rank != segment.rank) {
-                cross(segments[i - 1].rank, segment.rank, t);
+                if (tensor()) {
+                    const std::size_t source = group_begin(segments[i - 1].rank);
+                    for (std::size_t r = 0; r < model.tensor_group_size(); ++r) {
+                        cross(source, group_begin(segment.rank) + r, t);
+                    }
+                } else {
+                    cross(segments[i - 1].rank, segment.rank, t);
+                }
             }
-            RankBinding bind(device, segment.rank);
+            RankBinding bind(device, tensor() ? group_begin(segment.rank) : segment.rank);
             // Under tensor parallelism every rank runs the PLE layer and takes its rows.
             for (std::size_t r = 0; segment.rows && table && r < ranks.size(); ++r) {
                 if (r != segment.rank && !tensor()) { continue; }
@@ -6308,8 +6461,9 @@ struct Executor::Impl {
                 stage_rows(ranks[r]);
             }
             if (replay) {
-                if (tensor()) { fence_uploads(segment.rank); }
-                shape->graphs[i].launch(ranks[segment.rank].stream);
+                if (tensor()) { fence_uploads(group_begin(segment.rank)); }
+                shape->graphs[i].launch(
+                    ranks[tensor() ? group_begin(segment.rank) : segment.rank].stream);
             } else {
                 run_segment(parts, segment, t, logit_rows);
             }
@@ -7836,18 +7990,35 @@ struct Executor::Impl {
     void embed_cells(const std::int32_t* ids, std::int32_t n, void* out,
                      std::span<const MediaRun> media) {
         const std::size_t head = model.head_rank();
+        static const bool debug_mesh = std::getenv("NINFER_DEBUG_TP_MESH") != nullptr;
+        if (debug_mesh) {
+            std::fprintf(stderr, "TP_MESH embed tensor=%d shares=%zu head=%zu\n",
+                         int(tensor()), model.weights().head_shares.size(), head);
+        }
         const auto h           = static_cast<std::int32_t>(config.hidden_size);
         RankState& last        = ranks[head];
         const auto take_media  = [&](void* rows, std::int32_t* cells, cudaStream_t stream) {
             Tensor to(rows, DType::BF16, {h, n});
+            void* embeddings = vision_embeddings.p;
+            if (!media.empty() && !model.weights().head_shares.empty() && head > 0) {
+                embeddings = rank_vision_embeddings[head - 1].p;
+            }
             for (const MediaRun& run : media) {
-                const Tensor source(static_cast<std::byte*>(vision_embeddings.p) +
+                const Tensor source(static_cast<std::byte*>(embeddings) +
                                         std::size_t(run.source) * std::size_t(h) * 2,
                                     DType::BF16, {h, run.count});
                 ops::scatter(source, Tensor(cells + run.offset, DType::I32, {run.count}), to,
                              stream);
             }
         };
+        if (!model.weights().head_shares.empty()) {
+            Tensor rows(out, DType::BF16, {h, n});
+            const Weight& table = head == 0 ? embedding_table : rank_embedding_tables[head - 1];
+            ops::embedding(Tensor(const_cast<std::int32_t*>(ids), DType::I32, {n}), table, rows,
+                           last.stream);
+            take_media(out, static_cast<std::int32_t*>(mtp_scatter.p), last.stream);
+            return;
+        }
         if (head == 0) {
             Tensor rows(out, DType::BF16, {h, n});
             ops::embedding(Tensor(const_cast<std::int32_t*>(ids), DType::I32, {n}), embedding_table,
@@ -8092,30 +8263,44 @@ struct Executor::Impl {
     // over that rank's head link, into the logits, head_columns columns at a time. The other
     // ranks' streams fork from rank 0's and join it again, so a captured draft spans every rank.
     void run_divided_mtp_head(const Tensor& mixed) {
-        const std::size_t n        = device.size();
+        const std::size_t n        = parts();
+        const std::size_t base     = head_group_begin();
+        const std::size_t lead     = model.head_rank() - base;
         const auto h               = static_cast<std::int32_t>(config.hidden_size);
         const auto vocab           = static_cast<std::size_t>(config.vocab_size);
         const std::int32_t columns = mixed.ne[1];
         const auto& bounds         = model.weights().head_rows;
+        static const bool debug_mesh = std::getenv("NINFER_DEBUG_TP_MESH") != nullptr;
+        if (debug_mesh) {
+            std::fprintf(stderr, "TP_MESH mtp head n=%zu base=%zu lead=%zu\n", n, base, lead);
+            for (std::size_t r = 0; r < n; ++r) {
+                if (r != lead) {
+                    std::fprintf(stderr, "TP_MESH mtp head link r=%zu slots=%zu bytes=%zu\n", r,
+                                 head_links[base + r]->slots(),
+                                 head_links[base + r]->slot_bytes());
+                }
+            }
+        }
         const auto rows_of = [&](std::size_t r) { return static_cast<std::int32_t>(head_rows(r)); };
         const auto on      = [&](std::size_t r, const auto& f) {
-            RankBinding bind(device, r);
-            f(ranks[r]);
+            RankBinding bind(device, base + r);
+            f(ranks[base + r]);
         };
         if (std::size_t(columns) > options.sequences) {
             throw std::logic_error("qwen4_exp: a divided draft head reads one column a sequence");
         }
-        on(0, [&](RankState& rank) { CUDA_CHECK(cudaEventRecord(rank.fork, rank.stream)); });
-        for (std::size_t r = 1; r < n; ++r) {
-            on(0, [&](RankState& rank) {
-                draft_links[r - 1].send(mixed.data, mixed.bytes(), 0, rank.stream);
+        on(lead, [&](RankState& rank) { CUDA_CHECK(cudaEventRecord(rank.fork, rank.stream)); });
+        for (std::size_t r = 0; r < n; ++r) {
+            if (r == lead) { continue; }
+            on(lead, [&](RankState& rank) {
+                mtp_head_links[base + r]->send(mixed.data, mixed.bytes(), 0, rank.stream);
             });
             on(r, [&](RankState& rank) {
-                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[0].fork, 0));
-                draft_links[r - 1].recv(rank.mixed, mixed.bytes(), 0, rank.stream);
+                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[model.head_rank()].fork, 0));
+                mtp_head_links[base + r]->recv(rank.mixed, mixed.bytes(), 0, rank.stream);
             });
         }
-        RankState& first    = ranks[0];
+        RankState& first    = ranks[model.head_rank()];
         auto scope          = first.workspace->scope();
         std::int32_t widest = 0;
         for (std::size_t r = 0; r < n; ++r) { widest = std::max(widest, rows_of(r)); }
@@ -8124,17 +8309,20 @@ struct Executor::Impl {
         for (std::int32_t c = 0; c < columns; c += head_columns, slot ^= 1U) {
             const std::int32_t count = std::min(head_columns, columns - c);
             const auto input         = [&](std::size_t r) {
-                auto* base = static_cast<std::byte*>(r == 0 ? mixed.data : ranks[r].mixed);
-                return Tensor(base + std::size_t(c) * h * 2, DType::BF16, {h, count});
+                auto* activation = static_cast<std::byte*>(
+                    r == lead ? mixed.data : ranks[base + r].mixed);
+                return Tensor(activation + std::size_t(c) * h * 2, DType::BF16, {h, count});
             };
-            for (std::size_t r = 1; r < n; ++r) {
+            for (std::size_t r = 0; r < n; ++r) {
+                if (r == lead) { continue; }
                 on(r, [&](RankState& rank) {
                     Tensor part(rank.logits, DType::BF16, {rows_of(r), count});
-                    project(mtp->rank_heads[r - 1], input(r), part, *rank.workspace, rank.stream);
-                    head_links[r - 1].send(part.data, part.bytes(), slot, rank.stream);
+                    project(mtp->rank_heads.at(base + r - 1), input(r), part, *rank.workspace,
+                            rank.stream);
+                    head_links[base + r]->send(part.data, part.bytes(), slot, rank.stream);
                 });
             }
-            on(0, [&](RankState& rank) {
+            on(lead, [&](RankState& rank) {
                 const auto place = [&](std::size_t r) {
                     const std::size_t row_bytes = std::size_t(rows_of(r)) * 2;
                     CUDA_CHECK(cudaMemcpy2DAsync(static_cast<std::byte*>(rank.logits) +
@@ -8143,21 +8331,23 @@ struct Executor::Impl {
                                                  std::size_t(count), cudaMemcpyDeviceToDevice,
                                                  rank.stream));
                 };
-                Tensor own(buffer.data, DType::BF16, {rows_of(0), count});
-                project(mtp->head, input(0), own, *rank.workspace, rank.stream);
-                place(0);
-                for (std::size_t r = 1; r < n; ++r) {
-                    head_links[r - 1].recv(buffer.data,
-                                           std::size_t(rows_of(r)) * std::size_t(count) * 2, slot,
-                                           rank.stream);
+                Tensor own(buffer.data, DType::BF16, {rows_of(lead), count});
+                project(mtp->head, input(lead), own, *rank.workspace, rank.stream);
+                place(lead);
+                for (std::size_t r = 0; r < n; ++r) {
+                    if (r == lead) { continue; }
+                    head_links[base + r]->recv(
+                        buffer.data, std::size_t(rows_of(r)) * std::size_t(count) * 2, slot,
+                        rank.stream);
                     place(r);
                 }
             });
         }
-        for (std::size_t r = 1; r < n; ++r) {
+        for (std::size_t r = 0; r < n; ++r) {
+            if (r == lead) { continue; }
             on(r, [&](RankState& rank) { CUDA_CHECK(cudaEventRecord(rank.join, rank.stream)); });
-            on(0, [&](RankState& rank) {
-                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[r].join, 0));
+            on(lead, [&](RankState& rank) {
+                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[base + r].join, 0));
             });
         }
     }
@@ -8579,7 +8769,7 @@ struct Executor::Impl {
                 // the verification's first position is still staged.
                 const QsaPlan& a = *plan.qsa;
                 const Tensor projection(static_cast<std::byte*>(rank.index_records.p) +
-                                            (qsa_local[i] * columns + verified_columns[j]) *
+                                            (rank.qsa_local[i] * columns + verified_columns[j]) *
                                                 index_rows * 2,
                                         DType::BF16, {a.index.rows, m});
                 const Tensor first(rank.positions + verified_columns[j], DType::I32, {1});
@@ -8974,7 +9164,13 @@ std::uint64_t Executor::ngram_resident_bytes() const noexcept {
 }
 
 std::string Executor::tensor_parallel_routes() const {
-    return impl_->tensor_exchange ? impl_->tensor_exchange->describe() : std::string();
+    std::string out;
+    for (std::size_t stage = 0; stage < impl_->tensor_exchanges.size(); ++stage) {
+        if (!out.empty()) { out += "; "; }
+        out += "stage " + std::to_string(stage) + ": " +
+               impl_->tensor_exchanges[stage]->describe();
+    }
+    return out;
 }
 
 void Executor::reset(std::uint32_t sequence) { impl_->reset(sequence); }

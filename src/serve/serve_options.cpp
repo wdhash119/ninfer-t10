@@ -253,12 +253,12 @@ std::string serve_usage_text(const char* argv0) {
            "  --devices A,B,...             one pipeline stage per listed device, 2..8;\n"
            "                                excludes --device\n"
            "  --stage-layers A,B,...        layers per stage in --devices order (default:\n"
-           "                                split by free memory)\n"
-           "  --tensor-parallel             the --devices share every layer: GDN heads, KV\n"
-           "                                heads, dense FFN rows or MoE experts; head and\n"
-           "                                MTP on the first (Qwen3.5-core models;\n"
-           "                                the other MoE families divide only their routed\n"
-           "                                experts)\n"
+           "                                split by free memory); with TP, each stage\n"
+           "                                uses an equal, contiguous rank group\n"
+           "  --tensor-parallel             divide each layer inside a device group: GDN\n"
+           "                                heads, KV heads, dense FFN rows or MoE experts;\n"
+           "                                with --stage-layers, groups form PP stages\n"
+           "                                (Qwen4 TP+PP requires --spec none)\n"
            "  --tensor-split A,B,...        relative share of each --devices entry (default:\n"
            "                                by each card's measured bandwidth and free memory)\n" +
            std::string(product::kTensorAttentionHelp) + std::string(product::kExpertPlacementHelp) +

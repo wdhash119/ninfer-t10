@@ -144,6 +144,8 @@ struct LoopWeights {
 
 struct TextWeights {
     WeightId token_embedding, output_head;
+    // Full output head replicated to the last stage leader when TP+PP needs run_whole_head.
+    std::optional<WeightId> pipeline_head;
     HyperConnectionWeights final_mixer;
     std::vector<LayerWeights> layers;
     // The loop adapter, rank 0's copy; under tensor parallelism every later rank's in rank_loop
@@ -164,6 +166,8 @@ struct TextWeights {
     std::vector<std::uint64_t> head_rows;
     std::vector<WeightId> head_shares;
     std::vector<HyperConnectionWeights> rank_final_mixers;
+    // Routed expert banks of later TP+PP stages, flattened as (stage - 1) * layers + layer.
+    std::vector<MoeWeights> moe_stages;
 };
 
 // Tensor parallelism: the runs of every layer one rank holds. A rank holds the value heads of its
@@ -270,20 +274,30 @@ public:
 
     [[nodiscard]] const StagePlan& stages() const noexcept { return stages_; }
 
-    // The stage that holds the embedding (the first) and the one that holds the final mixer and
-    // the output head (the last).
-    [[nodiscard]] std::size_t head_rank() const noexcept { return stages_.stages() - 1; }
+    // Physical leader of the last pipeline stage's TP group, and that stage's index.
+    [[nodiscard]] std::size_t head_rank() const noexcept {
+        return (stages_.stages() - 1) * tensor_group_size();
+    }
+    [[nodiscard]] std::size_t head_stage() const noexcept { return stages_.stages() - 1; }
 
     // Tensor parallelism: whether every layer is divided over the ranks, a rank's runs of it, and
     // a rank's weights of layer `layer` (rank 0's are weights().layers) and its token embedding.
     [[nodiscard]] bool tensor_parallel() const noexcept { return !options_.tensor_split.empty(); }
 
-    [[nodiscard]] const TensorShare& share(std::size_t rank) const { return shares_.at(rank); }
+    // Physical ranks in one pipeline stage's TP group. Plain TP has one group with every rank.
+    [[nodiscard]] std::size_t tensor_group_size() const noexcept {
+        return tensor_parallel() ? options_.ranks / stages_.stages() : 1;
+    }
+
+    [[nodiscard]] const TensorShare& share(std::size_t rank) const {
+        return shares_.at(rank % tensor_group_size());
+    }
 
     // The ranks holding sparse-attention KV heads, a prefix.
     [[nodiscard]] std::size_t attention_ranks() const noexcept;
 
     [[nodiscard]] const LayerWeights& layer_weights(std::size_t rank, std::size_t layer) const;
+    [[nodiscard]] const MoeWeights& moe_weights(std::size_t rank, std::uint32_t layer) const;
 
     [[nodiscard]] WeightId embedding(std::size_t rank) const;
 
@@ -308,6 +322,9 @@ public:
 
     [[nodiscard]] const std::optional<MtpWeights>& mtp_weights() const noexcept {
         return mtp_weights_;
+    }
+    [[nodiscard]] const std::optional<MtpWeights>& pipeline_mtp_weights() const noexcept {
+        return pipeline_mtp_weights_;
     }
 
     // The DFlash2 drafter when the model was loaded with it.
@@ -365,6 +382,7 @@ private:
     std::optional<qwen3_5::VisionWeights> vision_weights_;
     std::optional<MtpConfig> mtp_config_;
     std::optional<MtpWeights> mtp_weights_;
+    std::optional<MtpWeights> pipeline_mtp_weights_;
     std::optional<DFlash2Config> dflash2_config_;
     std::optional<DFlash2Weights> dflash2_weights_;
     std::unique_ptr<dspine::Model> dspine_;

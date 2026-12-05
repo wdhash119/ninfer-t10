@@ -214,6 +214,9 @@ struct TensorParallelExchangeOptions {
     // holds a device copy of its slots, rounded, which exchanges of either rounded format need, and
     // the measurement times the routes of partials rounded so (see Routes).
     TensorParallelPartials rounded_partials = TensorParallelPartials::Fp32;
+    // Contiguous rank subset of the same DeviceContext; zero count means every rank.
+    std::size_t rank_offset = 0;
+    std::size_t rank_count = 0;
 };
 
 class TensorParallelExchange {
