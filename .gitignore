@@ -91,3 +91,7 @@ repro/
 third_party/webui/
 # FFmpeg and dav1d release archives fetched by scripts/fetch-media-sources.sh.
 third_party/media-sources/
+
+# Agent working memory (one note per decision/lesson). Local to each working copy: the notes carry
+# machine-specific measurements and are refreshed per investigation, so they are not versioned here.
+.memory/

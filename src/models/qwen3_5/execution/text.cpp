@@ -3173,9 +3173,16 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
         active_causal_attention_envelope_ != nullptr && current[0] != nullptr &&
         current[0]->numel() == T && current[1] != nullptr && current[1]->numel() == T &&
         current[3] == nullptr && T >= 2 * kTensorParallelPieceColumns) {
-        const auto count = std::min<std::int32_t>(
-            static_cast<std::int32_t>(TensorParallelExchange::kPieces),
-            T / kTensorParallelPieceColumns);
+        // Two transfers expose enough of the copy behind the next GEMM without fragmenting the
+        // 4096-column production chunk into four narrow waves. Interleaved 4xT10 measurements on
+        // the q4lynn artifact put two pieces 8.0% (C2/8K), 8.5% (C4/8K), and 11.0% (C4/64K)
+        // ahead of four; three pieces were slower than four. Keep the old width on other tiers.
+        const auto maximum_pieces =
+            ops::device_tier(ctx_.device) == ops::DeviceTier::Turing
+                ? std::min<std::int32_t>(2, TensorParallelExchange::kPieces)
+                : static_cast<std::int32_t>(TensorParallelExchange::kPieces);
+        const auto count = std::min(maximum_pieces,
+                                    static_cast<std::int32_t>(T / kTensorParallelPieceColumns));
         const std::int32_t width = (T + count - 1) / count;
         const std::int32_t step  = (width + 63) / 64 * 64;
         // Which piece first carries each segment's columns: the pieces after it continue the state
@@ -3992,9 +3999,9 @@ bool prefill_batch_probe_enabled() noexcept {
     return on;
 }
 
-// Turing's narrow projection tiles and side-stream synchronization lose to a whole-chunk exchange,
-// so the tier decides; NINFER_TP_PROMPT_PIECES=1 restores the piece schedule for an A/B on a Turing
-// card, and =0 takes it away elsewhere. Rank 0's device answers for the pass: an exchange is
+// Turing's default is a whole-chunk exchange; NINFER_TP_PROMPT_PIECES=1 opts into the measured
+// two-piece schedule used by the staged q4lynn deployment, and =0 takes pieces away elsewhere.
+// Other tiers keep their four-piece schedule. Rank 0's device answers for the pass: an exchange is
 // collective, so all ranks cut it the same way whatever the other cards run.
 bool tensor_parallel_prompt_pieces_enabled(int device) noexcept {
     static const bool on = [device] {

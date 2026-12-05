@@ -159,7 +159,9 @@ build/apps/ninfer-serve /path/to/qwen3_8_27b_nvfp4-quasar-proposal.ninfer \
 ## What changed upstream
 
 Upstream moves fast; this fork takes it in whole merges and measures what lands on a Turing card.
-The most recent batch is **269 commits (`2026-11-20.1` → `cbb6b024`), merged as `8defe44a`**:
+The most recent batch is **8 commits through `6a5a4feb`, merged as `f5c095fc`**: published loop
+adapters for Qwen3.8-Flash-Next and Inkling 2 window-decode splits that fill one wave with at most
+12 splits. The preceding **269-commit batch (`2026-11-20.1` → `cbb6b024`)** added:
 Ternary Bonsai 2.5 (`PTQ1_0`, `PQ2_0`), Inkling 2 Mini with MXFP8 expert banks, Qwen3.8-Flash-Next
 span progress, WDDM expert delivery graphs, Volta far-field attention, qwen4_exp tensor-core prompt
 attention on Turing, an Mbed TLS/cpp-httplib media fetch path, and static CUDA/cuBLAS linking.

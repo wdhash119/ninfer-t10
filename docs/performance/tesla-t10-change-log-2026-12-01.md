@@ -1,11 +1,11 @@
-# Tesla T10 x4 / Qwen3.8-27B 变更与收益汇总（2026-11-27 → 2026-12-01）
+# Tesla T10 x4 / Qwen3.8-27B 变更与收益汇总（2026-11-27 → 2026-12-03）
 
 存档性质：这一份是**台账**，不是分析。上限/达成率的推导在
 `tesla-t10-ceiling-survey-2026-11-27.md`，逐项决策与推翻过程在
 `tesla-t10-optimization-plan-2026-11-27.md`（变更 1–35），夜测原始数据在
 `tesla-t10-p0-night-2026-11-27.md`。本文只回答两个问题：**改了什么**、**换来了多少**。
 
-核对时间：2026-12-01 07:00（机器本地时间）。
+核对时间：2026-12-03 01:35（机器本地时间）。
 
 ---
 
@@ -15,8 +15,8 @@
    新工件，全部否决（两个负向、一个只有 +3%）。
 2. **MTP3 聚合 decode 134 → ~368 tok/s（2.75×）**：并发 2 → 8 贡献 2.40×，int8 decode
    partials 贡献 +14.7%。
-3. **并发 prefill 1,170/1,165 → 1,391/1,359 列/s（+19% / +17%）**：来自 `NINFER_TP_PROMPT_PIECES=1`，
-   代价是零（KV 池不变）。
+3. **并发 prefill 持续提升**：`NINFER_TP_PROMPT_PIECES=1` 先带来 +17~19%；12-03 将 Turing 的
+   4 片改为 2 片后，C2/C4 8K 再快约 8%，C4 64K 再快 11%，代价是零（KV 池与峰值显存不变）。
 4. **单流 decode 没有动**（131.8 tok/s 从头到尾）。所有"少搬字节"类杠杆在这台机器上失效，
    原因见 §5.3。
 5. 已写进引擎但**故意没开**的：two-chunk 共享 prefill pass（被 MTP 挡住）、最后一块 chunk 的
@@ -33,6 +33,7 @@
 | 11-27 → 11-28 | `--max-concurrency 2 → 4 → 8` | C2 聚合 134.0 → C4 246.4（**+84%**）→ C8 322（**2.40×**）；每流只降 9%（67.9 → 62.0） | 改回 `2`/`4` |
 | 11-29 | `--tensor-parallel-decode-partials int8` | C8 聚合 320.5/322.2 → **368.9/367.9（+14.7%）**，7.7 → 6.9 ms/轮（两轮各） | 删掉这个开关（prompt 侧仍是 int8，成对规则要求两边都不宽于对方） |
 | 12-01 | `NINFER_TP_PROMPT_PIECES=1` | 并发 2/4 下 **1,170/1,165 → 1,391/1,359 列/s**，KV 701,888 不变 | 去掉该 env |
+| 12-03 | Turing prompt pieces **4 → 2**（仍由上述 env 启用） | C2/C4 8K **+8.0%/+8.45%**；C4 64K **+11.01%**，wall **-9.77%**；答案逐字相同，decode 不变 | 改回 4；其他架构始终保持 4 |
 | 12-01 | 服务端换**干净树**编译 `2026-11-20.1-328-g272f86f7`（nvcc 13.4.92 / sm_75），`setsid` 分离启动 + 日志落盘 | 修掉"线上 binary 比 HEAD 旧"和"SSH 会话一断服务就没"两个运维隐患 | — |
 
 代码位置：
@@ -161,18 +162,16 @@
 ## 6. 现场状态
 
 ```
-HEAD              9adff1e0（工作区干净）
-线上              pid 1294763，2026-12-01 06:51:41 起
-服务端            build/apps/ninfer-serve  2026-11-20.1-328-g272f86f7（干净树，Dec 1 06:44）
+HEAD              f5c095fc（合入 upstream 6a5a4feb）+ 未提交的两片 prefill 改动
+线上              用户已停服务供 A/B；测试用 18080，结束后无 listener、四卡显存均为 0
+服务端            build/apps/ninfer-serve  2026-12-02.2-63-gf5c095fc-dirty（nvcc 13.4.92 / sm_75）
 权重              qwen3.8-27b-coder390-q4lynnstyle-q8mtp.ninfer
 启动脚本          /public/llm/ninfer-qwen3.8-27b-tuned.sh   [start|stop|status|restart]
-已验证据          health 200；KV 701,888（单-chunk 计划 ⇒ BATCH_STAGED 没混进来）；
-                  NINFER_TP_PROMPT_PIECES=1 从 /proc/<pid>/environ 验明；
-                  启动标定打印 int8 partials 的 peer-write whole 快路；
-                  NIAH 8K/64K/128K 三深度全对
-回退              bash /public/llm/ninfer-qwen3.8-27b.sh
+已验证据          NINFER_TP_PROMPT_PIECES=1；Turing 默认两片；8K/64K NIAH 答案逐字一致；
+                  C2 8K 最终无实验变量对照 1,700.9 tok/s；runtime_mechanisms_test 通过
+回退              git diff 中 text.cpp 的 maximum_pieces 由 2 改回 kPieces
 历史档位          .bak-20261127-pre-c4（C2）→ .bak-20261128-pre-c8（C4）
-                  → .bak-20261129-pre-int8partials（C8）→ 现 tuned（C8 + pieces）
+                  → .bak-20261129-pre-int8partials（C8）→ tuned（pieces）→ 现两片
 ```
 
 运维坑（已进 memory）：`/public/llm/ninfer-qwen3.8-27b.pid` 已过期（写着 1262042，实际 1294763）——
@@ -181,19 +180,48 @@ pid 文件不能当身份判据，要读 `/proc`；起服务一律 `setsid`，`n
 
 ---
 
-## 7. 未闭合项
+## 7. 2026-12-03：Turing prefill 从四片改为两片
+
+此前只测过“整 chunk”与“四片”，没有扫中间点数。本次用同一个 binary、同一个 artifact、MTP3、
+4096 chunk、int8 KV/partials、无 prefix reuse，按 `2 → 4 → 2` 等顺序交错，避免把 build 或时间漂移
+当成收益。
+
+| 点位 | 两片（两轮） | 四片（两轮） | 结果 |
+|---|---|---|---|
+| C2 / 8K prefill | 1,717.3 / 1,705.0 tok/s | 1,588.4 / 1,581.2 tok/s | **约 +8.0%** |
+| C4 / 8K prefill | 1,708.5 / 1,691.4 tok/s | 1,562.6 / 1,571.6 tok/s | **均值 +8.45%** |
+| C4 / 64K prefill | 1,453.8 / 1,335.7 tok/s | 1,274.1 / 1,238.7 tok/s | **均值 +11.01%** |
+| C4 / 64K 整批 wall | 185.55 s（均值） | 205.65 s（均值） | **-9.77%** |
+| C4 / 64K 平均 TTFT | 114.11 s | 125.58 s | **-9.13%** |
+
+C4/8K 的三片只有 1,547.6 / 1,540.1 tok/s，比四片还差，所以不保留通用 cardinality 旋钮，直接把
+**Turing 且启用 pieces** 的片数上限改为 2；其他架构仍为 4，Turing 未启用 pieces 时仍走整 chunk。
+所有 NIAH 请求逐字为 `ORCHID=493817; COLOR=COBALT`，峰值显存不变。最终不带实验变量的 C2/8K
+对照为 1,700.9 tok/s。
+
+最终二进制的 512-token decode 复核：C4/C8 聚合输出均值 **204.1 / 263.8 tok/s（C8 +29.3%）**，
+每流 51.0 / 33.0 tok/s；按 lane 数归一化后的 batch round 为 10.89 / 7.30 ms，acceptance 约
+0.60 / 0.61。与既有 C8 记录一致，本次 prefill 调度没有 decode 回归。原始结果在
+`profiles/bench/t10-plan-20261127/matrix-piece-count*-20261203/` 与
+`matrix-concurrency-final-20261203/`。
+
+---
+
+## 8. 未闭合项
 
 | # | 事项 | 现状 |
 |---|---|---|
 | 1 | **真实流量复核 +14.7%** | 线上 ≥4 lane 的 decode 区间**只有 11-28 那 6 段**（中位 276.3、p90 346.1，即记录里的 276/329 基准）；11-29 晋升后至今没有满道区间。单流中位 45–67 → 11-30 已到 114.4（n=77），但负载混杂，**不算证据**。白天积累后读 `/public/llm/qwen3.8-27b-ninfer.jsonl` |
 | 2 | **GPQA 没跑** | int8 decode partials 的精度证据 = AIME26 n=30（21/30 → 22/30）+ NIAH 三深度。accept 掉了 1.8 个点是"greedy 走另一支"的真机制 ⇒ **代码类任务若回归，先回滚这个开关再找别的原因** |
 | 3 | **共享 prefill pass 的解锁条件** | 给 batched pass 一条按 segment 续接 `initial_mtp_extent` 的路（形状同 pieces 已经为 GDN state 做的 per-segment 续接）。设计在 `docs/maintainer/shared-prefill-pieces-design.md`；判据也写好了：能折两个完整 chunk（≈7,168 列）且文本逐字相同、pair 收益明显超过 1,792 列时测到的 +2.5% —— 否则这条线带数字收掉 |
-| 4 | **`0.93 ms` barrier** | decode 侧唯一还剩量级的代码杠杆（producer epilogue push / consumer prologue await），天花板 ~+15%，代价是同时动两侧 |
-| 5 | **launcher 注释待更新** | 现脚本仍写"C4 CUDA Graph 要求整 128-row GGUF shape；非均匀分片会在捕获时失败"，而实测它**不会**让 C1/C2 捕获失败 |
+| 4 | **8 lane 以上仍保持 MTP** | 当前超过 8 lane 后整轮退成普通 decode；不能把 C16 plain 与 C8 MTP 当同配置比较。要越过 C8，需要扩展 speculative-row 容量并重新测 acceptance 与 round cost |
+
+已关闭的旧候选：`0.93 ms` exchange barrier 的独立探针显示 90% 是 flag latency，peer-read 实测反而慢
+2~5%；launcher 的 CUDA Graph 注释也已更新，不再列为待办。
 
 ---
 
-## 8. 原始数据与可复现性
+## 9. 原始数据与可复现性
 
 - 所有基准脚本与结果在 `profiles/bench/t10-plan-20261127/`（**`profiles/` 在 `.gitignore` 里，只在
   磁盘上、不在版本库**）：`run_night.py`（A–H、R、S 块）、`round_cadence.py`、

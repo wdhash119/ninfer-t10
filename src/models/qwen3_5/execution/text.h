@@ -128,8 +128,9 @@ struct PrefillSegment {
 [[nodiscard]] bool prefill_batch_probe_enabled() noexcept;
 
 // Whether a tensor-parallel prompt pass exchanges its partials in pieces (execution/text.cpp,
-// Pieces). Pieces cost no device memory but lose to a whole-chunk exchange on Turing, so the tier of
-// `device` decides unless NINFER_TP_PROMPT_PIECES says otherwise. Read once per process.
+// Pieces). Pieces cost no device memory. Turing defaults to a whole-chunk exchange; its opt-in
+// schedule uses two pieces, while other tiers keep four. NINFER_TP_PROMPT_PIECES overrides the
+// tier's on/off choice. Read once per process.
 [[nodiscard]] bool tensor_parallel_prompt_pieces_enabled(int device) noexcept;
 
 // How many prompt chunks one shared prefill pass may carry: two only where the probe is on, the model
