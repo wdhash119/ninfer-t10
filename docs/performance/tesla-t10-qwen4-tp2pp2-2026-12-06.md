@@ -61,6 +61,30 @@ stream and 2×2 only for concurrent spec-none workloads.
 Raw results are under
 `/public/llm/models/qwen/ninfer-qwen4-35b-a3b-q4/tuning-2026-12-05/mesh-tp2pp2/`.
 
+## Re-check after the 2026-12-06 upstream merge
+
+The same launch (`PROFILE=mesh`, 131K / 4-way / rk4v4 / spec none / `--stage-layers 20,20`) was
+started on the merged tree (`5894379`, upstream `009f86c48` = `2026-12-05.6`). It came up in 32.3 s
+with the capacity line unchanged — KV 524,288 tokens, 4.40 GiB free on the constrained card, both
+stages measuring their own tensor-parallel exchange — and served `tools/bench/serve_load.py` chat
+profile, 256 tokens per request, a nonce per request so no prefix is shared, after a 1,600-token
+warmup:
+
+| Configuration | Clients | Aggregate tok/s | Steady tok/s | TTFT p50 | ITL p50 / p99 |
+|---|---:|---:|---:|---:|---:|
+| 2TP+2PP, no MTP, merged | 1 | 81.5 | 85.7 | 166 ms | 11.5 / 14.2 ms |
+| 2TP+2PP, no MTP, merged | 2 | 128.2 | 141.4 | 195 ms | 14.0 / 17.3 ms |
+| 2TP+2PP, no MTP, merged | 4 | 171.7 | 197.3 | 568 ms | 20.0 / 39.1 ms |
+
+Against the table above that is +1.0% at one client and +5.3% / +4.1% at two and four, with TTFT
+flat (568 ms against 571 ms at four clients). This re-check drove a live instance through the
+serving port with `serve_load.py` rather than the `run_serve_concurrency.py` rig that produced the
+table, so treat it as a regression gate for the merge, not as a replacement for those rows. The
+stored T10 route catalog (`b5ec17354a974e7f`, 125 keys) was accepted by the merged engine, so no
+recalibration was required; it was measured again only because the cards were idle anyway (125 keys,
+102 routed off the compiled route, 242.6 s). Raw rows are under
+`/public/llm/models/qwen/ninfer-qwen4-35b-a3b-q4/tuning-2026-12-05/mesh-postmerge-20261206-upstream-5894379/`.
+
 ## Launch
 
 `PROFILE=mesh /public/llm/ninfer-qwen4-35b-a3b.sh` selects 131K, four concurrent requests,

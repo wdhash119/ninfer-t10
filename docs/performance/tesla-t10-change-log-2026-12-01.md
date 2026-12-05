@@ -162,10 +162,10 @@
 ## 6. 现场状态
 
 ```
-HEAD              e3a6947（两片 prefill 已提交；其父 f5c095fc 合入 upstream 6a5a4feb）
+HEAD              5894379（合入 upstream 009f86c48 / 2026-12-05.6）；两片 prefill 在 e3a6947
 线上              用户已停服务供 A/B；测试用 18080，结束后无 listener、四卡显存均为 0
 服务端            build/apps/ninfer-serve  2026-12-02.2-63-gf5c095fc-dirty（nvcc 13.4.92 / sm_75；
-                  测的是未提交的两片代码，即现 HEAD e3a6947 的内容）
+                  测的是未提交的两片代码，即 e3a6947、现 HEAD 5894379 的祖先）
 权重              qwen3.8-27b-coder390-q4lynnstyle-q8mtp.ninfer
 启动脚本          /public/llm/ninfer-qwen3.8-27b-tuned.sh   [start|stop|status|restart]
 已验证据          NINFER_TP_PROMPT_PIECES=1；Turing 默认两片；8K/64K NIAH 答案逐字一致；

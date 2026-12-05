@@ -159,9 +159,17 @@ build/apps/ninfer-serve /path/to/qwen3_8_27b_nvfp4-quasar-proposal.ninfer \
 ## What changed upstream
 
 Upstream moves fast; this fork takes it in whole merges and measures what lands on a Turing card.
-The most recent batch is **8 commits through `6a5a4feb`, merged as `f5c095fc`**: published loop
-adapters for Qwen3.8-Flash-Next and Inkling 2 window-decode splits that fill one wave with at most
-12 splits. The preceding **269-commit batch (`2026-11-20.1` → `cbb6b024`)** added:
+The most recent batch is **45 commits through `009f86c48` (upstream `2026-12-05.6`), merged as
+`5894379`**: every request in a prompt pass samples its own first token, a context cache may hold
+more requests than the serving batch, the context lookup widths are sized from the batch (the 8 GB
+tier takes them from the measured route), Qwen4's Vision tower streams over pipeline stages with an
+optional host copy beside the experts, expert streams are built and published outside the global
+lock, and the WDDM graph-replay expert copy is fixed. Its catalog digest did not move, so the
+calibrated T10 profile survived it; the mesh re-check that came with it is in
+[the mesh report](docs/performance/tesla-t10-qwen4-tp2pp2-2026-12-06.md). The preceding **8-commit
+batch (`6a5a4feb`, merged as `f5c095fc`)** published loop adapters for Qwen3.8-Flash-Next and
+Inkling 2 window-decode splits that fill one wave with at most 12 splits. The **269-commit batch
+(`2026-11-20.1` → `cbb6b024`)** added:
 Ternary Bonsai 2.5 (`PTQ1_0`, `PQ2_0`), Inkling 2 Mini with MXFP8 expert banks, Qwen3.8-Flash-Next
 span progress, WDDM expert delivery graphs, Volta far-field attention, qwen4_exp tensor-core prompt
 attention on Turing, an Mbed TLS/cpp-httplib media fetch path, and static CUDA/cuBLAS linking.
@@ -170,7 +178,9 @@ Marlin branch without touching it, and the route catalog gained the `gguf_moe_co
 invalidated the calibrated T10 profile. [The merge
 report](docs/performance/tesla-t10-upstream-merge-2026-11-27.md) carries the measurement, the
 digest move, and the recalibration;
-[2026-11-20](docs/performance/tesla-t10-upstream-merge-2026-11-20.md) is the merge before it.
+[2026-11-20](docs/performance/tesla-t10-upstream-merge-2026-11-20.md) is the merge before it. The
+entry has moved twice since (125 keys, `b5ec17354a974e7f` today); the 2026-12-06 batch is the
+counterexample, a merge whose digest did not move, so the stored entry was accepted as it stood.
 
 ## Where this comes from
 
