@@ -10,7 +10,7 @@ PR #400 predates the public Qwen4-35B-A3B GGUF. The released Unsloth UD-Q8_K_XL 
 
 **How to apply**
 
-Use `qwen3_8_flash_next_gguf` with official config/tokenizer resources and sources `gguf`, `ngram`, `vision`, `mtp`. Keep routed GGUF blocks, encode direct shared experts as Q8_0, and store Qwen4's small GDN beta/alpha projections as BF16. On 4xT10 use `--tensor-parallel --tensor-parallel-prompt-partials int8`, device experts, disk n-gram, INT8 KV, `--prefill-cublas`, and seven adaptive MTP drafts. Qwen4 rejects `--tensor-parallel-decode-partials`. Few-launch GGUF MoE now supports hidden 2048/width 512; keep verification at T<=8. This improved the fixed real-weight request from 54.4 pipeline tok/s to 87.6. The service is on port 8094 with model ID `qwen4-35b-a3b-ud-q8_k_xl`.
+Use `qwen3_8_flash_next_gguf` with official config/tokenizer resources and sources `gguf`, `ngram`, `vision`, `mtp`. Keep routed GGUF blocks, encode direct shared experts as Q8_0, and store Qwen4's small GDN beta/alpha projections as BF16. The Q4 second shard is a symlink to the IQ4_NL engram table and converts through the same recipe. On 4xT10 use TP with INT8 prompt partials, device experts, disk n-gram, INT8 KV, `--prefill-cublas`, and seven adaptive MTP drafts. Upstream 2026-12-05.1 also accepts INT8 decode partials; earlier Qwen4 builds rejected that option. Few-launch GGUF MoE supports hidden 2048/width 512; keep verification at T<=8. The fixed request improved from 54.4 pipeline tok/s to 87.6, then measured 100.1 with upstream 2026-12-05.1 and UD-Q4_K_XL. The current service is on port 8094 with model ID `qwen4-35b-a3b-ud-q4_k_xl`; its artifact is under `/public/llm/models/qwen/ninfer-qwen4-35b-a3b-q4`.
 
 **Related**
 
