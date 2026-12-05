@@ -53,19 +53,18 @@ struct MoeDecodeRecord {
     std::int32_t pairs[8] = {}, columns[8] = {};
 };
 struct MoeDecodePrepArgs {
-    const __nv_bfloat16* m = nullptr; // BF16 [tokens][2560]
-    int tokens             = 0;
-    const std::int32_t* ids = nullptr; // [slots], the first stage's set (ids_a)
+    const __nv_bfloat16* m = nullptr; // BF16 [tokens][k]
+    int k = 2560, tokens   = 0;
+    const std::int32_t* ids = nullptr; // [slots], the first stage's set (ids_a); none at 0 slots
     int slots = 0, per_token = 10;
     MoeDecodeRecord* records = nullptr; // [slots]
-    // The inputs as `type`'s up kernel reads them: q8_1 values [tokens][2560], (d, sum) and the
-    // integer sum of every 32 values [tokens][80].
+    // The inputs as `type`'s up kernel reads them: q8_1 values [tokens][k], (d, sum) and the
+    // integer sum of every 32 values [tokens][k / 32].
     std::int8_t* qs          = nullptr;
     half2* ds                = nullptr;
     int* qsum                = nullptr;
     unsigned long long* zero = nullptr; // zeroed when given
     int zero_count           = 0;
-    int k                    = 2560; // Flash-Next or Qwen4-35B-A3B (2048)
 };
 struct MoeDecodeUpArgs {
     const __nv_bfloat16* m = nullptr; // BF16 [tokens][k]
@@ -83,20 +82,22 @@ struct MoeDecodeUpArgs {
     const std::int8_t* qs          = nullptr;
     const half2* ds                = nullptr;
     const int* qsum                = nullptr;
-    // When given, every block quantizes its 32 middle values of every pair for the down kernel
-    // (transposed when its decoder reads them so) instead of storing them: [slots][640], and
-    // [slots][20] (d, sum) and integer sums. Requires rows to be whole groups of 32.
+    // When given, the middles are also quantized for the down kernel (transposed when its decoder
+    // reads them so): [slots][rows], and [slots][rows / 32] (d, sum) and integer sums. Requires
+    // rows to be whole groups of 32 and `group_done`, a count per slot and group [slots][rows / 32]
+    // that is zero before the launch and left zero after it.
     std::int8_t* middle_qs         = nullptr;
     half2* middle_ds               = nullptr;
     int* middle_qsum               = nullptr;
     bool middle_transposed         = false;
+    unsigned int* group_done       = nullptr;
     // Scanning `ids`, a block row also lists its slot in `write_records` as `record_source`: the
     // first stage (0) every slot, the second (1) the slots it serves.
     MoeDecodeRecord* write_records = nullptr;
     int record_source              = 1;
 };
 struct MoeDecodeDownArgs {
-    int rows = 2560, k = 640; // outputs and expert width; A3B uses 2048 and 512
+    int rows = 2560, k = 640; // the down projection's outputs and inputs
     // A slot is served from table_a when ids_a[slot] >= 0, else from table_b when ids_b[slot] >= 0.
     const std::int32_t* ids_a = nullptr; // null: all expert 0
     const std::int32_t* ids_b = nullptr;
@@ -104,7 +105,7 @@ struct MoeDecodeDownArgs {
     const std::uint8_t* const* table_a = nullptr;
     const std::uint8_t* const* table_b = nullptr;
     std::int64_t row_bytes             = 0;
-    const __nv_bfloat16* middle        = nullptr; // [slots][640]
+    const __nv_bfloat16* middle        = nullptr; // [slots][k]
     const float* weights               = nullptr; // [slots]
     unsigned long long* fixed          = nullptr; // [tokens][rows]
     int tokens                         = 0;

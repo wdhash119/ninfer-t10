@@ -307,7 +307,6 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.prefill_chunk            = options.prefill_chunk;
     engine_options.decode_rounds_per_prefill = options.decode_rounds_per_prefill;
     engine_options.prefill_stall_budget_ms   = options.prefill_stall_budget_ms;
-    engine_options.prefill_fold_hold_ms      = options.prefill_fold_hold_ms;
     engine_options.prefill_stall_round_budget = options.prefill_stall_round_budget;
     engine_options.fast_prefill_kernel      = options.fast_prefill_kernel;
     engine_options.kv_cache                 = options.kv_cache;
@@ -359,7 +358,6 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.expert_placement         = options.expert_placement;
     engine_options.tensor_parallel_transport = options.tensor_parallel_transport;
     engine_options.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
-    engine_options.tensor_parallel_decode_partials = options.tensor_parallel_decode_partials;
     engine_options.invariant_attention      = options.invariant_attention;
     engine_options.expert_residency           = options.expert_residency;
     engine_options.ngram_table                = options.ngram_table;
@@ -430,8 +428,9 @@ void GenerationService::refuse_family_options() const {
     const std::string architecture = engine_->load_summary().architecture;
     const bool own_cache =
         architecture == "Gemma4ForCausalLM" || architecture == "FlintForCausalLM" ||
-        architecture == "DeepseekV41ForCausalLM" || architecture == "Inkling2ForCausalLM" ||
-        architecture == "Qwen4ExpForCausalLM" || architecture == "Qwen4ForCausalLM";
+        architecture == "DeepseekV41ForCausalLM" || architecture == "HYV4FlashForCausalLM" ||
+        architecture == "Inkling2ForCausalLM" || architecture == "Qwen4ExpForCausalLM" ||
+        architecture == "Qwen4ForCausalLM";
     const bool own_cache_file = own_cache && options_.hybrid_cache_flag == "--prefix-cache-file";
     if (!own_cache && !options_.catalog_cache_flag.empty()) {
         throw std::invalid_argument(options_.hybrid_cache_flag +

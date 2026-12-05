@@ -20,6 +20,7 @@
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/deepseek_v41_core.h"
 #include "runtime/engine/flint_core.h"
+#include "runtime/engine/hy4_flash_core.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/gemma4_core.h"
 #include "runtime/engine/qwen4_exp_core.h"
@@ -53,8 +54,8 @@ namespace {
 // the Qwen3.5 load and Program.
 bool own_family_artifact(const std::filesystem::path& path) {
     return runtime::is_gemma4_artifact(path) || runtime::is_flint_artifact(path) ||
-           runtime::is_deepseek_v41_artifact(path) || runtime::is_inkling2_artifact(path) ||
-           runtime::is_qwen4_exp_artifact(path);
+           runtime::is_deepseek_v41_artifact(path) || runtime::is_hy4_flash_artifact(path) ||
+           runtime::is_inkling2_artifact(path) || runtime::is_qwen4_exp_artifact(path);
 }
 
 // Those families keep context caches of their own (context_image_store.h), which the checkpoint
@@ -151,7 +152,8 @@ EngineOptions with_family_attention(EngineOptions options) {
         options.kv_cache = KvCacheStorage::Mxfp8;
     }
     if (options.kv_cache_automatic && (runtime::is_flint_artifact(options.artifact_path) ||
-                                       runtime::is_deepseek_v41_artifact(options.artifact_path))) {
+                                       runtime::is_deepseek_v41_artifact(options.artifact_path) ||
+                                       runtime::is_hy4_flash_artifact(options.artifact_path))) {
         options.kv_cache = KvCacheStorage::BFloat16;
     }
     if (options.kv_cache == KvCacheStorage::Mxfp8 && !inkling2) {
@@ -211,16 +213,6 @@ EngineOptions with_family_attention(EngineOptions options) {
             "--tensor-parallel-prompt-partials applies to Qwen3_5ForCausalLM, "
             "Qwen3_5MoeForCausalLM, Qwen4ExpForCausalLM and Qwen4ForCausalLM artifacts");
     }
-    // Only the Qwen3.5 Program rounds a decode round's partials: Qwen4Exp's executor exchanges them
-    // in FP32 whatever the option asks, so there it would be a silent no-op. `own_family_artifact`
-    // names the families with an Engine core of their own - Qwen4Exp among them, the Qwen3.5 Program
-    // not - so those are exactly the artifacts that must not take this option.
-    if (options.tensor_parallel_decode_partials != TensorParallelPartials::Fp32 &&
-        own_family_artifact(options.artifact_path)) {
-        throw std::invalid_argument(
-            "--tensor-parallel-decode-partials applies to Qwen3_5ForCausalLM and "
-            "Qwen3_5MoeForCausalLM artifacts");
-    }
     return options;
 }
 
@@ -237,11 +229,21 @@ EngineOptions with_family_attention(EngineOptions options) {
 // latent experts and decoders makes a token's step cost enough that MTP's verification pays on
 // prose too (Edge0-120B-q3k on an A40: 1.28 times as fast on prose, 1.84 on code, 1.49 after a
 // 5,415-token document, 1.23 on prose over two tensor-parallel ranks), while eight requests at
-// once decoded 0.84-0.87 times as fast with drafts as without. Inkling 2 drafts with its DSpark
-// drafter whenever it serves one request at a time: three passes of its core make a token's step
-// cost enough that verification pays with device experts too. Three drafts a round adapting from
-// one to three, each round ending after its first draft at or below 0.5, decoded 1.14 times as
-// fast on greedy prose, 1.41 on code and 1.26 after a 5,748-token document on an RTX 3090, and
+// once decoded 0.84-0.87 times as fast with drafts as without. Qwen4-35B-A3B (hidden 2048) drafts
+// with its MTP block with device experts too when it serves one request on one device, two drafts
+// a round ending at the first draft at or below 0.5, through the proposal head of the published
+// artifacts: on an RTX 3090 (UD-IQ4_XS, UD-IQ1_S) 1.35-1.40 times as fast on code, 1.14-1.19 on
+// greedy prose and 1.09-1.15 on prose at the release's sampling; three drafts without the floor
+// were slower than two, on greedy prose (UD-IQ4_XS) slower than none. It keeps the block where the
+// artifact also carries RadixArk's DFlash2 drafter, which on the same card and artifact (four
+// drafts, the floor 0.7, BF16 or Q8_0 projections) decoded an AIME problem with thinking 1.21-1.23
+// times as fast as the block and code without thinking 1.06-1.07 times, but code with thinking
+// 0.92-0.96 times, greedy prose 0.88-0.89, prose with thinking 0.95-0.98 and sampled prose
+// 0.92-0.94. Inkling 2 drafts with its
+// DSpark drafter whenever it serves one request at a time: three passes of its core make a token's
+// step cost enough that verification pays with device experts too. Three drafts a round adapting
+// from one to three, each round ending after its first draft at or below 0.5, decoded 1.14 times
+// as fast on greedy prose, 1.41 on code and 1.26 after a 5,748-token document on an RTX 3090, and
 // 0.99-1.05 times as fast on prose and 1.24 on code at the release's temperature; with slower
 // decode kernels, a fixed three drafts had decoded sampled prose 0.87-0.95 times as fast, one
 // draft 1.06-1.12 times. Its expert parallelism drafts too: the drafter runs on rank 0 and a
@@ -274,16 +276,20 @@ EngineOptions with_family_speculation(EngineOptions options) {
     if (!flash_next && !runtime::is_gemma4_artifact(options.artifact_path)) { return options; }
     const artifact::Reader reader(options.artifact_path);
     const auto& components = reader.directory().components;
-    const bool latent = flash_next && components.at("text").config.contains("latent_moe");
-    if ((options.expert_residency == ExpertResidency::Device &&
-         !(latent && options.max_concurrency == 1)) ||
+    const auto& text  = components.at("text").config;
+    const bool latent = flash_next && text.contains("latent_moe");
+    const bool a3b    = flash_next && !latent && text.contains("num_experts") &&
+                     text.value("hidden_size", std::int64_t{0}) == 2048;
+    const bool device_drafts =
+        options.max_concurrency == 1 && (latent || (a3b && options.devices.size() <= 1));
+    if ((options.expert_residency == ExpertResidency::Device && !device_drafts) ||
         (flash_next && options.expert_residency == ExpertResidency::Disk)) {
         return options;
     }
     const bool stages = options.devices.size() > 1 && !options.tensor_parallel;
     // The block drafter keeps a slot for every request; past kMaximumSpeculativeRows requests MTP
-    // drafts instead.
-    if (flash_next && !stages && components.contains("dflash2") &&
+    // drafts instead. Qwen4-35B-A3B keeps its MTP block beside RadixArk's drafter.
+    if (flash_next && !a3b && !stages && components.contains("dflash2") &&
         options.max_concurrency <= kMaximumSpeculativeRows) {
         speculative.backend      = SpeculativeBackend::DFlash2;
         speculative.draft_tokens = SpeculativeOptions::kAutomaticDFlash2Tokens;
@@ -296,7 +302,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     if (!components.contains("mtp")) { return options; }
     speculative.backend      = SpeculativeBackend::Mtp;
-    speculative.draft_tokens = SpeculativeOptions::kAutomaticDraftTokens;
+    speculative.draft_tokens = a3b && options.expert_residency == ExpertResidency::Device
+                                   ? SpeculativeOptions::kAutomaticDeviceDraftTokens
+                                   : SpeculativeOptions::kAutomaticDraftTokens;
     // Flash-Next's chain stops at an unlikely draft, which the round would likely reject, unless
     // --draft-min-p sets the floor.
     if (flash_next && !speculative.draft_min_p) {
@@ -613,12 +621,13 @@ public:
     // Flint: likewise.
     using FlintCore = runtime::FlintCore;
     using DeepSeekV41Core = runtime::DeepSeekV41Core;
+    using Hy4FlashCore    = runtime::Hy4FlashCore;
     using Inkling2Core    = runtime::Inkling2Core;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>,
                               std::unique_ptr<HybridGenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Gemma4Core>,
                               std::unique_ptr<FlintCore>, std::unique_ptr<DeepSeekV41Core>,
-                              std::unique_ptr<Inkling2Core>>;
+                              std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Inkling2Core>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(runtime::normalize_engine_options(with_family_speculation(
@@ -683,9 +692,26 @@ public:
             finalize_phase.complete();
             return;
         }
+        if (runtime::is_hy4_flash_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "Hy4-Flash", kMaximumConcurrency);
+            auto constructed    = runtime::construct_hy4_flash(options, device);
+            hy4                 = std::move(constructed.instance);
+            load                = std::move(constructed.load);
+            load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
+            model_metadata      = std::move(constructed.model_metadata);
+            sampling_defaults   = hy4->frontend.sampling_defaults();
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(hy4->executor->options().cuda_graphs);
+            StartupPhaseScope finalize_phase(options.startup_observer,
+                                             StartupPhase::EngineFinalize);
+            core = std::make_unique<Hy4FlashCore>(*hy4, device, options);
+            finalize_phase.complete();
+            return;
+        }
         if (options.expert_placement != ExpertPlacement::Contiguous) {
             throw std::invalid_argument("--expert-placement applies to the device experts of "
-                                        "Gemma 4, Flint and Inkling 2");
+                                        "Gemma 4, Flint, Hy4-Flash and Inkling 2");
         }
         if (runtime::is_deepseek_v41_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "DeepSeek-V4.1-Flash", kMaximumConcurrency);
@@ -877,6 +903,7 @@ public:
                               std::is_same_v<CoreState, std::unique_ptr<Gemma4Core>> ||
                               std::is_same_v<CoreState, std::unique_ptr<FlintCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<DeepSeekV41Core>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<Hy4FlashCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Inkling2Core>>) {
                     if (state == nullptr) { throw std::logic_error("Engine core is unavailable"); }
                     f(*state);
@@ -908,6 +935,7 @@ public:
         return gemma      ? gemma->frontend
                : flint    ? flint->frontend
                : deepseek ? deepseek->frontend
+               : hy4      ? hy4->frontend
                : inkling  ? inkling->frontend
                : flash    ? flash->frontend
                           : active->frontend;
@@ -917,6 +945,7 @@ public:
         return gemma      ? gemma->capacity
                : flint    ? flint->capacity
                : deepseek ? deepseek->capacity
+               : hy4      ? hy4->capacity
                : inkling  ? inkling->capacity
                : flash    ? flash->capacity
                           : active->capacity;
@@ -931,6 +960,7 @@ public:
     std::unique_ptr<runtime::Gemma4Instance> gemma;
     std::unique_ptr<runtime::FlintInstance> flint;
     std::unique_ptr<runtime::DeepSeekV41Instance> deepseek;
+    std::unique_ptr<runtime::Hy4FlashInstance> hy4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
     LoadSummary load;
     ModelMetadata model_metadata;
@@ -1189,6 +1219,7 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Gemma4Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::FlintCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::DeepSeekV41Core>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::Hy4FlashCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Inkling2Core>>) {
                 return core->score(std::move(prompt.impl_->value), first_target);
             } else {
@@ -1458,7 +1489,8 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
 bool Engine::runs_branches() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->options.purpose != EnginePurpose::Generation) { return false; }
-    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->inkling) {
+    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->hy4 ||
+        impl_->inkling) {
         return true;
     }
     return impl_->active->program->runs_branched_reads();
@@ -1467,7 +1499,7 @@ bool Engine::runs_branches() const {
 bool Engine::read_endpoints_need_drafting() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->options.purpose != EnginePurpose::Generation || impl_->flash || impl_->gemma ||
-        impl_->flint || impl_->deepseek || impl_->inkling) {
+        impl_->flint || impl_->deepseek || impl_->hy4 || impl_->inkling) {
         return false;
     }
     return impl_->options.speculative.backend != SpeculativeBackend::None;
@@ -1475,7 +1507,8 @@ bool Engine::read_endpoints_need_drafting() const {
 
 std::uint32_t Engine::branch_token_limit() const {
     if (!runs_branches()) { return 0; }
-    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->inkling) {
+    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->hy4 ||
+        impl_->inkling) {
         return std::numeric_limits<std::uint32_t>::max();
     }
     return impl_->active->program->prefill_batch_capacity();
@@ -1510,7 +1543,8 @@ std::uint32_t Engine::concurrent_output_budget(const PreparedPrompt& prompt) con
         throw std::logic_error("concurrent_output_budget requires a Generation Engine");
     }
     if (prompt.impl_ == nullptr) { throw std::invalid_argument("PreparedPrompt is empty"); }
-    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->inkling) {
+    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->hy4 ||
+        impl_->inkling) {
         // One sequence at a time: the whole window past the prompt.
         const std::uint32_t prompt_tokens = prompt.impl_->summary.prompt_tokens;
         return prompt_tokens >= impl_->capacity() ? 0U : impl_->capacity() - prompt_tokens + 1U;

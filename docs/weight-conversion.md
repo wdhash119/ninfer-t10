@@ -75,7 +75,7 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_8_27b_nvfp4_orcarouter` | orcarouter/Qwen3.8-27B-Uncensored-NVFP4 (GPTQ compressed-tensors): imported NVFP4 MLP projections in layers 0-55, per-row FP8 everywhere else; FP8 embedding and output head from BF16 | `quantized` |
 | `bonsai2_27b_ternary` | Ternary Bonsai 2 or 2.5: the Hadamard-rotated ternary text tower, token table and output head kept as stored (PQ2_0 as `t2_g128_fp16`, PTQ1_0 as `gguf_ptq1_0`) with the signs on their Uses; an `-mtp` GGUF's MTP head in its Q4_0 blocks | `ternary` (GGUF), `vision` (mmproj GGUF) |
 | `qwen3_8_27b_gguf` | Every text, embedding, head and MTP tensor in its GGUF block format, byte for byte; an untied BF16 output head as BF16 words | `gguf` (GGUF), `vision` (mmproj GGUF) |
-| `qwen3_8_flash_next_gguf` | Qwen3.8-Flash-Next: every text tensor in its GGUF block format, byte for byte, expert banks expert-major, and the n-gram table's IQ4_NL or Q8_0 rows in the same artifact or in a table artifact of their own; every hyper-connection matrix as ggml Q8_0 rows (the release's BF16 ones re-quantised); the MTP block from an MTP GGUF, its matrices in their blocks | `gguf` (the release's first shard), `ngram` (its second shard), `vision` (mmproj GGUF), `mtp` (an MTP GGUF) |
+| `qwen3_8_flash_next_gguf` | Qwen3.8-Flash-Next or [Qwen4-35B-A3B](qwen4-35b-a3b.md): every text tensor in its GGUF block format, byte for byte, expert banks expert-major, and the n-gram table's IQ4_NL or Q8_0 rows in the same artifact or in a table artifact of their own; every hyper-connection matrix as ggml Q8_0 rows (the release's BF16, Q4_K or Q5_K ones re-quantised); the MTP block from an MTP GGUF or from the model's GGUF, its matrices in their blocks | `gguf` (the release's first shard), `ngram` (its second shard), `vision` (mmproj GGUF), `mtp` (an MTP GGUF; Qwen4-35B-A3B's model GGUF holds its own) |
 | `qwen3_8_flash_next_gguf_preserve` | [Native-source preservation](flash-next-native-dflash2.md): encoded expert grids, FP32 norm gamma and decay, Basalt HC8 rounding and BF16 prefill injection; explicit `--compat-bf16` for the source recipe's compatibility casts | `gguf`, `ngram` (GGUF or NVIDIA FP8 PLE safetensors), optional `vision` and `mtp` |
 | `qwen3_8_flash_next` | Qwen3.8-Flash-Next or [Qwen4-35B-A3B](qwen4-35b-a3b.md) from its safetensors checkpoint: routed experts' gate and up Q4 and down Q5, the shared expert, attention and Gated DeltaNet Q8, embedding Q8, head Q6, the MTP block's routed experts Q4 and its other projections BF16; the n-gram table as FP8 rows or IQ4_NL rows | `ngram` (the checkpoint's BF16 table shards or an IQ4_NL table GGUF), `mtp` (safetensors) |
 | `qwen3_8_flash_next_q8` | The same with every routed and shared expert, the MTP block's too, as GGUF Q8_0 banks, which disk residency and tensor parallelism need | as `qwen3_8_flash_next` |
@@ -403,6 +403,18 @@ reference rounding, which halves the largest share of a decoded token's weight r
 runtime options and measurements:
 [Qwen3.8-Flash-Next](qwen3-8-flash-next.md).
 
+### Qwen4-35B-A3B GGUF releases
+
+`qwen3_8_flash_next_gguf` reads Unsloth's Qwen4-35B-A3B GGUFs with the release's `config.json` and
+`tokenizer-compat` files as `--model`. Each quantized release is two shards, the model and the
+n-gram table (IQ4_NL, Q5_1 or Q8_0 rows of 128 values; the runtime decodes IQ4_NL and Q8_0 rows,
+not Q5_1). The model shard holds the MTP block after the 40 layers (`nextn_predict_layers` 1),
+which the `mtp` component reads without `--source mtp`, and llama.cpp's concatenated matrices
+(`attn_qkv_gate`, `ssm_beta_alpha`, `hc_{attn,ffn}_down_inject`), which the converter splits by
+rows. Hyper-connection matrices that a release stores in Q4_K or Q5_K become Q8_0 rows, as
+Flash-Next's BF16 ones do.
+Commands, the published conversions and their checks: [Qwen4-35B-A3B](qwen4-35b-a3b.md).
+
 ### Edge0 release folders
 
 `edge0_pack` ([`edge0.py`](../tools/convert/edge0.py)) imports an Edge0 release folder
@@ -428,8 +440,9 @@ Commands, the accepted geometry and the checks: [Dense Qwen4](qwen4-dense.md).
 through the Flash-Next converter, which takes its config's hidden width of 2048 and 256 experts of
 width 512. The second writes the experts as GGUF Q8_0 banks, so its artifact takes disk residency
 and tensor parallelism. A checkpoint whose regular tokenizer files are in `tokenizer-compat/` (the
-root holding a tiktoken vocabulary) is read from there. Commands, the accepted geometry and the
-checks:
+root holding a tiktoken vocabulary, as in the release) is read from there. Both recipes bind every
+parameter of the release from its safetensors headers; neither has converted its weights. Commands,
+the accepted geometry and the checks:
 [Qwen4-35B-A3B](qwen4-35b-a3b.md).
 
 ### Gemma 4 GGUF releases

@@ -1024,6 +1024,33 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
     return out;
 }
 
+// The artifact's indexed proposal head over the public tokens, for the MTP block's drafts.
+ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t public_tokens) {
+    const auto& proposal = b.binder.reader().directory().component("text").proposal;
+    if (!proposal) {
+        throw artifact::ArtifactError("--lm-head-draft: the artifact stores no proposal head");
+    }
+    if (!proposal->indexed || proposal->rows < 2 || proposal->rows > public_tokens) {
+        throw artifact::ArtifactError(
+            "the proposal head must index 2 to " + std::to_string(public_tokens) +
+            " public tokens");
+    }
+    ProposalWeights out;
+    out.rows      = static_cast<std::uint32_t>(proposal->rows);
+    out.head      = b.parameter("proposal/head", {proposal->rows, c.hidden_size},
+                                {"mtp/final_hidden"});
+    out.token_ids = b.direct("proposal/token_ids", {proposal->rows}, QType::INT32);
+    std::set<std::int32_t> unique;
+    for (const auto id :
+         b.binder.values(b.at(out.token_ids).reference.binding, QType::INT32).integers()) {
+        if (id < 0 || std::uint32_t(id) >= public_tokens || !unique.insert(id).second) {
+            throw artifact::ArtifactError(
+                "proposal token IDs must be unique and in the public domain");
+        }
+    }
+    return out;
+}
+
 // Every parameter a layer owns, which moves with it to its stage.
 std::vector<WeightId> layer_weights(const LayerWeights& layer, bool with_experts) {
     std::vector<WeightId> out;
@@ -1134,6 +1161,7 @@ std::vector<WeightId> mtp_parameters(const MtpWeights& mtp, bool with_experts) {
     std::vector<WeightId> out = layer_weights(mtp.layer, with_experts);
     out.insert(out.end(), {mtp.embedding_norm, mtp.hidden_norm, mtp.fc_embedding, mtp.fc_hidden,
                            mtp.final_mixer.norm, mtp.final_mixer.down, mtp.final_mixer.up});
+    if (mtp.proposal) { out.insert(out.end(), {mtp.proposal->head, mtp.proposal->token_ids}); }
     return out;
 }
 
@@ -1274,6 +1302,7 @@ std::vector<double> default_tensor_split(const artifact::Reader& reader, const L
         reader,
         [&](std::string_view name) {
             return name.starts_with("text/") || (options.mtp && name.starts_with("mtp/")) ||
+                   (options.proposal && name.starts_with("proposal/")) ||
                    (options.dflash2 && name.starts_with("dflash2/")) ||
                    (options.vision && name.starts_with("vision/"));
         },
@@ -1325,7 +1354,9 @@ bool is_qwen4_exp(const artifact::Reader& reader) {
 }
 
 const char* family_name(const TextConfig& config) noexcept {
-    return config.dense() ? "dense Qwen4" : "Qwen3.8-Flash-Next";
+    if (config.dense()) { return "dense Qwen4"; }
+    // A MoE model at hidden 2048 is Qwen4-35B-A3B; Flash-Next and Edge0 run at 2560.
+    return config.hidden_size == 2048 ? "Qwen4-35B-A3B" : "Qwen3.8-Flash-Next";
 }
 
 // Host GGUF experts (Residency::PinnedOrFiles): when the pinned block holds every one, they stay
@@ -1424,6 +1455,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                         "(--components text,vision)");
         }
         vision_config = qwen3_5::parse_vision_config(reader.directory());
+    }
+    if (options.proposal && !options.mtp) {
+        throw std::invalid_argument("--lm-head-draft drafts with the MTP block (--spec mtp)");
     }
     std::optional<MtpConfig> mtp_config;
     if (options.mtp) {
@@ -1566,7 +1600,12 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         if (config.loop) { weights.rank_loop.push_back(bind_loop(b, config, rank, &share)); }
     }
     std::optional<MtpWeights> mtp_weights;
-    if (mtp_config) { mtp_weights = bind_mtp(b, config, *mtp_config, options.experts, {}); }
+    if (mtp_config) {
+        mtp_weights = bind_mtp(b, config, *mtp_config, options.experts, {});
+        if (options.proposal) {
+            mtp_weights->proposal = bind_proposal(b, config, resources.public_token_count);
+        }
+    }
     std::optional<DFlash2Weights> dflash2_weights;
     if (dflash2_config) { dflash2_weights = bind_dflash2(b, config, *dflash2_config); }
     // The tower stays on rank 0, with the token embedding its output joins.

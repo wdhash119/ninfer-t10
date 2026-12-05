@@ -301,8 +301,8 @@ the same options, and the Docker image's `serve` command takes them with the fil
 With device experts every expert runs on the GPU. With GGUF host and disk experts, by default the
 CPU computes a share of the missing experts of each call of up to eight tokens, and with host
 experts of those with at most eight pairs in calls of up to 64 ([the CPU share](#the-cpu-share));
-host experts draft with the artifact's DFlash2 drafter, four tokens a round, or without one with its
-MTP block, three ([DFlash2](#dflash2-speculative-decoding), [MTP](#mtp-speculative-decoding)); and
+host experts draft with the artifact's DFlash2 drafter, four tokens a round, or without one (or on
+Qwen4-35B-A3B) with its MTP block, three ([DFlash2](#dflash2-speculative-decoding), [MTP](#mtp-speculative-decoding)); and
 the sparse-attention KV past 32,768 positions streams from host memory ([streamed
 KV](#streamed-sparse-attention-kv)), which leaves the device memory to the expert cache.
 Native-format experiments are retained for reference. The existing GGUF artifacts support both host
@@ -829,13 +829,15 @@ with the block and host experts drafts up to three tokens a round with `--draft-
 verification window's routes share the layer's missing experts, which the CPU computes while the
 cached ones run; a round of several requests verifies at most 64 tokens,
 [below](#mtp-with-several-requests)), unless it also carries the DFlash2 drafter, which then drafts
-on one device ([DFlash2](#dflash2-speculative-decoding)); with disk experts it decodes without
+on one device ([DFlash2](#dflash2-speculative-decoding); a Qwen4-35B-A3B artifact keeps its MTP
+block); with disk experts it decodes without
 drafts ([below](#mtp-with-several-requests)), and `--spec none` decodes without drafts. An
 [Edge0](edge0.md#drafting) artifact also drafts with device experts when the engine serves one
-request at a time. Decoding
+request at a time, and a [Qwen4-35B-A3B](qwen4-35b-a3b.md#running) artifact then drafts two tokens
+a round on one device. Decoding
 requests then run rounds: the MTP block (one more sparse-attention layer with its own 512-expert
-MoE, its own final mixer and the model's head) drafts N tokens from the stack the model left at the
-request's last position (the head's argmax at each step; with `--gumbel-sampling` a sampled
+MoE, its own final mixer and the model's head, or the artifact's proposal head) drafts N tokens
+from the stack the model left at the request's last position (the head's argmax at each step; with `--gumbel-sampling` a sampled
 request's draw under the target's keyed noise, [coupled draws](cli.md#speculative-decoding)), the
 model verifies the last sampled token
 and the N drafts in one pass, and the acceptance keeps the drafts while they equal the model's own
@@ -881,7 +883,15 @@ rounds together, one MTP pass for all of them per draft and one verification pas
 without drafts when its prompt ends with a media token, near the end of its context, with one token
 left in its output or thinking budget, and while a `--post-thinking` request still reasons. N-gram
 copy proposals (`--ngram-draft-tokens`) are not available for this model; a nonzero
-`--mtp-attention-window` and `--lm-head-draft` are refused.
+`--mtp-attention-window` is refused.
+
+An artifact converted with `--proposal` stores a proposal head: 131,072 rows of the output head in
+its own blocks, for the tokens that the repository's frequency ranking lists first
+([Speculative decoding](cli.md#speculative-decoding)). The MTP block's drafts then project through
+those rows instead of the whole head, and a draft's probability for `--draft-min-p` is taken over
+them; `--full-draft-head` keeps the whole head and `--lm-head-draft` requires the proposal head.
+[Qwen4-35B-A3B](qwen4-35b-a3b.md#speed-on-an-rtx-3090) measures it; the published Flash-Next and
+Edge0 artifacts store none.
 
 With `--lookup-ngram N`, a request whose last `N` tokens (the token it feeds next last) appeared
 earlier in its sequence proposes what followed them then, up to the round's width (`--draft-tokens`,
@@ -948,15 +958,17 @@ under `--spec mtp`.
 carries it ([Convert](#convert)); without it the engine refuses to start, and the MTP block, if the
 artifact has one, is not loaded. The drafter is five sliding-window layers of the model's width
 conditioned on the model's own states: after each of blocks 5, 15, 25, 35 and 45 the mean of the
-four hyper-connection streams is kept for every committed position and projected into each
+four hyper-connection streams (the feature the drafter's config names,
+[`target_feature`](maintainer/dflash.md#qwen38-flash-next)) is kept for every committed position and projected into each
 layer's ring of the last 2,048 positions (40 MiB a request). A round proposes all N drafts in one
 pass over the last token and N masks, through the model's head and a selector that walks the 16
 likeliest tokens of each position. The model verifies them as it verifies MTP's drafts, with the
 same acceptance, so every committed token is the model's own draw. `--draft-min-p P` verifies up
 to the first draft whose selector confidence (its weight among the 16) is at or below P. A single
 request's proposal and its commits run from CUDA Graphs captured at startup. `--lookup-ngram N`
-proposes from the context in place of the drafter as it does under MTP; `--adaptive-mtp` needs
-`--spec mtp`, and pipeline stages are refused. The drafter's mathematics is in
+proposes from the context in place of the drafter as it does under MTP; `--adaptive-mtp` picks
+a lone request's draft width up to `--draft-tokens` from measured survival and round time, and
+pipeline stages are refused. The drafter's mathematics is in
 [DFlash and DFlash2](maintainer/dflash.md#qwen38-flash-next).
 
 `--spec dspine --draft-model PATH --draft-tokens N` drafts instead with a
@@ -1004,8 +1016,9 @@ not.
 - A layer's projections of one input run together: the GGUF ones quantize the input to q8_1 once,
   and the BF16 ones that a call of up to eight tokens runs as vector products (a Gated DeltaNet
   layer's `a` and `b`) share one launch. The router's top-10 selection for up to eight tokens runs
-  in its logits launch, in the CTA that finishes last. Each product and selection keeps the bits of
-  its own launch.
+  in its logits launch, in the CTA that finishes last: each lane sorts its logits once (sixteen of
+  512 experts, eight of 256) and the ten rounds take the lanes' sorted heads ([measurements](qwen4-35b-a3b.md#speed-on-an-rtx-3090)).
+  Each product and selection keeps the bits of its own launch.
 - The 512-expert MoE groups each layer's (token, expert) pairs by expert on the GPU and runs one
   pass over each selected expert's rows for all of its tokens, through device tables of expert base
   pointers: an expert is read wherever the table points, in device memory, a cache slot or the

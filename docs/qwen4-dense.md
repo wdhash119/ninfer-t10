@@ -6,7 +6,8 @@ NInfer runs dense Qwen4 (`Qwen4ForCausalLM`, the text component of
 layer and in the MTP block in place of the MoE, and no PLE. It is a form of the Flash-Next family:
 the same load, executor, Engine core, frontend, context cache, MTP drafting and tensor parallelism.
 
-No dense Qwen4 checkpoint is public (checked 2026-12-03). transformers implements the model since
+No dense Qwen4 checkpoint is public (checked 2026-12-04: Qwen's only Qwen4 releases are
+[Qwen4-35B-A3B](qwen4-35b-a3b.md) and its FP8 form). transformers implements the model since
 its pull request 51678 (merged 2026-12-03; `Qwen4Config`, `Qwen4ForConditionalGeneration`):
 Flash-Next's blocks with a SwiGLU MLP and without PLE, the Gated DeltaNet output gated by
 `output_gate_type` or, where the config leaves it out, by `hidden_act` (SiLU). The converter takes
@@ -67,7 +68,7 @@ python3.11 -m tools.convert --model models/Qwen4-27B --recipe qwen4_dense \
 ```
 
 A checkpoint whose root has no `tokenizer.json` but a `tokenizer-compat` folder with one (the form
-of the original Qwen4 MoE checkpoints, [Qwen4-35B-A3B](qwen4-35b-a3b.md)) gives the tokenizer, its
+of the [Qwen4-35B-A3B](qwen4-35b-a3b.md) release) gives the tokenizer, its
 config and its chat template from that folder. A template that writes the answer right after
 `</think>`, as the 35B's does, is read at startup the same way
 ([chat template](qwen4-35b-a3b.md#chat-template)).

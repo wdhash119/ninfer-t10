@@ -179,7 +179,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
     const artifact::Reader reader(options.artifact_path, overlays);
     const auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
-    // Qwen3.8-Flash-Next or dense Qwen4, in messages.
+    // Qwen3.8-Flash-Next, Qwen4-35B-A3B or dense Qwen4, in messages.
     const std::string family = models::qwen4_exp::family_name(text);
     if (options.prefill_stall_budget_ms != 0) {
         throw std::invalid_argument(family + " sizes its own prefill steps; "
@@ -243,16 +243,26 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (!drafts && speculative.ngram_draft_tokens != 0) {
         throw std::invalid_argument("n-gram copy proposals are not available for " + family);
     }
-    if (speculative.mtp_attention_window.value_or(0) != 0 ||
-        speculative.proposal_head == ProposalHead::Optimized || speculative.ngram_archive_bytes != 0) {
-        throw std::invalid_argument(family + "'s MTP drafting has no --mtp-attention-window, "
-                                    "--lm-head-draft or n-gram archive");
+    if (speculative.mtp_attention_window.value_or(0) != 0 || speculative.ngram_archive_bytes != 0) {
+        throw std::invalid_argument(family + "'s MTP drafting has no --mtp-attention-window or "
+                                    "n-gram archive");
     }
+    // The MTP block's drafts project through the artifact's proposal head when it stores one
+    // (--lm-head-draft requires it), unless --full-draft-head asks for the whole head.
+    const bool stored_proposal = reader.directory().component("text").proposal.has_value();
+    if (speculative.proposal_head == ProposalHead::Optimized && (!mtp || !stored_proposal)) {
+        throw std::invalid_argument(
+            mtp ? "--lm-head-draft: the artifact stores no proposal head (convert it with "
+                  "--proposal)"
+                : family + " drafts through a proposal head with its MTP block only (--spec mtp)");
+    }
+    const bool proposal =
+        mtp && stored_proposal && speculative.proposal_head != ProposalHead::Full;
     if (speculative.lookup_ngram != 0 && !drafts) {
         throw std::invalid_argument("--lookup-ngram requires --spec mtp, dflash2 or dspine");
     }
-    if (speculative.mtp_policy == MtpDraftPolicy::Adaptive && !mtp) {
-        throw std::invalid_argument("--adaptive-mtp requires --spec mtp");
+    if (speculative.mtp_policy == MtpDraftPolicy::Adaptive && !drafts) {
+        throw std::invalid_argument("--adaptive-mtp requires --spec mtp, dflash2 or dspine");
     }
     if (options.context_cache.disk_kv_directstorage) {
         throw std::invalid_argument(family +
@@ -338,6 +348,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
     load.vision       = options.enable_vision;
     load.mtp          = mtp;
+    load.proposal     = proposal;
     load.dflash2      = dflash2;
     load.loop_depth   = options.loop_depth;
     if (dspine) { load.dspine = speculative.draft_model; }
@@ -517,9 +528,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             contrast = line;
         }
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Qwen3.8-Flash-Next: loop adapter, core layers %u-%u in %u pass(es), "
+                           "%s: loop adapter, core layers %u-%u in %u pass(es), "
                            "%zu layer visits a token%s",
-                           loop->core_begin, loop->core_end - 1, loop->passes,
+                           family.c_str(), loop->core_begin, loop->core_end - 1, loop->passes,
                            loop->visits.size(), contrast.c_str());
     }
     if (model->tensor_parallel()) {
@@ -548,10 +559,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         } else {
             publish_diagnostic(
                 options.diagnostic_observer, DiagnosticLevel::Info,
-                "Qwen3.8-Flash-Next: tensor parallelism, by device Gated DeltaNet key "
+                "%s: tensor parallelism, by device Gated DeltaNet key "
                 "heads %s, sparse-attention KV heads %s, %s %s, shared-expert "
                 "middle %s, head rows %s",
-                keys.c_str(), kv.c_str(),
+                family.c_str(), keys.c_str(), kv.c_str(),
                 model->config().latent_moe
                     ? "latent groups cut in each layer nearest the routed experts' shares"
                     : "routed experts",
@@ -571,14 +582,15 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                 ? std::string("split by measured speeds")
                 : std::to_string(1.0F - *options.hybrid_experts.dma_share) + " of them";
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Qwen3.8-Flash-Next: the CPU computes missing experts (%s; %s)",
+                           "%s: the CPU computes missing experts (%s; %s)", family.c_str(),
                            cpu.c_str(), share.c_str());
     }
     if (drafts) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "%s: %s speculative decoding, %u drafts a round", family.c_str(),
+                           "%s: %s speculative decoding, %u drafts a round%s", family.c_str(),
                            dflash2 ? "DFlash2" : (dspine ? "DSpine" : "MTP"),
-                           speculative.draft_tokens);
+                           speculative.draft_tokens,
+                           proposal ? ", through the proposal head" : "");
         if (speculative.ngram_draft_tokens != 0) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                "%s drafts with its %s only; n-gram copy proposals "
@@ -2263,6 +2275,20 @@ struct Qwen4ExpCore::Impl {
         if (step) { feed_prompt(request, *step); }
     }
 
+    // The next position after `from` whose state is kept (anchor, shared prefix checkpoint, or
+    // prompt end).
+    [[nodiscard]] static std::uint32_t prefill_state_at(const Request& r, std::uint32_t from) {
+        const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
+        std::uint32_t until = from < r.anchor_at ? r.anchor_at : prompt_n;
+        for (const std::uint32_t frontier : r.shared_at) {
+            if (frontier > from) {
+                until = std::min(until, frontier);
+                break;
+            }
+        }
+        return until;
+    }
+
     // Runs the request's prompt step alone.
     void feed_prompt(const std::shared_ptr<Request>& request, PromptStep step) {
         Request& r          = *request;
@@ -2281,11 +2307,13 @@ struct Qwen4ExpCore::Impl {
             slot.anchor_media.clear();
             cut = {.tokens = step.cut - r.prefilled, .state = &slot.snapshot};
         }
+        const std::uint32_t state_at =
+            prefill_state_at(r, step.cut != 0 ? step.cut : r.prefilled);
         // Only the prompt's last step leaves logits (end_prefill samples them).
         {
             const SpanSharesScope shares(span_shares, {{&r, r.prefilled, n}});
             executor.forward(r.slot, prompt.subspan(r.prefilled, n),
-                             r.prefilled + n < prompt_n ? 0 : 1, next, cut);
+                             r.prefilled + n < prompt_n ? 0 : 1, next, cut, state_at);
         }
         end_prefill(request, n, 0, 1, step.cut);
     }
@@ -2370,7 +2398,8 @@ struct Qwen4ExpCore::Impl {
                 {.sequence = p.request->slot,
                  .tokens   = std::span<const TokenId>(p.request->prompt_tokens)
                                  .subspan(p.request->prefilled, p.tokens),
-                 .logits   = p.request->prefilled + p.tokens >= p.request->prompt_tokens.size()});
+                 .logits   = p.request->prefilled + p.tokens >= p.request->prompt_tokens.size(),
+                 .state_at = prefill_state_at(*p.request, p.request->prefilled)});
         }
         // The last piece's next step's table rows are read while this one runs.
         const Request& last  = *packed.back().request;

@@ -159,37 +159,47 @@ struct GgufMoeSide {
 };
 
 /**
- * The decode form, up to eight tokens over Flash-Next banks (hidden 2560) or A3B banks (hidden
- * 2048) whose gate and up share a block type: the same
- * sum in a few launches instead of a sort, memsets, activation passes and a store per bank, with
- * every row's arithmetic unchanged (moe_experts_gguf takes it whenever it applies). begin runs the
- * pairs whose `ids` entry is non-negative and the shared expert; decode_missing adds the up rows of
- * the pairs `ids` of a second stage lists, through `banks` (missing experts staged elsewhere);
- * finish runs every down row from the two id sets and their banks, adds external products and
- * stores y. The workspace scope stays open from begin to finish. Given a side stream, begin runs
- * the shared expert there and finish waits for it; a null `shared` runs no shared expert.
+ * The decode form, up to eight tokens over banks of hidden 2560 (Qwen3.8-Flash-Next: experts 640
+ * wide, ten a token) or 2048 (Qwen4-35B-A3B: 512 wide, eight a token) whose gate and up share a
+ * block type and whose down rows split into whole blocks: the same sum in a few launches instead of
+ * a sort, memsets, activation passes and a store per bank, with every row's arithmetic unchanged
+ * (moe_experts_gguf takes it whenever it applies). begin runs the pairs whose `ids` entry is
+ * non-negative and the shared expert; decode_missing adds the up rows of the pairs `ids` of a
+ * second stage lists, through `banks` (missing experts staged elsewhere); finish runs every down
+ * row from the two id sets and their banks, adds external products and stores y. The workspace
+ * scope stays open from begin to finish. Given a side stream, begin runs the shared expert there
+ * and finish waits for it; a null `shared` runs no shared expert. open, before the call's routing,
+ * takes the call's buffers and prepares its inputs and sum on the side stream (they read only m),
+ * beside the router; begin given the opened state waits for them and lets the up blocks list the
+ * pairs. The sum is the same.
  */
 struct GgufMoeDecode {
     std::int32_t tokens       = 0;
-    void* middle              = nullptr; // BF16 [tokens * top_k][expert width]
-    void* shared_middle       = nullptr; // BF16 [tokens][shared expert width]
-    unsigned long long* fixed = nullptr; // [tokens][hidden] and a completion counter
+    std::int32_t hidden = 0, width = 0, top = 0; // the banks' geometry, from begin
+    void* middle              = nullptr; // BF16 [tokens * top][width]
+    void* shared_middle       = nullptr; // BF16 [tokens][width]
+    unsigned long long* fixed = nullptr; // [tokens][hidden], a completion counter, group counts
     // The call's preparation: every slot's pairs, the tokens' inputs and the pairs' middles
     // quantized once for all blocks.
     void* records = nullptr;
     void* inputs  = nullptr;
     void* middles = nullptr;
     cudaEvent_t join = nullptr; // the shared expert's side stream, when it ran on one
+    cudaEvent_t prepared = nullptr; // open's preparation on the side stream, until begin
 };
 [[nodiscard]] bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks,
                                                      std::int32_t tokens);
 [[nodiscard]] std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t tokens);
-[[nodiscard]] GgufMoeDecode moe_experts_gguf_decode_begin(const Tensor& m, const Tensor& ids,
-                                                          const Tensor* shared,
-                                                          const GgufMoeWeights& banks,
-                                                          WorkspaceArena& workspace,
-                                                          cudaStream_t stream,
-                                                          const GgufMoeSide* side = nullptr);
+[[nodiscard]] GgufMoeDecode moe_experts_gguf_decode_open(const Tensor& m,
+                                                         const GgufMoeWeights& banks,
+                                                         WorkspaceArena& workspace,
+                                                         cudaStream_t stream,
+                                                         const GgufMoeSide& side);
+[[nodiscard]] GgufMoeDecode
+moe_experts_gguf_decode_begin(const Tensor& m, const Tensor& ids, const Tensor* shared,
+                              const GgufMoeWeights& banks, WorkspaceArena& workspace,
+                              cudaStream_t stream, const GgufMoeSide* side = nullptr,
+                              const GgufMoeDecode* opened = nullptr);
 void moe_experts_gguf_decode_missing(const GgufMoeDecode& state, const Tensor& m,
                                      const Tensor& ids, const GgufMoeWeights& banks,
                                      cudaStream_t stream);

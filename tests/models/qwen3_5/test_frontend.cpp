@@ -4895,10 +4895,11 @@ int test_gemma_forced_tool_call() {
 }
 
 // Qwen4's compact reasoning layout. tests/fixtures/qwen4/chat_template.jinja is the Qwen4-35B-A3B
-// compatibility template as ggml-org/llama.cpp ships it (models/templates/Qwen4-35B-A3B.jinja at
-// 74e7f44650, MIT; the notice is third_party/llama-jinja/LICENSE). It renders every conversation
-// of tests/fixtures/qwen4/chat_cases.json as transformers' Jinja environment renders it (the
-// fixture's `expected`, written by jinja2 3.1.6), at each effort the frontend maps onto the
+// release's compatibility template (Qwen/Qwen4-35B-A3B tokenizer-compat/chat_template.jinja at
+// 849378c8, Apache-2.0) with LF line ends: the release stores CRLF, which the Jinja lexer reads as
+// LF. llama.cpp ships the same rendering as models/templates/Qwen4-35B-A3B.jinja. It renders every
+// conversation of tests/fixtures/qwen4/chat_cases.json as transformers' Jinja environment renders
+// it (the fixture's `expected`, written by jinja2 3.1.6), at each effort the frontend maps onto the
 // template's xhigh, high, low and off. It writes a closed block as `<think>R</think>C`, so the
 // model's </think> token closes the reasoning whatever follows it.
 const std::string& qwen4_template_source() {
