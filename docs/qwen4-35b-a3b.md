@@ -576,8 +576,10 @@ device experts at 65,130.
 
 With device experts on one GPU, the sparse-attention KV streams from pinned host memory, as with
 host experts, where every position's KV would take more than half the device memory free after the
-weights (`--kv-resident auto`, the default): 32,768 positions' blocks stay on the device. The
-longer contexts then run with every expert on the device. Another RTX 3090 (350 W; Ryzen 9 7945HX,
+weights (`--kv-resident auto`, the default): 32,768 positions' blocks stay on the device, 16,384
+where a drafter runs and the indexer would take more than half that memory, which then also scores
+a prompt chunk's queries in spans ([streamed KV](qwen3-8-flash-next.md#streamed-sparse-attention-kv)).
+The longer contexts then run with every expert on the device. Another RTX 3090 (350 W; Ryzen 9 7945HX,
 PCIe 4.0 x16, driver 610.57.04) and another RTX 5090 (575 W; Ryzen 9 9950X3D, PCIe 5.0 x16, driver
 595.112.07) ran the prompts above, at 1,048,098 tokens also with host experts on the same host:
 
@@ -585,7 +587,7 @@ PCIe 4.0 x16, driver 610.57.04) and another RTX 5090 (575 W; Ryzen 9 9950X3D, PC
 |---|---:|---|---:|---:|---:|---:|
 | RTX 3090 | 261,666 | GPU | 4.64k | 135.9 | 179.6 (2.18) | 164.7 (2.06) |
 | RTX 3090 | 523,810 | GPU | 3.79k | 123.6 | 153.2 (2.12) | 135.4 (1.87) |
-| RTX 3090 | 1,048,098 | GPU | 1.97k | 107.6 | out of memory | out of memory |
+| RTX 3090 | 1,048,098 | GPU | 1.97k | 107.6 | see below | see below |
 | RTX 3090 | 1,048,098 | host | 3.35k | 95.5 | not run | not run |
 | RTX 5090 | 1,048,098 | GPU | 8.16k | 174.0 | 229.0 (2.35) | not run |
 | RTX 5090 | 1,048,098 | host | 8.59k | 160.9 | not run | not run |
@@ -596,9 +598,28 @@ At 261,666 and 523,810 tokens the RTX 3090 drafts with every expert on the devic
 the RTX 5090, but ran the prompt slower: 1.97k tok/s instead of 3.35k on the RTX 3090 (532 seconds
 instead of 313, with the same prompt chunks and KV blocks on the device and 2.5 GiB of workspace
 instead of 2.9; not profiled) and 8.16k instead of 8.59k on the RTX 5090. For a prompt that long the
-RTX 3090 finishes sooner with host experts; its MTP block and DFlash2 drafter ran out of memory at
-startup with device experts. Every run wrote the tokens of the run without drafts, and device
-experts wrote those of host experts.
+RTX 3090 finishes sooner with host experts. Every run wrote the tokens of the run without drafts,
+and device experts wrote those of host experts.
+
+The MTP block and the DFlash2 drafter ran out of memory at startup with device experts at 917,504
+and 1,048,576 positions on an RTX 3090 until the 16,384-position pool and the indexer's spans. A
+third RTX 3090 (380 W; Core i5-12400F, PCIe 4.0 x16, driver 595.91.07) ran them there (INT8 KV,
+256 greedy tokens, one run each):
+
+| Prompt tokens | Positions | Drafts | Prompt | Decode | Tokens a round |
+|---:|---:|---|---:|---:|---:|
+| 916,992 | 917,504 | MTP | 1.75k | 122.0 | 1.92 |
+| 1,048,098 | 1,048,576 | none | 1.92k | 107.8 | |
+| 1,048,098 | 1,048,576 | MTP | 1.62k | 128.6 | 2.18 |
+| 1,048,098 | 1,048,576 | DFlash2, 4 drafts, floor 0.7 | 1.88k | 113.6 | 1.90 |
+| 1,048,098 | 1,048,576 | MTP, host experts | 2.87k | 113.8 | 2.28 |
+
+MTP decoded 19% faster than without drafts and 13% faster than with host experts, but the prompt
+ran at 1.62k tok/s with its block (its prompt pass and the memory it takes; not profiled), so host
+experts still finish a 1,048,098-token prompt with 256 tokens sooner (368 seconds instead of
+649). At 917,504 positions the 32,768-position pool also fits beside MTP and decoded 120.8 tok/s
+with the same tokens; at 786,432 positions MTP starts without either measure, and runs without
+drafts take neither. Every run at 1,048,098 tokens wrote the tokens of the run without drafts.
 
 ## DFlash2 drafting
 
@@ -620,8 +641,10 @@ python3.11 -m scripts.pods.attach_dflash2 \
 The drafter keeps its BF16 words; `--matrix-format q8_0` stores its projections as Q8_0 blocks,
 251 MB less in the artifact and on the GPU (0.5 GiB of weights instead of 0.8). Without `--spec`
 the engine still drafts with the MTP block; `--spec dflash2 --draft-tokens 4 --draft-min-p 0.7`
-drafts with RadixArk's drafter (up to seven tokens a round), which pays on math and code without
-thinking and loses on prose.
+drafts with RadixArk's drafter (up to seven tokens a round), which pays on math and code; on greedy
+prose it ran from 0.89 to 1.09 times as fast as the block, depending on the prompt, the card and the
+artifact, and it loses on sampled prose and, with device experts, on prompts of 3,965 to 65,130
+tokens ([prompt length](#prompt-length)), so the block keeps the default.
 
 One RTX 3090 (350 W, CUDA 13.4.3, 2026-12-04), UD-IQ4_XS with the IQ4_NL table, BF16 KV and a
 context of 8,192, one run per cell: AIME 2026 problem 1
@@ -654,6 +677,34 @@ drafts at floors 0.5 and 0.6 decoded AIME at 353.9-356.1 tok/s, code at 246.4-25
 (greedy prose 113.2-116.1 tok/s). The n-gram lookup (`--lookup-ngram 3`, proposing as many tokens as
 the drafter: `--lookup-draft-tokens 2` or `4`) beside the MTP block or four DFlash2 drafts was
 2-11% slower on AIME and code and within 1.6% on prose.
+
+The release of 2026-12-05 on an RTX 5090 (575 W) and an RTX 3090 (390 W, PCIe 3.0 x16), driver
+615.71.09 with the [P0 memory profile](gpus.md#geforce-memory-clocks), Q8_0 projections, BF16 KV and
+a context of 16,384, `ninfer-serve` with one request at a time, one run per cell, 2026-12-06: the
+code and prose prompts of `scripts/pods/serve_ab.py` without and with thinking, an AIME 2006 problem
+(ordered pairs summing to 1,000 without a zero digit) with thinking, greedy, and the prose prompt at
+the release's sampling (seed 7), up to 512 tokens. Prose ended at 340, 323 and 302 tokens, sampled
+prose at 317, 364 and 254. Automatic drafting is the MTP block's two drafts at the floor 0.5 beside
+the context lookup. Tok/s:
+
+| Card, artifact | Drafts | Code | Prose | Code, thinking | Prose, thinking | AIME, thinking | Sampled prose |
+|---|---|---:|---:|---:|---:|---:|---:|
+| RTX 5090, UD-Q4_K_M | automatic (MTP) | 414.9 | 358.2 | 384.0 | 369.1 | 419.9 | 355.7 |
+| | DFlash2, 4, floor 0.7 | 511.9 | 373.1 | 426.6 | 397.2 | 531.6 | 350.9 |
+| | DFlash2, 6, floor 0.6 | 557.1 | 371.0 | 436.2 | 394.5 | 573.2 | 351.4 |
+| | DFlash2, 7, floor 0.5 | 532.8 | 362.3 | 435.2 | 386.9 | 589.3 | 343.8 |
+| RTX 3090, UD-IQ4_XS | automatic (MTP) | 261.0 | 227.1 | 243.6 | 225.3 | 255.1 | 230.4 |
+| | DFlash2, 4, floor 0.7 | 291.0 | 228.6 | 276.6 | 231.6 | 301.5 | 220.4 |
+| | DFlash2, 6, floor 0.6 | 301.7 | 226.8 | 272.7 | 228.2 | 307.0 | 213.5 |
+| RTX 3090, UD-IQ1_S | automatic (MTP) | 244.0 | 228.4 | 246.2 | 227.4 | 250.7 | 219.1 |
+| | DFlash2, 4, floor 0.7 | 293.6 | 242.7 | 293.0 | 248.5 | 309.2 | 226.1 |
+| | DFlash2, 6, floor 0.6 | 322.8 | 248.5 | 298.4 | 243.9 | 323.1 | 220.3 |
+
+On these short prompts six drafts at the floor 0.6 decoded the greedy workloads 1.04-1.37 times as
+fast as the block on the RTX 5090 and 0.999-1.20 times on the RTX 3090 with UD-IQ4_XS, sampled prose
+0.99 and 0.93 times. The [prompt-length](#prompt-length) runs put four DFlash2 drafts behind the
+block from 3,965 to 65,130 tokens with device experts on all four cards, so the engine keeps the
+block without `--spec`.
 
 A drafter layer's projections that read the same input run as one call, the GGUF ones in shared
 launches of the vector kernel, and the candidate selector keeps each column's best tokens in
