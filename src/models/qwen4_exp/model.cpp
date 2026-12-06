@@ -196,8 +196,11 @@ GdnWeights bind_gdn_share(Bindings& b, const TextConfig& c, const std::string& p
 // its KV heads, the key and value rows of those heads and the matching input columns of the output
 // projection. The norms and the indexer, which every rank holding heads runs whole: replicas.
 SparseAttentionWeights bind_attention_share(Bindings& b, const TextConfig& c, const std::string& p,
-                                            const TensorShare& share, std::size_t rank) {
-    if (rank == 0 && share.kv_head_begin == 0 && share.kv_head_end == c.num_key_value_heads) {
+                                            const TensorShare& share, std::size_t rank,
+                                            std::size_t rank_offset = 0) {
+    const std::size_t physical = rank_offset + rank;
+    if (physical == 0 && share.kv_head_begin == 0 &&
+        share.kv_head_end == c.num_key_value_heads) {
         return bind_attention(b, c, p);
     }
     const std::uint64_t h     = c.hidden_size;
@@ -212,16 +215,16 @@ SparseAttentionWeights bind_attention_share(Bindings& b, const TextConfig& c, co
     const auto whole = [&](const std::string& name, const Shape& shape,
                            const std::vector<std::string>& inputs,
                            std::optional<QType> format) {
-        if (rank != 0) { return replica(b, name, shape, inputs, format, rank); }
+        if (physical != 0) { return replica(b, name, shape, inputs, format, physical); }
         return shape.size() == 1 ? b.direct(name, shape, format.value_or(QType::BF16))
                                  : b.parameter(name, shape, inputs);
     };
     SparseAttentionWeights out;
-    out.query      = b.piece(a + "query", {q, h}, input, {}, rank, row_piece(query));
-    out.gate       = b.piece(a + "gate", {q, h}, input, {}, rank, row_piece(query));
-    out.key        = b.piece(a + "key", {kv, h}, input, {}, rank, row_piece(heads));
-    out.value      = b.piece(a + "value", {kv, h}, input, {}, rank, row_piece(heads));
-    out.output     = b.piece(a + "output", {h, q}, {a + "gated_output"}, {}, rank,
+    out.query      = b.piece(a + "query", {q, h}, input, {}, physical, row_piece(query));
+    out.gate       = b.piece(a + "gate", {q, h}, input, {}, physical, row_piece(query));
+    out.key        = b.piece(a + "key", {kv, h}, input, {}, physical, row_piece(heads));
+    out.value      = b.piece(a + "value", {kv, h}, input, {}, physical, row_piece(heads));
+    out.output     = b.piece(a + "output", {h, q}, {a + "gated_output"}, {}, physical,
                              column_piece({query}));
     out.query_norm       = whole(a + "query_norm", {c.head_dim}, {}, scalar_format(c));
     out.key_norm         = whole(a + "key_norm", {c.head_dim}, {}, scalar_format(c));
@@ -999,69 +1002,83 @@ PleWeights bind_ple(Bindings& b, const TextConfig& c, const std::string& p) {
 
 MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
                     ExpertResidency residency, std::span<const double> split,
-                    std::size_t rank = 0) {
+                    std::size_t rank = 0, std::size_t rank_offset = 0) {
+    const std::size_t physical = rank_offset + rank;
     const std::uint64_t h = c.hidden_size, width = std::uint64_t(c.hc_count) * h;
     MtpWeights out;
     const auto direct = [&](const std::string& name, const Shape& shape) {
-        return rank == 0 ? b.direct(name, shape, scalar_format(c))
-                         : replica(b, name, shape, {}, scalar_format(c), rank);
+        return physical == 0 ? b.direct(name, shape, scalar_format(c))
+                             : replica(b, name, shape, {}, scalar_format(c), physical);
     };
     const auto parameter = [&](const std::string& name, const Shape& shape,
                                const std::vector<std::string>& inputs) {
-        return rank == 0 ? b.parameter(name, shape, inputs)
-                         : replica(b, name, shape, inputs, {}, rank);
+        return physical == 0 ? b.parameter(name, shape, inputs)
+                             : replica(b, name, shape, inputs, {}, physical);
     };
     out.embedding_norm  = direct("mtp/embedding_norm", {h});
     out.hidden_norm     = direct("mtp/hidden_norm", {width});
     out.fc_embedding    = parameter("mtp/fc_embedding", {h, h}, {"mtp/embedding_normalized"});
     out.fc_hidden       = parameter("mtp/fc_hidden", {h, h}, {"mtp/hidden_normalized"});
     const std::string p = "mtp/layer/";
-    out.layer.attn_hc   = rank == 0 ? bind_hc(b, c, p + "attn_hc/", true)
-                                    : bind_hc_replica(b, c, p + "attn_hc/", true, rank);
-    out.layer.mlp_hc    = rank == 0 ? bind_hc(b, c, p + "mlp_hc/", true)
-                                    : bind_hc_replica(b, c, p + "mlp_hc/", true, rank);
-    if (rank == 0) {
+    out.layer.attn_hc   = physical == 0 ? bind_hc(b, c, p + "attn_hc/", true)
+                                        : bind_hc_replica(b, c, p + "attn_hc/", true, physical);
+    out.layer.mlp_hc    = physical == 0 ? bind_hc(b, c, p + "mlp_hc/", true)
+                                        : bind_hc_replica(b, c, p + "mlp_hc/", true, physical);
+    TextConfig experts  = c;
+    experts.num_experts = mtp.num_experts;
+    // The MTP block keeps the base model's experts, with its own expert count and no latent MoE.
+    experts.latent_moe.reset();
+    experts.expert_output_scales = false;
+    TensorShare share;
+    if (!split.empty()) {
+        share = plan_tensor_shares(b, experts, split).at(rank);
+        out.tensor_share = share;
+    }
+    if (split.empty() && physical == 0) {
         out.layer.mixer = bind_attention(b, c, p);
     } else {
-        TensorShare full;
-        full.key_head_end = c.num_attention_heads;
-        full.kv_head_end  = c.num_key_value_heads;
-        out.layer.mixer   = bind_attention_share(b, c, p, full, rank);
+        if (split.empty()) {
+            share.key_head_end = c.num_attention_heads;
+            share.kv_head_end  = c.num_key_value_heads;
+            share.shared_end   = c.shared_expert_intermediate_size;
+            share.ffn_end      = c.intermediate_size;
+        }
+        out.layer.mixer = bind_attention_share(b, c, p, share, rank, rank_offset);
     }
     if (c.dense()) {
-        if (rank != 0) {
+        if (physical != 0) {
             throw std::invalid_argument("dense Qwen4 TP+pipeline is not implemented");
         }
         out.layer.dense = bind_dense(b, c, p, mtp.intermediate_size);
         out.final_mixer = bind_hc(b, c, "mtp/final_mixer/", false);
         return out;
     }
-    TextConfig experts  = c;
-    experts.num_experts = mtp.num_experts;
-    // The MTP block keeps the base model's experts.
-    experts.latent_moe.reset();
-    experts.expert_output_scales = false;
-    if (rank == 0) {
+    if (split.empty() && physical == 0) {
         out.layer.moe = bind_moe(b, experts, p, residency, split);
     } else {
         const std::string m = p + "moe/", input = p + "ffn_input";
-        out.layer.moe.router = replica(b, m + "router", {experts.num_experts, h}, {input}, {}, rank);
-        out.layer.moe.shared_score = replica(b, m + "shared_score", {1, h}, {input}, {}, rank);
-        TensorShare shared;
-        shared.shared_end = c.shared_expert_intermediate_size;
-        bind_shared_run(b, c, p, shared, rank, out.layer.moe);
-        bind_expert_shares(b, experts, m, input, expert_ends(experts.num_experts, split),
-                           out.layer.moe, rank);
+        out.layer.moe.router = parameter(m + "router", {experts.num_experts, h}, {input});
+        out.layer.moe.shared_score = parameter(m + "shared_score", {1, h}, {input});
+        bind_shared_run(b, experts, p, share, physical, out.layer.moe);
+        if (rank == 0) {
+            // The expert table is shared by every local rank's plan and therefore contains valid
+            // WeightIds for the whole stage; make_rank_table() ignores entries on other ranks.
+            const std::vector<std::uint64_t> whole{0, experts.num_experts};
+            bind_expert_shares(b, experts, m, input,
+                               split.empty() ? std::span<const std::uint64_t>(whole)
+                                             : expert_ends(experts.num_experts, split),
+                               out.layer.moe, rank_offset);
+        }
     }
-    out.final_mixer     = rank == 0 ? bind_hc(b, c, "mtp/final_mixer/", false)
-                                    : bind_hc_replica(b, c, "mtp/final_mixer/", false, rank);
+    out.final_mixer     = physical == 0 ? bind_hc(b, c, "mtp/final_mixer/", false)
+                                        : bind_hc_replica(b, c, "mtp/final_mixer/", false, physical);
     return out;
 }
 
 // The artifact's indexed proposal head over the public tokens, for the drafts of the MTP block or
 // the DFlash2 drafter, whose final hidden (`input`) it reads.
 ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t public_tokens,
-                              const std::string& input) {
+                              const std::string& input, std::size_t rank = 0) {
     const auto& proposal = b.binder.reader().directory().component("text").proposal;
     if (!proposal) {
         throw artifact::ArtifactError("--lm-head-draft: the artifact stores no proposal head");
@@ -1073,8 +1090,12 @@ ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t pu
     }
     ProposalWeights out;
     out.rows      = static_cast<std::uint32_t>(proposal->rows);
-    out.head      = b.parameter("proposal/head", {proposal->rows, c.hidden_size}, {input});
-    out.token_ids = b.direct("proposal/token_ids", {proposal->rows}, QType::INT32);
+    out.head = rank == 0
+                   ? b.parameter("proposal/head", {proposal->rows, c.hidden_size}, {input})
+                   : replica(b, "proposal/head", {proposal->rows, c.hidden_size}, {input}, {}, rank);
+    out.token_ids = rank == 0 ? b.direct("proposal/token_ids", {proposal->rows}, QType::INT32)
+                              : replica(b, "proposal/token_ids", {proposal->rows}, {}, QType::INT32,
+                                        rank);
     std::set<std::int32_t> unique;
     for (const auto id :
          b.binder.values(b.at(out.token_ids).reference.binding, QType::INT32).integers()) {
@@ -1699,17 +1720,32 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         if (config.loop) { weights.rank_loop.push_back(bind_loop(b, config, rank, &share)); }
     }
     std::optional<MtpWeights> mtp_weights;
-    if (mtp_config) {
+    if (mtp_config && (!tensor_parallel || stage_count == 1)) {
         mtp_weights = bind_mtp(b, config, *mtp_config, options.experts, {});
         if (options.proposal) {
             mtp_weights->proposal =
                 bind_proposal(b, config, resources.public_token_count, "mtp/final_hidden");
         }
     }
-    std::optional<MtpWeights> pipeline_mtp_weights;
+    std::vector<MtpWeights> pipeline_mtp_weights;
     if (mtp_config && stage_count > 1) {
-        pipeline_mtp_weights = bind_mtp(b, config, *mtp_config, options.experts, tp_split,
-                                       (stage_count - 1) * group_size);
+        const std::size_t rank_offset = (stage_count - 1) * group_size;
+        // Bind every local rank before resolve_weights(). Besides the block's attention/HC and
+        // projections, each rank needs its own routed-expert banks and shared-expert run.
+        for (std::size_t rank = 0; rank < group_size; ++rank) {
+            pipeline_mtp_weights.push_back(bind_mtp(b, config, *mtp_config, options.experts,
+                                                    tp_split, rank, rank_offset));
+        }
+        for (std::size_t rank = 1; rank < group_size; ++rank) {
+            pipeline_mtp_weights[rank].layer.moe.gate = pipeline_mtp_weights[0].layer.moe.gate;
+            pipeline_mtp_weights[rank].layer.moe.up = pipeline_mtp_weights[0].layer.moe.up;
+            pipeline_mtp_weights[rank].layer.moe.down = pipeline_mtp_weights[0].layer.moe.down;
+        }
+        if (options.proposal) {
+            pipeline_mtp_weights[0].proposal =
+                bind_proposal(b, config, resources.public_token_count, "mtp/final_hidden",
+                              rank_offset);
+        }
     }
     std::optional<DFlash2Weights> dflash2_weights;
     if (dflash2_config) {

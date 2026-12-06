@@ -804,6 +804,10 @@ struct SequenceState {
     // the sequence's tokens, which a branch or a prompt that ends in media breaks.
     LayerState mtp;
     DeviceBuffer mtp_pending, mtp_scratch_tail;
+    // TP+PP's other last-stage ranks, indexed by local rank minus one. The historical single
+    // group TP path keeps the MTP block on the head rank and leaves these empty.
+    std::vector<LayerState> mtp_replicas;
+    std::vector<DeviceBuffer> mtp_pending_replicas, mtp_scratch_tail_replicas;
     bool drafter_follows = true;
     // The loop adapter's LoopCD-Hidden is off for the sequence's tokens (Executor::set_loop_cd).
     bool loop_cd_off = false;
@@ -1128,6 +1132,8 @@ struct Executor::Impl {
     // MTP speculative decoding (options.draft_tokens > 0). The MTP layer's index in the per-layer
     // route records, expert cache and expert stream is num_hidden_layers.
     std::optional<MtpPlan> mtp;
+    // TP+PP only: the other local ranks of the last stage's MTP block, in local-rank order.
+    std::vector<MtpPlan> rank_mtp;
     // Maximum and current verification widths (drafts plus anchor; the current one the widest
     // sequence's, the record stride), and the public vocabulary.
     std::uint32_t verify_width = 0;
@@ -1166,12 +1172,19 @@ struct Executor::Impl {
     // media prompt's images or video their three-axis RoPE positions ([3, cells]) and the cells
     // that take a Vision embedding, staged from the host.
     DeviceBuffer mtp_ids, mtp_positions, mtp_rope, mtp_axes, mtp_scatter, ngram_prefetch_tokens;
+    struct MtpInputs {
+        DeviceBuffer positions, rope, axes;
+    };
+    // Device-local copies for the other last-stage TP ranks; the head's staging buffers remain
+    // the canonical ones above.
+    std::vector<MtpInputs> mtp_peer_inputs;
     DeviceBuffer mtp_logprobs;
     std::unique_ptr<PinnedHostBuffer> mtp_staging;
     // A sampled chain's samplers [sequences] and keys [draft_tokens][rows], and their staging.
     DeviceBuffer mtp_draft_configs, mtp_draft_keys;
     std::unique_ptr<PinnedHostBuffer> mtp_draft_staging;
     cudaEvent_t mtp_staged       = nullptr;
+    std::vector<cudaEvent_t> mtp_peer_staged;
     std::uint32_t mtp_routes     = 0; // MTP route pairs recorded for the expert cache
     // While a draft chain is captured: its replays count no routes for the expert cache (the
     // catch-up passes after a commit still do).
@@ -1296,6 +1309,9 @@ struct Executor::Impl {
     std::vector<HcPlan> rank_final_mixers;
     std::vector<std::unique_ptr<StageLink>> head_links;
     std::vector<std::unique_ptr<StageLink>> mtp_head_links;
+    // TP+PP: the leader's pending HC stack to each other last-stage rank. This uses StageLink
+    // because cudaMemcpyPeerAsync is not legal in a captured draft graph.
+    std::vector<std::unique_ptr<StageLink>> mtp_stack_links;
     std::int32_t head_columns = 0;
     // The columns rank 0's whole head projects at once (run_whole_head): the most, halving from
     // max_logit_rows, that fit in the workspace rank 0 needs anyway, and at least head_columns.
@@ -1473,7 +1489,7 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp: DSpine drafts need a model loaded with "
                                             "its drafter (--draft-model)");
             }
-            if (!masked && !model.mtp_weights()) {
+            if (!masked && !model.mtp_weights() && model.pipeline_mtp_weights().empty()) {
                 throw std::invalid_argument("qwen4_exp: drafts need a model loaded with its MTP "
                                             "block");
             }
@@ -1665,6 +1681,11 @@ struct Executor::Impl {
         if (mtp_staged != nullptr) {
             RankBinding bind(device, model.head_rank());
             cudaEventDestroy(mtp_staged);
+        }
+        for (std::size_t local = 1; local < mtp_peer_staged.size() + 1; ++local) {
+            if (mtp_peer_staged[local - 1] == nullptr) { continue; }
+            RankBinding bind(device, model.head_rank() + local);
+            cudaEventDestroy(mtp_peer_staged[local - 1]);
         }
         for (cudaEvent_t staged : dflash2_staged) {
             if (staged == nullptr) { continue; }
@@ -1878,6 +1899,26 @@ struct Executor::Impl {
         f(layers[i].rank, layers[i], sequence.layers[i]);
         for (std::size_t r = 1; r <= rank_layers.size(); ++r) {
             f(r, rank_layers[r - 1][i], sequence.rank_layers[r - 1][i]);
+        }
+    }
+
+    // Every physical rank of the MTP block. The callback also receives the pending target stack
+    // paired with the next token; all these states advance and restore together.
+    template <class F>
+    void each_mtp_part(SequenceState& sequence, F&& f) {
+        f(model.head_rank(), *mtp, sequence.mtp, sequence.mtp_pending);
+        for (std::size_t local = 1; local < mtp_rank_count(); ++local) {
+            f(model.head_rank() + local, rank_mtp.at(local - 1),
+              sequence.mtp_replicas.at(local - 1), sequence.mtp_pending_replicas.at(local - 1));
+        }
+    }
+
+    template <class F>
+    void each_mtp_part(const SequenceState& sequence, F&& f) const {
+        f(model.head_rank(), *mtp, sequence.mtp, sequence.mtp_pending);
+        for (std::size_t local = 1; local < mtp_rank_count(); ++local) {
+            f(model.head_rank() + local, rank_mtp.at(local - 1),
+              sequence.mtp_replicas.at(local - 1), sequence.mtp_pending_replicas.at(local - 1));
         }
     }
 
@@ -2105,37 +2146,82 @@ struct Executor::Impl {
         return out;
     }
 
+    [[nodiscard]] bool pipeline_mtp() const noexcept {
+        return !model.pipeline_mtp_weights().empty();
+    }
+
+    [[nodiscard]] bool tensor_mtp() const noexcept {
+        return pipeline_mtp() && model.pipeline_mtp_weights().size() > 1;
+    }
+
+    [[nodiscard]] std::size_t mtp_rank_count() const noexcept {
+        return pipeline_mtp() ? model.pipeline_mtp_weights().size() : 1;
+    }
+
+    [[nodiscard]] const MtpPlan& mtp_plan(std::size_t local) const {
+        return local == 0 ? *mtp : rank_mtp.at(local - 1);
+    }
+
     void plan_mtp() {
-        const MtpWeights& w = model.pipeline_mtp_weights()
-                                  ? *model.pipeline_mtp_weights()
-                                  : *model.mtp_weights();
-        RankBinding bind(device, model.head_rank());
         const auto h = static_cast<std::int32_t>(config.hidden_size);
-        MtpPlan plan;
-        plan.embedding_norm = direct(model, w.embedding_norm, {h}, scalar_dtype());
-        plan.hidden_norm = direct(model, w.hidden_norm,
-                                  {static_cast<std::int32_t>(config.hc_count) * h}, scalar_dtype());
-        plan.fc_embedding = make_projection(model, {w.fc_embedding});
-        plan.fc_hidden    = make_projection(model, {w.fc_hidden});
         const auto& weights = model.weights();
-        plan.head           = make_projection(std::vector{model.input(
-            tensor() ? weights.head_shares[model.head_rank()] : weights.output_head,
-            "mtp/final_hidden")});
-        for (std::size_t r = 1; tensor() && r < device.size(); ++r) {
-            RankBinding on_rank(device, r);
-            plan.rank_heads.push_back(make_projection(
-                std::vector{model.input(weights.head_shares[r], "mtp/final_hidden")}));
+        const auto build = [&](const MtpWeights& w, std::size_t rank, bool with_head) {
+            RankBinding bind(device, rank);
+            MtpPlan plan;
+            plan.embedding_norm = direct(model, w.embedding_norm, {h}, scalar_dtype());
+            plan.hidden_norm = direct(
+                model, w.hidden_norm, {static_cast<std::int32_t>(config.hc_count) * h},
+                scalar_dtype());
+            plan.fc_embedding = make_projection(model, {w.fc_embedding});
+            plan.fc_hidden    = make_projection(model, {w.fc_hidden});
+            if (with_head) {
+                plan.head = make_projection(std::vector{model.input(
+                    tensor() ? weights.head_shares[rank] : weights.output_head,
+                    "mtp/final_hidden")});
+                if (w.proposal) {
+                    plan.proposal_rows = static_cast<std::int32_t>(w.proposal->rows);
+                    plan.proposal      = make_projection(
+                        std::vector{model.input(w.proposal->head, "mtp/final_hidden")});
+                    plan.proposal_ids = static_cast<const std::int32_t*>(
+                        direct(model, w.proposal->token_ids, {plan.proposal_rows}, DType::I32).data);
+                }
+            }
+            plan.layer = make_layer_plan(
+                w.layer, rank, model.mtp_config()->num_experts,
+                tensor_mtp() ? &w.layer.moe : nullptr,
+                w.tensor_share ? &*w.tensor_share : nullptr);
+            finish_layer_plan(plan.layer, layers.size(), rank);
+            plan.final_mixer = make_hc(model, w.final_mixer, config);
+            if (pipeline_mtp() && std::getenv("NINFER_DEBUG_TP_MESH") != nullptr) {
+                const auto& moe = plan.layer.moe;
+                std::fprintf(stderr,
+                             "TP_MESH MTP plan rank=%zu experts=%u..%u qsa_kv=%d q=%dx%d out=%dx%d\n",
+                             rank, moe.expert_begin, moe.expert_end, plan.layer.qsa->kv_heads,
+                             plan.layer.qsa->query.rows, plan.layer.qsa->query.k,
+                             plan.layer.qsa->output.rows, plan.layer.qsa->output.k);
+            }
+            return plan;
+        };
+        const std::size_t head = model.head_rank();
+        if (!pipeline_mtp()) {
+            mtp = build(*model.mtp_weights(), head, true);
+            for (std::size_t r = 1; tensor() && r < device.size(); ++r) {
+                RankBinding on_rank(device, r);
+                mtp->rank_heads.push_back(make_projection(
+                    std::vector{model.input(weights.head_shares[r], "mtp/final_hidden")}));
+            }
+            return;
         }
-        if (w.proposal) {
-            plan.proposal_rows = static_cast<std::int32_t>(w.proposal->rows);
-            plan.proposal      = make_projection(
-                std::vector{model.input(w.proposal->head, "mtp/final_hidden")});
-            plan.proposal_ids = static_cast<const std::int32_t*>(
-                direct(model, w.proposal->token_ids, {plan.proposal_rows}, DType::I32).data);
+        mtp = build(model.pipeline_mtp_weights()[0], head, true);
+        for (std::size_t local = 1; local < model.tensor_group_size(); ++local) {
+            const std::size_t rank = head + local;
+            RankBinding on_rank(device, rank);
+            mtp->rank_heads.push_back(make_projection(std::vector{
+                model.input(weights.head_shares[rank], "mtp/final_hidden")}));
+            if (local < mtp_rank_count()) {
+                rank_mtp.push_back(build(model.pipeline_mtp_weights()[local], rank, false));
+            }
         }
-        plan.layer = make_layer_plan(w.layer, model.head_rank(), model.mtp_config()->num_experts);
-        plan.final_mixer = make_hc(model, w.final_mixer, config);
-        mtp              = std::move(plan);
     }
 
     // The visits a drafter taps: each target layer's last, which a loop's LoopCD-Hidden has
@@ -2229,13 +2315,17 @@ struct Executor::Impl {
     // than an expert-pruned text model). Under tensor parallelism `banks` lists every rank's routed
     // experts of the layer, and the plan is the rank's share.
     LayerPlan make_layer_plan(const LayerWeights& lw, std::size_t rank, std::uint32_t experts,
-                              const MoeWeights* banks = nullptr) {
+                              const MoeWeights* banks = nullptr,
+                              const TensorShare* share_override = nullptr) {
         LayerPlan plan;
         plan.rank = rank;
         RankBinding bind(device, plan.rank);
         plan.attn_hc = make_hc(model, lw.attn_hc, config);
         plan.mlp_hc  = make_hc(model, lw.mlp_hc, config);
-        const TensorShare share = banks != nullptr ? model.share(rank) : TensorShare{};
+        const TensorShare share = banks != nullptr
+                                      ? (share_override != nullptr ? *share_override
+                                                                   : model.share(rank))
+                                      : TensorShare{};
         if (const auto* g = std::get_if<GdnWeights>(&lw.mixer)) {
             GdnPlan gdn;
             gdn.key_heads = static_cast<std::int32_t>(
@@ -2478,8 +2568,11 @@ struct Executor::Impl {
         if (tensor() && rank > 0) {
             for (const auto& plan : rank_layers[rank - 1]) { planned.push_back(&plan); }
         }
-        if (mtp && rank == model.head_rank()) {
-            planned.push_back(&mtp->layer);
+        if (mtp && (rank == model.head_rank() ||
+                    (tensor_mtp() && rank > model.head_rank() &&
+                     rank < model.head_rank() + model.tensor_group_size()))) {
+            const MtpPlan& mtp_rank = mtp_plan(rank - model.head_rank());
+            planned.push_back(&mtp_rank.layer);
             if (!config.dense()) {
                 bytes = std::max(
                     {bytes,
@@ -2491,25 +2584,28 @@ struct Executor::Impl {
                               256)});
             }
             bytes = std::max(
-                {bytes,
-                 projection_workspace(mtp->fc_embedding, t),
-                 projection_workspace(mtp->fc_hidden,
-                                      t * static_cast<std::int32_t>(config.hc_count)),
-                 projection_workspace(mtp->head, static_cast<std::int32_t>(max_logit_rows)),
-                 mtp->proposal ? projection_workspace(*mtp->proposal,
-                                                      static_cast<std::int32_t>(max_logit_rows))
-                               : 0,
-                 // A sampled draft step's sampler, beside the step's argmax pair for the prefetch;
-                 // with a proposal head, beside its logits spread over the public tokens.
-                 options.sampled_drafts
-                     ? ops::sampling_workspace_capacity_bytes(
-                           static_cast<std::int32_t>(model.resources().public_token_count), 1,
-                           static_cast<std::int32_t>(options.sequences)) +
-                           2 * round_up(std::uint64_t(options.sequences) * 4) +
-                           (mtp->proposal ? round_up(std::uint64_t(options.sequences) *
-                                                     model.resources().public_token_count * 4)
-                                          : 0)
-                     : 0});
+                {bytes, projection_workspace(mtp_rank.fc_embedding, t),
+                 projection_workspace(mtp_rank.fc_hidden,
+                                      t * static_cast<std::int32_t>(config.hc_count))});
+            if (rank == model.head_rank()) {
+                bytes = std::max(
+                    {bytes,
+                     projection_workspace(mtp->head, static_cast<std::int32_t>(max_logit_rows)),
+                     mtp->proposal ? projection_workspace(*mtp->proposal,
+                                                          static_cast<std::int32_t>(max_logit_rows))
+                                   : 0,
+                     // A sampled draft step's sampler, beside the step's argmax pair for the
+                     // prefetch; with a proposal head, beside its spread public-token logits.
+                     options.sampled_drafts
+                         ? ops::sampling_workspace_capacity_bytes(
+                               static_cast<std::int32_t>(model.resources().public_token_count), 1,
+                               static_cast<std::int32_t>(options.sequences)) +
+                               2 * round_up(std::uint64_t(options.sequences) * 4) +
+                               (mtp->proposal ? round_up(std::uint64_t(options.sequences) *
+                                                         model.resources().public_token_count * 4)
+                                              : 0)
+                         : 0});
+            }
         }
         for (const LayerPlan* layer : planned) {
             const LayerPlan& plan = *layer;
@@ -2570,28 +2666,30 @@ struct Executor::Impl {
             }
             if (plan.loop) { bytes = std::max(bytes, loop_workspace(plan, t)); }
         }
-        if (tensor()) {
-            // A gather's columns of the rank's head rows, of the text or of a draft; rank 0 places
-            // every rank's rows of them into the logits from one buffer.
-            const Projection& own = rank == 0 ? head : rank_heads.at(rank - 1);
+        if (tensor() && rank >= model.head_rank() &&
+            rank < model.head_rank() + model.tensor_group_size()) {
+            // The last stage's leader gathers every local rank's rows of the text or draft head.
+            const std::size_t head_rank = model.head_rank();
+            const Projection& own = rank == head_rank ? head : rank_heads.at(rank - 1);
             std::size_t gather    = 0;
-            for (std::size_t r = 0; rank == 0 && r < device.size(); ++r) {
+            for (std::size_t r = head_rank;
+                 rank == head_rank && r < head_rank + model.tensor_group_size(); ++r) {
                 gather = std::max<std::size_t>(
                     gather, round_up(head_rows(r) * std::uint64_t(head_columns) * 2));
             }
             std::size_t projected = projection_workspace(own, head_columns);
             if (mtp) {
-                projected = std::max(
-                    projected,
-                    projection_workspace(rank == 0 ? mtp->head : mtp->rank_heads.at(rank - 1),
-                                         head_columns));
+                const Projection& draft = rank == head_rank
+                                              ? mtp->head
+                                              : mtp->rank_heads.at(rank - head_rank - 1);
+                projected = std::max(projected, projection_workspace(draft, head_columns));
             }
             bytes = std::max(bytes, projected + gather);
-            if (rank == 0) {
+            if (rank == head_rank) {
                 bytes = std::max(bytes, projection_workspace(whole_head,
                                                              std::max(head_columns, whole_columns)));
             }
-        } else if (rank == model.head_rank()) {
+        } else if (!tensor() && rank == model.head_rank()) {
             bytes = std::max(bytes,
                              projection_workspace(head, static_cast<std::int32_t>(max_logit_rows)));
         }
@@ -2826,6 +2924,15 @@ struct Executor::Impl {
                         device, head, r,
                         StageLinkOptions{.slot_bytes =
                             std::size_t(config.hidden_size) * options.sequences * 2});
+                }
+            }
+            if (tensor_mtp()) {
+                mtp_stack_links.resize(device.size());
+                for (std::size_t r = head + 1; r < head + model.tensor_group_size(); ++r) {
+                    mtp_stack_links[r] = std::make_unique<StageLink>(
+                        device, head, r,
+                        StageLinkOptions{.slot_bytes = std::size_t(config.hc_count) *
+                            config.hidden_size * options.sequences * 2});
                 }
             }
         }
@@ -3223,11 +3330,16 @@ struct Executor::Impl {
                 sequence.rank_layers.push_back(std::move(states));
             }
             if (mtp) {
-                const std::size_t head = model.head_rank();
-                RankBinding bind(device, head);
-                allocate_attention_state(sequence.mtp, head);
-                sequence.mtp_pending = DeviceBuffer(width * 4);
-                memory.ranks[head].state_bytes += sequence.mtp_pending.bytes;
+                sequence.mtp_replicas.resize(mtp_rank_count() - 1);
+                sequence.mtp_pending_replicas.resize(mtp_rank_count() - 1);
+                each_mtp_part(sequence, [&](std::size_t rank, const MtpPlan& plan,
+                                            LayerState& state, DeviceBuffer& pending) {
+                    RankBinding bind(device, rank);
+                    allocate_attention_state(state, rank,
+                                             static_cast<std::uint32_t>(plan.layer.qsa->kv_heads));
+                    pending = DeviceBuffer(width * 4);
+                    memory.ranks[rank].state_bytes += pending.bytes;
+                });
             }
             sequences.push_back(std::move(sequence));
             reset(s);
@@ -3322,6 +3434,17 @@ struct Executor::Impl {
                 mtp_draft_keys    = DeviceBuffer(key_bytes);
                 mtp_draft_staging = std::make_unique<PinnedHostBuffer>(config_bytes + key_bytes);
             }
+            mtp_peer_inputs.resize(mtp_rank_count() - 1);
+            mtp_peer_staged.assign(mtp_rank_count() - 1, nullptr);
+            for (std::size_t local = 1; local < mtp_rank_count(); ++local) {
+                RankBinding on_rank(device, head + local);
+                MtpInputs& inputs = mtp_peer_inputs[local - 1];
+                inputs.positions = DeviceBuffer(mtp_positions.bytes);
+                inputs.rope      = DeviceBuffer(mtp_rope.bytes);
+                inputs.axes      = DeviceBuffer(mtp_axes.bytes);
+                CUDA_CHECK(cudaEventCreateWithFlags(&mtp_peer_staged[local - 1],
+                                                    cudaEventDisableTiming));
+            }
             CUDA_CHECK(cudaEventCreateWithFlags(&mtp_staged, cudaEventDisableTiming));
         }
         if (table && options.ngram_read.residency != NgramResidency::Ram) {
@@ -3334,12 +3457,24 @@ struct Executor::Impl {
         // Each sequence's MTP tail as the draft steps advance it (a catch-up redoes those cells).
         for (SequenceState& sequence : sequences) {
             if (mtp) { sequence.mtp_scratch_tail = DeviceBuffer(sequence.mtp.tail.bytes); }
+            sequence.mtp_scratch_tail_replicas.resize(mtp ? mtp_rank_count() - 1 : 0);
+            for (std::size_t local = 1; local < mtp_rank_count(); ++local) {
+                RankBinding on_rank(device, head + local);
+                sequence.mtp_scratch_tail_replicas[local - 1] =
+                    DeviceBuffer(sequence.mtp_replicas[local - 1].tail.bytes);
+            }
         }
         memory.ranks[head].workspace_bytes += mtp_ids.bytes + mtp_positions.bytes + mtp_rope.bytes +
                                               mtp_axes.bytes + mtp_scatter.bytes +
                                               mtp_logprobs.bytes + ngram_prefetch_tokens.bytes +
                                               mtp_draft_configs.bytes + mtp_draft_keys.bytes +
                                               sequences.size() * sequences.front().mtp.tail.bytes;
+        for (std::size_t local = 1; local < mtp_rank_count(); ++local) {
+            const MtpInputs& inputs = mtp_peer_inputs[local - 1];
+            memory.ranks[head + local].workspace_bytes +=
+                inputs.positions.bytes + inputs.rope.bytes + inputs.axes.bytes +
+                sequences.size() * sequences.front().mtp_replicas[local - 1].tail.bytes;
+        }
     }
 
     // Bytes of one region of the DFlash2 operands that holds `count` words.
@@ -3499,7 +3634,11 @@ struct Executor::Impl {
             const std::size_t visit = config.loop ? config.loop->first_visit_of(i) : i;
             out.emplace_back(&layers.at(visit), &model.weights().layers[i].moe);
         }
-        if (mtp) { out.emplace_back(&mtp->layer, &model.mtp_weights()->layer.moe); }
+        if (mtp) {
+        const MoeWeights& moe = pipeline_mtp() ? model.pipeline_mtp_weights()[0].layer.moe
+                                               : model.mtp_weights()->layer.moe;
+        out.emplace_back(&mtp->layer, &moe);
+    }
         return out;
     }
 
@@ -4094,11 +4233,14 @@ struct Executor::Impl {
             });
         }
         if (mtp) {
-            RankBinding bind(device, model.head_rank());
-            const cudaStream_t stream = ranks[model.head_rank()].stream;
-            for (DeviceBuffer* buffer : {&sequence.mtp.pooled, &sequence.mtp.tail}) {
-                CUDA_CHECK(cudaMemsetAsync(buffer->p, 0, buffer->bytes, stream));
-            }
+            each_mtp_part(sequence, [&](std::size_t r, const MtpPlan&, LayerState& state,
+                                        DeviceBuffer&) {
+                RankBinding bind(device, r);
+                const cudaStream_t stream = ranks[r].stream;
+                for (DeviceBuffer* buffer : {&state.pooled, &state.tail}) {
+                    CUDA_CHECK(cudaMemsetAsync(buffer->p, 0, buffer->bytes, stream));
+                }
+            });
         }
         forget_streamed_kv(sequence);
     }
@@ -4116,7 +4258,10 @@ struct Executor::Impl {
         for (std::size_t i = 0; i < layers.size(); ++i) {
             forget(sequence.layers[i], layers[i].rank);
         }
-        if (mtp) { forget(sequence.mtp, model.head_rank()); }
+        if (mtp) {
+            each_mtp_part(sequence, [&](std::size_t r, const MtpPlan&, LayerState& state,
+                                        DeviceBuffer&) { forget(state, r); });
+        }
     }
 
     // Moves the stack's first `tokens` columns from one rank to another, ordered after the
@@ -6498,10 +6643,10 @@ struct Executor::Impl {
         const cudaStream_t s = rank.stream;
         const auto h         = static_cast<std::int32_t>(config.hidden_size);
         const auto top       = static_cast<std::int32_t>(config.num_experts_per_tok);
-        const bool first     = rank.rank == 0;
+        const bool first     = rank.rank % model.tensor_group_size() == 0;
         const std::int32_t n = run.count;
         const Tensor mixed(columns(rank.mixed, h, run.column, 2), DType::BF16, {h, n});
-        // Rank 0's routes are the ones the route records keep.
+        // The stage leader's routes are the ones the route records keep.
         Tensor ids(columns(first ? route_records[index] : static_cast<void*>(rank.route_ids), top,
                            run.column, 4),
                    DType::I32, {top, n});
@@ -7671,14 +7816,7 @@ struct Executor::Impl {
         branch_capture = nullptr;
         // The MTP block followed none of the pass's tokens; its state goes along as snapshot()
         // keeps it.
-        if (mtp) {
-            RankBinding bind(device, model.head_rank());
-            const cudaStream_t stream = ranks[model.head_rank()].stream;
-            CUDA_CHECK(cudaMemcpyAsync(at.mtp[0].p, sequence.mtp.tail.p, at.mtp[0].bytes,
-                                       cudaMemcpyDeviceToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(at.mtp[1].p, sequence.mtp_pending.p, at.mtp[1].bytes,
-                                       cudaMemcpyDeviceToDevice, stream));
-        }
+        if (mtp) { copy_mtp(sequence, at, true); }
         synchronize_ranks();
         at.position          = position + prompt;
         at.drafter_follows       = false;
@@ -8171,21 +8309,33 @@ struct Executor::Impl {
                    std::span<const std::int32_t> scatter = {}) {
         RankState& rank = ranks[model.head_rank()];
         CUDA_CHECK(ninfer::wait_for_event(mtp_staged));
+        for (cudaEvent_t staged : mtp_peer_staged) {
+            CUDA_CHECK(ninfer::wait_for_event(staged));
+        }
         auto* host                 = static_cast<std::int32_t*>(mtp_staging->data());
         const std::size_t capacity = mtp_ids.bytes / 4;
         const auto upload = [&](const DeviceBuffer& target, std::size_t at,
-                                std::span<const std::int32_t> values) {
+                                std::span<const std::int32_t> values, cudaStream_t stream) {
             if (values.empty()) { return; }
             std::memcpy(host + at, values.data(), values.size() * 4);
             CUDA_CHECK(cudaMemcpyAsync(target.p, host + at, values.size() * 4,
-                                       cudaMemcpyHostToDevice, rank.stream));
+                                       cudaMemcpyHostToDevice, stream));
         };
-        upload(mtp_ids, 0, ids);
-        upload(mtp_positions, capacity, positions);
-        upload(mtp_rope, 2 * capacity, rope);
-        upload(mtp_axes, 3 * capacity, axes);
-        upload(mtp_scatter, 6 * capacity, scatter);
+        upload(mtp_ids, 0, ids, rank.stream);
+        upload(mtp_positions, capacity, positions, rank.stream);
+        upload(mtp_rope, 2 * capacity, rope, rank.stream);
+        upload(mtp_axes, 3 * capacity, axes, rank.stream);
+        upload(mtp_scatter, 6 * capacity, scatter, rank.stream);
         CUDA_CHECK(cudaEventRecord(mtp_staged, rank.stream));
+        for (std::size_t local = 1; local < mtp_rank_count(); ++local) {
+            RankBinding on_rank(device, model.head_rank() + local);
+            RankState& peer = ranks[model.head_rank() + local];
+            MtpInputs& inputs = mtp_peer_inputs[local - 1];
+            upload(inputs.positions, capacity, positions, peer.stream);
+            upload(inputs.rope, 2 * capacity, rope, peer.stream);
+            upload(inputs.axes, 3 * capacity, axes, peer.stream);
+            CUDA_CHECK(cudaEventRecord(mtp_peer_staged[local - 1], peer.stream));
+        }
     }
 
     // Puts `count` FP32 stacks into an MTP pass's input plane (BF16, plane a of the head rank) from
@@ -8272,6 +8422,243 @@ struct Executor::Impl {
         }
     }
 
+    // A TP+PP MTP pass over the last stage's ranks. The leader distributes the immutable inputs,
+    // every rank advances its own QSA state and expert share, and the stage exchange reduces the
+    // attention and MoE partials just as run_tensor_segment() does for a target layer.
+    void mtp_pass_tensor(std::span<const MtpPart> parts, std::int32_t n,
+                         const std::int32_t* ids, const std::int32_t* positions,
+                         const std::int32_t* rope, bool drafting,
+                         std::span<const MediaRun> media, bool axes) {
+        const std::size_t head = model.head_rank();
+        const std::size_t count = model.tensor_group_size();
+        const auto h  = static_cast<std::int32_t>(config.hidden_size);
+        const auto hc = static_cast<std::int32_t>(config.hc_count);
+        const float eps = config.rms_norm_eps;
+        RankState& leader = ranks[head];
+        const auto on = [&](std::size_t local, const auto& f) {
+            RankBinding bind(device, head + local);
+            f(local, ranks[head + local], mtp_plan(local));
+        };
+
+        // stage_mtp() has uploaded each rank's positions/RoPE. Draft graphs use StageLink because
+        // cudaMemcpyPeerAsync cannot be captured; wide catch-up passes are eager and copy directly.
+        for (std::size_t local = 1; local < count; ++local) {
+            RankState& rank = ranks[head + local];
+            const std::size_t bytes = std::size_t(hc) * h * n * 2;
+            if (drafting) {
+                mtp_stack_links[head + local]->send(leader.a, bytes, 0, leader.stream);
+                mtp_stack_links[head + local]->recv(rank.a, bytes, 0, rank.stream);
+            } else {
+                CUDA_CHECK(cudaMemcpyPeerAsync(rank.a, device.rank(head + local).device, leader.a,
+                                               device.rank(head).device, bytes, leader.stream));
+            }
+        }
+        {
+            RankBinding bind(device, head);
+            CUDA_CHECK(cudaEventRecord(leader.fork, leader.stream));
+        }
+        for (std::size_t local = 1; local < count; ++local) {
+            CUDA_CHECK(cudaStreamWaitEvent(ranks[head + local].stream, leader.fork, 0));
+        }
+
+        const auto initial = [&](RankState& rank, const MtpPlan& mtp_rank) {
+            Tensor hidden(rank.a, DType::BF16, {hc * h, n});
+            Tensor hidden_norm(rank.b, DType::BF16, {hc * h, n});
+            ops::rmsnorm(hidden, mtp_rank.hidden_norm, eps, config.norm_unit_offset, hidden_norm,
+                         rank.stream);
+            Tensor streams(rank.c, DType::BF16, {h, hc * n});
+            project(mtp_rank.fc_hidden, Tensor(rank.b, DType::BF16, {h, hc * n}), streams,
+                    *rank.workspace, rank.stream);
+        };
+        for (std::size_t local = 0; local < count; ++local) {
+            on(local, [&](std::size_t, RankState& rank, const MtpPlan& plan) {
+                initial(rank, plan);
+            });
+        }
+        {
+            RankBinding bind(device, head);
+            embed_cells(ids, n, leader.mixed, media);
+            Tensor embedded(leader.mixed, DType::BF16, {h, n});
+            Tensor embedded_norm(leader.d, DType::BF16, {h, n});
+            ops::rmsnorm(embedded, mtp->embedding_norm, eps, config.norm_unit_offset,
+                         embedded_norm, leader.stream);
+            Tensor token(leader.e, DType::BF16, {h, n});
+            project(mtp->fc_embedding, embedded_norm, token, *leader.workspace, leader.stream);
+            for (std::size_t local = 1; local < count; ++local) {
+                RankState& rank = ranks[head + local];
+                const std::size_t bytes = std::size_t(h) * n * 2;
+                if (drafting) {
+                    StageLink& link = *mtp_head_links[head + local];
+                    link.send(leader.mixed, bytes, 0, leader.stream);
+                    link.recv(rank.mixed, bytes, 0, rank.stream);
+                    link.send(leader.e, bytes, 0, leader.stream);
+                    link.recv(rank.e, bytes, 0, rank.stream);
+                } else {
+                    const int destination = device.rank(head + local).device;
+                    const int source      = device.rank(head).device;
+                    CUDA_CHECK(cudaMemcpyPeerAsync(rank.mixed, destination, leader.mixed, source,
+                                                   bytes, leader.stream));
+                    CUDA_CHECK(cudaMemcpyPeerAsync(rank.e, destination, leader.e, source, bytes,
+                                                   leader.stream));
+                }
+            }
+            if (!drafting) { CUDA_CHECK(cudaEventRecord(leader.done, leader.stream)); }
+        }
+        if (!drafting) {
+            for (std::size_t local = 1; local < count; ++local) {
+                CUDA_CHECK(cudaStreamWaitEvent(ranks[head + local].stream, leader.done, 0));
+            }
+        }
+        // Every rank starts with the same stack after the normalized token joins its streams.
+        for (std::size_t local = 0; local < count; ++local) {
+            on(local, [&](std::size_t, RankState& rank, const MtpPlan&) {
+                Tensor token(rank.e, DType::BF16, {h, n});
+                Tensor stack(rank.stack, DType::FP32, {h, hc, n});
+                ops::hyper_connection_expand(token, Tensor(rank.c, DType::BF16, {h, hc, n}),
+                                             stack, rank.stream);
+            });
+        }
+
+        exchange_next = 0;
+        TensorParallelExchange& exchange =
+            exchange_for(model.head_rank() / model.tensor_group_size());
+        const auto reduce = [&](TensorParallelSum sum) {
+            const std::size_t slot = exchange_next;
+            exchange_next ^= 1U;
+            const std::size_t bytes = std::size_t(h) * n * 4;
+            for (std::size_t local = 0; local < count; ++local) {
+                on(local, [&](std::size_t, RankState& rank, const MtpPlan&) {
+                    CUDA_CHECK(cudaMemcpyAsync(exchange.partial(local, slot), rank.y, bytes,
+                                               cudaMemcpyDeviceToDevice, rank.stream));
+                    exchange.publish(local, slot, bytes, rank.y, rank.stream, sum);
+                });
+            }
+            for (std::size_t local = 0; local < count; ++local) {
+                on(local, [&](std::size_t, RankState& rank, const MtpPlan&) {
+                    exchange.reduce(local, slot, rank.y, std::int64_t(h) * n, count, rank.stream,
+                                    sum);
+                });
+            }
+            for (std::size_t local = 0; local < count; ++local) {
+                on(local, [&](std::size_t, RankState& rank, const MtpPlan&) {
+                    exchange.complete(local, slot, rank.y, std::int64_t(h) * n, rank.stream, sum);
+                });
+            }
+        };
+
+        const bool target_axes = std::exchange(mrope, axes);
+        std::vector<std::int32_t*> target_rope(count);
+        for (std::size_t local = 0; local < count; ++local) {
+            RankState& rank = ranks[head + local];
+            target_rope[local] = rank.mrope;
+            if (axes) {
+                rank.mrope = static_cast<std::int32_t*>(
+                    local == 0 ? mtp_axes.p : mtp_peer_inputs[local - 1].axes.p);
+            }
+        }
+        try {
+            for (std::size_t local = 0; local < count; ++local) {
+                on(local, [&](std::size_t r, RankState& rank, const MtpPlan& mtp_rank) {
+                    const LayerPlan& plan = mtp_rank.layer;
+                    Tensor stack(rank.stack, DType::FP32, {h, hc, n});
+                    Tensor mixed(rank.mixed, DType::BF16, {h, n});
+                    Tensor inject(rank.inject, DType::FP32, {hc, n});
+                    {
+                        auto scope = rank.workspace->scope();
+                        ops::hyper_connection_read(stack, plan.attn_hc.weights(!drafting), eps,
+                                                   *rank.workspace, mixed, &inject, rank.stream);
+                    }
+                    std::vector<Part> cells;
+                    for (const MtpPart& part : parts) {
+                        cells.push_back({.sequence = part.sequence,
+                                         .column = part.column,
+                                         .count = part.count});
+                    }
+                    const MtpInputs* peer = r == 0 ? nullptr : &mtp_peer_inputs[r - 1];
+                    const std::int32_t* rank_positions =
+                        peer == nullptr ? positions : static_cast<std::int32_t*>(peer->positions.p);
+                    const std::int32_t* rank_rope =
+                        peer == nullptr ? rope : static_cast<std::int32_t*>(peer->rope.p);
+                    qsa_project(*plan.qsa, rank, cells, n, nullptr, rank_rope);
+                    for (std::size_t k = 0; k < parts.size(); ++k) {
+                        const MtpPart& part = parts[k];
+                        SequenceState& sequence = *part.sequence;
+                        LayerState& state = r == 0 ? sequence.mtp : sequence.mtp_replicas[r - 1];
+                        DeviceBuffer& scratch = r == 0
+                                                    ? sequence.mtp_scratch_tail
+                                                    : sequence.mtp_scratch_tail_replicas[r - 1];
+                        qsa_part(*plan.qsa, state, rank, cells[k], n,
+                                 {.positions = rank_positions + part.column,
+                                  .rope = rank_rope + part.column,
+                                  .index = nullptr,
+                                  .tail = drafting ? scratch.p : state.tail.p,
+                                  .first = part.first});
+                    }
+                    qsa_output(*plan.qsa, rank, cells, n, static_cast<float*>(rank.y));
+                });
+            }
+        } catch (...) {
+            mrope = target_axes;
+            for (std::size_t local = 0; local < count; ++local) {
+                ranks[head + local].mrope = target_rope[local];
+            }
+            throw;
+        }
+        mrope = target_axes;
+        for (std::size_t local = 0; local < count; ++local) {
+            ranks[head + local].mrope = target_rope[local];
+        }
+        reduce(TensorParallelSum::StoreBf16);
+        for (std::size_t local = 0; local < count; ++local) {
+            on(local, [&](std::size_t, RankState& rank, const MtpPlan& mtp_rank) {
+                const LayerPlan& plan = mtp_rank.layer;
+                Tensor stack(rank.stack, DType::FP32, {h, hc, n});
+                Tensor mixed(rank.mixed, DType::BF16, {h, n});
+                Tensor inject(rank.inject, DType::FP32, {hc, n});
+                {
+                    auto scope = rank.workspace->scope();
+                    ops::hyper_connection_write_read(
+                        stack, Tensor(rank.y, DType::BF16, {h, n}), inject,
+                        plan.mlp_hc.weights(!drafting), eps, *rank.workspace, mixed, &inject,
+                        rank.stream);
+                }
+                if (drafting) {
+                    run_moe_share(plan, rank, layers.size(), static_cast<float*>(rank.y),
+                                  ColumnRun{.column = 0, .count = n});
+                } else if (!plan.dense) {
+                    const auto top = static_cast<std::int32_t>(config.num_experts_per_tok);
+                    Tensor ids(local == 0 ? route_records[layers.size()] : rank.route_ids,
+                               DType::I32, {top, n});
+                    Tensor weights(rank.route_weights, DType::FP32, {top, n});
+                    Tensor shared(rank.route_shared, DType::FP32, {n});
+                    route_call(plan, Tensor(rank.mixed, DType::BF16, {h, n}), rank, ids, weights,
+                               shared);
+                }
+            });
+        }
+        if (drafting) { reduce(TensorParallelSum::StoreFp32); }
+        // hyper_connection_write must follow the reduced MoE output, not the local partial.
+        if (drafting) {
+            for (std::size_t local = 0; local < count; ++local) {
+                on(local, [&](std::size_t, RankState& rank, const MtpPlan&) {
+                    Tensor stack(rank.stack, DType::FP32, {h, hc, n});
+                    Tensor inject(rank.inject, DType::FP32, {hc, n});
+                    ops::hyper_connection_write(stack, Tensor(rank.y, DType::FP32, {h, n}), inject,
+                                                rank.stream);
+                });
+            }
+        }
+        for (std::size_t local = 1; local < count; ++local) {
+            on(local, [&](std::size_t, RankState& rank, const MtpPlan&) {
+                CUDA_CHECK(cudaEventRecord(rank.join, rank.stream));
+            });
+            RankBinding bind(device, head);
+            CUDA_CHECK(cudaStreamWaitEvent(leader.stream, ranks[head + local].join, 0));
+        }
+        exchange_next = 0;
+        record_mtp_routes(n);
+    }
+
     // One MTP pass on the head rank over `n` cells whose starting stacks are in its input plane,
     // their token ids at `ids` and positions at `positions` (device, head rank): the token's
     // normalised embedding, projected, joins every stream of the normalised stack (one norm over
@@ -8287,6 +8674,10 @@ struct Executor::Impl {
     void mtp_pass(std::span<const MtpPart> parts, std::int32_t n, const std::int32_t* ids,
                   const std::int32_t* positions, const std::int32_t* rope, bool drafting,
                   std::span<const MediaRun> media = {}, bool axes = false) {
+        if (tensor_mtp()) {
+            mtp_pass_tensor(parts, n, ids, positions, rope, drafting, media, axes);
+            return;
+        }
         RankState& rank      = ranks[model.head_rank()];
         const cudaStream_t s = rank.stream;
         WorkspaceArena& ws   = *rank.workspace;
@@ -8532,7 +8923,7 @@ struct Executor::Impl {
                 if (r == lead) { continue; }
                 on(r, [&](RankState& rank) {
                     Tensor part(rank.logits, DType::BF16, {rows_of(r), count});
-                    project(mtp->rank_heads.at(base + r - 1), input(r), part, *rank.workspace,
+                    project(mtp->rank_heads.at(r - 1), input(r), part, *rank.workspace,
                             rank.stream);
                     head_links[base + r]->send(part.data, part.bytes(), slot, rank.stream);
                 });
@@ -8621,11 +9012,17 @@ struct Executor::Impl {
             n += cells;
         }
         // The stacks the next cells start from, once the casts above have read the old ones.
+        // Each last-stage TP rank keeps its own replica for snapshot/restore; execution stages
+        // the leader's, after verifying that the target pass leaves all replicas equal.
         for (const Committed& c : committed) {
             if (!c.sequence->drafter_follows || c.count == 0) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(c.sequence->mtp_pending.p,
-                                       rank.stack + width * std::size_t(c.column + c.count - 1),
-                                       width * 4, cudaMemcpyDeviceToDevice, rank.stream));
+            each_mtp_part(*c.sequence, [&](std::size_t r, const MtpPlan&, LayerState&,
+                                           DeviceBuffer& pending) {
+                RankBinding on_rank(device, r);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    pending.p, ranks[r].stack + width * std::size_t(c.column + c.count - 1),
+                    width * 4, cudaMemcpyDeviceToDevice, ranks[r].stream));
+            });
         }
         if (n == 0) { return; }
         std::vector<std::int32_t> three;
@@ -8750,9 +9147,17 @@ struct Executor::Impl {
         const auto step = [&](std::size_t i) {
             if (i == 0) {
                 for (std::size_t j = 0; j < b; ++j) {
-                    CUDA_CHECK(cudaMemcpyAsync(drafting[j]->mtp_scratch_tail.p,
-                                               drafting[j]->mtp.tail.p, drafting[j]->mtp.tail.bytes,
-                                               cudaMemcpyDeviceToDevice, rank.stream));
+                    each_mtp_part(*drafting[j], [&](std::size_t r, const MtpPlan&, LayerState& state,
+                                                    DeviceBuffer&) {
+                        RankBinding on_rank(device, r);
+                        DeviceBuffer& scratch = r == model.head_rank()
+                                                    ? drafting[j]->mtp_scratch_tail
+                                                    : drafting[j]->mtp_scratch_tail_replicas.at(
+                                                          r - model.head_rank() - 1);
+                        CUDA_CHECK(cudaMemcpyAsync(scratch.p, state.tail.p, state.tail.bytes,
+                                                   cudaMemcpyDeviceToDevice, ranks[r].stream));
+                    });
+                    RankBinding on_head(device, model.head_rank());
                     stage_hidden(drafting[j]->mtp_pending.p, 1, std::int32_t(j));
                 }
             } else {
@@ -8770,7 +9175,8 @@ struct Executor::Impl {
         // Tokens and positions stay in the staged buffers. Native hybrid experts use the same
         // captured exchange as text decode; GGUF host experts replay too, without counting the
         // draft steps' routes. A chain or step of one sequence runs from its shape's graph
-        // (PassGraphs). Under tensor parallelism the MTP block runs on rank 0 alone.
+        // (PassGraphs). A single TP group keeps the historical head-rank MTP block; a TP+PP mesh
+        // captures the last stage's ranks through their fork/join events and StageLinks.
         const bool graph  = options.cuda_graphs && b == 1 &&
                             (device.size() == 1 || tensor()) && !stream;
         const auto replay = [&](PassGraphs& shape, const auto& body) {
@@ -9097,10 +9503,14 @@ struct Executor::Impl {
                           });
             }
         }
-        if (mtp && out.mtp.empty()) {
-            RankBinding bind(device, model.head_rank());
-            out.mtp.emplace_back(sequence.mtp.tail.bytes);
-            out.mtp.emplace_back(sequence.mtp_pending.bytes);
+        if (mtp && out.mtp.size() != 2 * mtp_rank_count()) {
+            out.mtp.clear();
+            each_mtp_part(sequence, [&](std::size_t r, const MtpPlan&, const LayerState& state,
+                                        const DeviceBuffer& pending) {
+                RankBinding bind(device, r);
+                out.mtp.emplace_back(state.tail.bytes);
+                out.mtp.emplace_back(pending.bytes);
+            });
         }
         if (drafter && out.ring.bytes == 0) {
             RankBinding bind(device, model.head_rank());
@@ -9171,12 +9581,16 @@ struct Executor::Impl {
                       });
         }
         if (mtp) {
-            const std::size_t head = model.head_rank();
-            attention(sequence.mtp, head);
-            out.push_back({at != nullptr ? at->mtp[0].p : sequence.mtp.tail.p,
-                           sequence.mtp.tail.bytes, head});
-            out.push_back({at != nullptr ? at->mtp[1].p : sequence.mtp_pending.p,
-                           sequence.mtp_pending.bytes, head});
+            std::size_t local = 0;
+            each_mtp_part(sequence, [&](std::size_t r, const MtpPlan&, const LayerState& state,
+                                        const DeviceBuffer& pending) {
+                attention(state, r);
+                out.push_back({at != nullptr ? at->mtp[2 * local].p : state.tail.p,
+                               state.tail.bytes, r});
+                out.push_back({at != nullptr ? at->mtp[2 * local + 1].p : pending.p,
+                               pending.bytes, r});
+                ++local;
+            });
         }
         if (drafter) {
             // The ring lane's slots of the positions before `position` (all of them past the
@@ -9295,19 +9709,25 @@ struct Executor::Impl {
         }
     }
 
-    // The MTP block's tail and kept stack between a sequence and a snapshot, on the head rank's
-    // stream.
+    // The MTP block's tails and kept stacks between a sequence and a snapshot, in last-stage
+    // local-rank order and on each buffer's own stream.
     void copy_mtp(SequenceState& sequence, SequenceSnapshot& snapshot, bool save) {
-        if (!mtp || snapshot.mtp.size() != 2) { return; }
-        RankBinding bind(device, model.head_rank());
-        const cudaStream_t stream = ranks[model.head_rank()].stream;
-        const std::array<std::pair<void*, DeviceBuffer*>, 2> pairs{
-            {{sequence.mtp.tail.p, &snapshot.mtp[0]}, {sequence.mtp_pending.p, &snapshot.mtp[1]}}};
-        for (const auto& [live, kept] : pairs) {
-            if (live == nullptr || kept->bytes == 0) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(save ? kept->p : live, save ? live : kept->p, kept->bytes,
-                                       cudaMemcpyDeviceToDevice, stream));
-        }
+        if (!mtp || snapshot.mtp.size() != 2 * mtp_rank_count()) { return; }
+        std::size_t local = 0;
+        each_mtp_part(sequence, [&](std::size_t r, const MtpPlan&, LayerState& state,
+                                    DeviceBuffer& pending) {
+            RankBinding bind(device, r);
+            const cudaStream_t stream = ranks[r].stream;
+            const std::array<std::pair<void*, DeviceBuffer*>, 2> pairs{
+                {{state.tail.p, &snapshot.mtp[2 * local]},
+                 {pending.p, &snapshot.mtp[2 * local + 1]}}};
+            for (const auto& [live, kept] : pairs) {
+                if (live == nullptr || kept->bytes == 0) { continue; }
+                CUDA_CHECK(cudaMemcpyAsync(save ? kept->p : live, save ? live : kept->p, kept->bytes,
+                                           cudaMemcpyDeviceToDevice, stream));
+            }
+            ++local;
+        });
     }
 
     // The sequence's DFlash2 ring lane, whose slots the positions past the snapshot overwrite,

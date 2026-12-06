@@ -182,7 +182,7 @@ struct SequenceSnapshot {
         std::vector<DeviceBuffer> buffers; // ssm, conv, tail, history; empty where absent
     };
     std::vector<Layer> layers;
-    // The MTP block: its indexer tail and the stack its next cell starts from.
+    // The MTP block: indexer tail and next-cell stack pairs, in last-stage local-rank order.
     std::vector<DeviceBuffer> mtp;
     // The DFlash2 drafter: the sequence's context ring lane (every layer's K, then its V).
     DeviceBuffer ring;

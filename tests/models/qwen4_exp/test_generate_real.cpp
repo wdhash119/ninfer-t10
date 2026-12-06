@@ -1052,6 +1052,18 @@ int run(const char* artifact_path) {
     LoadOptions load;
     load.artifact       = artifact_path;
     load.ranks          = devices.size();
+    // Opt-in mesh qualification of executor snapshots/images and speculative state. Equal local
+    // splits keep this harness focused on state correctness; engine benchmarks choose their own.
+    if (const char* stages = std::getenv("NINFER_QWEN4_EXP_STAGE_LAYERS")) {
+        std::stringstream stream(stages);
+        for (std::string item; std::getline(stream, item, ',');) {
+            load.stage_layers.push_back(static_cast<std::uint32_t>(std::stoul(item)));
+        }
+        load.tensor_split.assign(devices.size(), 1.0);
+        std::cout << "tensor-parallel stages:";
+        for (const std::uint32_t count : load.stage_layers) { std::cout << ' ' << count; }
+        std::cout << '\n';
+    }
     const char* experts = std::getenv("NINFER_QWEN4_EXP_EXPERTS");
     const std::string residency = experts != nullptr ? experts : "device";
     load.experts = residency == "host"   ? ExpertResidency::Host
@@ -1146,6 +1158,9 @@ int run(const char* artifact_path) {
         for (Prompt& prompt : prompts) { prompt.expect.clear(); }
     }
     int failures = 0;
+    if (const char* graphs = std::getenv("NINFER_QWEN4_EXP_CUDA_GRAPHS")) {
+        options.cuda_graphs = std::string_view(graphs) != "0";
+    }
     const auto replayed = generate(*model, device, options, prompts, failures);
     failures += check_batch_and_snapshot(*model, device, options);
     failures += check_packed_prompts(*model, device, options);

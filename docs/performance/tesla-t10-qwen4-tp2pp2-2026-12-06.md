@@ -6,8 +6,9 @@
 layers, with TP ranks 0/1 and 2/3. Equal group sizes and equal local tensor-split proportions are
 required. The existing TP4 (no stage layers) and PP4 (no TP) paths remain separate.
 
-This version deliberately requires `--spec none`. MTP, DFlash2, DSpine, latent MoE and dense Qwen4
-are rejected for TP+PP until their own drafter/state contracts are implemented.
+TP+PP accepts `--spec none` and `--spec mtp`. DFlash2, DSpine, latent MoE and dense Qwen4 remain
+rejected; the MTP block runs with tensor parallelism inside the last stage rather than falling back
+to a single physical rank.
 
 ## Implementation
 
@@ -24,6 +25,15 @@ are rejected for TP+PP until their own drafter/state contracts are implemented.
   Head links use unique ownership and `(source, head)` direction; the whole head has a full replica
   on the last stage leader for `run_whole_head`.
 - `NINFER_DEBUG_TP_MESH=1` is an optional, default-off trace of stage/layer/exchange/head events.
+- Pipeline MTP weights are bound before `resolve_weights()`, one plan per last-stage local rank.
+  Attention/HC/fc/router/shared-expert replicas use physical ranks, while expert ranges and head
+  links use local ranks. `MtpWeights::tensor_share` keeps the MTP block's own expert count.
+- MTP QSA writes an FP32 partial before the attention exchange (not a BF16 whole output); MoE uses
+  the existing `run_moe_share` path and FP32 reduction. Small draft graphs distribute activations
+  with capture-safe `StageLink`s; wide eager catch-up passes use direct peer copies.
+- Each last-stage rank owns its MTP KV/indexer tail, pending HC stack and draft scratch tail.
+  Snapshot/image/reset/restore iterate those states in local-rank order. The duplicate whole MTP
+  block formerly bound on physical rank 0 is not loaded for tensor-parallel pipelines.
 
 The real model initially exposed and these tests now cover: Binder full-object/shard conflicts,
 stream ownership, local-vs-global rank events, stage-specific MoE tables, GDN/QSA scratch, snapshot
@@ -37,8 +47,19 @@ also run. TP groups may change reduction order, so the test keeps the existing f
 rather than requiring later greedy tokens to match PP byte for byte.
 
 A serving request with Vision, rk4v4, cuBLAS, INT8 prompt/decode partials and a 4,096-token prefill
-chunk produced a coherent Chinese answer and stopped normally. The same serving configuration with
-`--spec mtp` is intentionally refused at startup.
+chunk produced a coherent Chinese answer and stopped normally.
+
+The mesh+MTP1 engine regression passes first-token and eight-token checks; TP4+MTP and mesh
+spec-none controls also pass. `ninfer_qwen4_exp_generate_real` with three drafts passes its full
+mesh suite in eager and CUDA Graph modes, including speculative repeat/facts, forced-wrong drafts,
+snapshot/image continuation, packed batches and K/V-only replay. Its mesh mode is enabled with
+`NINFER_QWEN4_EXP_DEVICES=0,1,2,3 NINFER_QWEN4_EXP_STAGE_LAYERS=20,20`.
+
+A separate Chinese greedy/logprob smoke exposed malformed output under MTP. Reverting temporarily
+to unmodified HEAD reproduced the same issue on TP4+MTP, while mesh spec-none stayed coherent, so
+this is an existing MTP-path issue rather than a mesh-only regression. `PROFILE=mesh-mtp` therefore
+remains an opt-in configuration, not the production default; do not use the malformed-output smoke
+as evidence that MTP is ready to replace the default.
 
 ## Performance
 
@@ -85,8 +106,31 @@ recalibration was required; it was measured again only because the cards were id
 102 routed off the compiled route, 242.6 s). Raw rows are under
 `/public/llm/models/qwen/ninfer-qwen4-35b-a3b-q4/tuning-2026-12-05/mesh-postmerge-20261206-upstream-5894379/`.
 
+## TP+PP MTP re-check
+
+With the same 131K/4-way rk4v4 serving geometry, KV capacity remains 524,288 tokens (131K per
+request at four-way concurrency). Removing the unused rank-0 MTP copy lowers device 0 weights from
+8.25 to 7.40 GiB and raises the constrained-card startup free space from 3.53 to 4.39 GiB.
+
+| Configuration | Clients | Steady tok/s | Notes |
+|---|---:|---:|---|
+| 2TP+2PP, no MTP | 1 / 2 / 4 | 82.9 / 132.5 / 187.8 | one run |
+| 2TP+2PP, no MTP | 4 | 187.4 / 186.6 | repeats |
+| 2TP+2PP, MTP1 | 1 / 2 / 4 | 84.3 / 155.3 / 216.1 | first run |
+| 2TP+2PP, MTP1 | 1 / 2 / 4 | 84.5 / 153.3 / 185.4 | after weight de-duplication |
+| 2TP+2PP, MTP1 | 4 | 187.5 / 197.3 | repeats |
+| 2TP+2PP, adaptive MTP3 | 1 / 4 | 69.0 / 62.8 | rejected: slower |
+
+MTP1's four-client range was 185.4-216.1 (median about 192.4), against 186.6-187.8 for spec-none;
+acceptance-driven variation exceeds any reliable four-client gain. MTP3 is clearly worse. Keep
+mesh spec-none as the default and use MTP1 only as an experimental arm. Raw rows are in
+`mesh-mtp*-20261206`, `mesh-none*-20261206` and `tp4-mtp-current-20261206` under the tuning
+directory; engine/state logs are beside the artifact.
+
 ## Launch
 
 `PROFILE=mesh /public/llm/ninfer-qwen4-35b-a3b.sh` selects 131K, four concurrent requests,
 rk4v4, one device checkpoint slot and `--stage-layers 20,20 --spec none`. The API key and port
-remain configurable as before.
+remain configurable as before. `PROFILE=mesh-mtp` selects the same capacity and mesh with MTP1 for
+further investigation; it is not the default because its throughput gain is not stable and the
+pre-existing Chinese MTP smoke described above remains open.

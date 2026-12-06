@@ -1014,6 +1014,12 @@ void tensor_parallel_test(const char* artifact) {
         ninfer::Engine engine(divided);
         parallel = engine.generate(engine.prepare_tokens(long_prompt), r);
     } catch (const std::invalid_argument& error) {
+        // Native expert banks cannot be tensor-parallel. Every other invalid argument is a real
+        // configuration/runtime regression and must not turn this qualification into a false pass.
+        if (std::string_view(error.what()).find("tensor parallelism takes GGUF block banks") ==
+            std::string_view::npos) {
+            throw;
+        }
         std::cout << "TENSOR_PARALLEL_REFUSED " << error.what() << '\n';
         return;
     }

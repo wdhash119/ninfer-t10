@@ -202,6 +202,9 @@ struct MtpWeights {
     WeightId embedding_norm, hidden_norm, fc_embedding, fc_hidden;
     LayerWeights layer;
     HyperConnectionWeights final_mixer;
+    // Present under tensor parallelism. Unlike Model::share(), this includes the MTP block's own
+    // expert count, which may exceed an expert-pruned text model's.
+    std::optional<TensorShare> tensor_share;
     std::optional<ProposalWeights> proposal;
 };
 
@@ -333,7 +336,9 @@ public:
     [[nodiscard]] const std::optional<MtpWeights>& mtp_weights() const noexcept {
         return mtp_weights_;
     }
-    [[nodiscard]] const std::optional<MtpWeights>& pipeline_mtp_weights() const noexcept {
+    // The last pipeline stage's MTP block, one entry per local TP rank. Empty for a single
+    // tensor-parallel group, whose historical head-rank MTP path uses mtp_weights() instead.
+    [[nodiscard]] const std::vector<MtpWeights>& pipeline_mtp_weights() const noexcept {
         return pipeline_mtp_weights_;
     }
 
@@ -401,7 +406,7 @@ private:
     std::optional<qwen3_5::VisionOverlayLayout> vision_overlay_;
     std::optional<MtpConfig> mtp_config_;
     std::optional<MtpWeights> mtp_weights_;
-    std::optional<MtpWeights> pipeline_mtp_weights_;
+    std::vector<MtpWeights> pipeline_mtp_weights_;
     std::optional<DFlash2Config> dflash2_config_;
     std::optional<DFlash2Weights> dflash2_weights_;
     std::unique_ptr<dspine::Model> dspine_;

@@ -218,9 +218,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     const bool dflash2 = speculative.backend == SpeculativeBackend::DFlash2;
     const bool dspine  = speculative.backend == SpeculativeBackend::DSpine;
     const bool drafts  = mtp || dflash2 || dspine;
-    if (options.tensor_parallel && options.stage_layers.size() > 1 && drafts) {
+    if (options.tensor_parallel && options.stage_layers.size() > 1 && (dflash2 || dspine)) {
         throw std::invalid_argument(
-            "Qwen4 TP+pipeline currently requires --spec none; MTP/DFlash2/DSpine are not yet supported");
+            "Qwen4 TP+pipeline supports only --spec none or mtp; DFlash2/DSpine are not supported");
     }
     const float floor  = speculative.draft_min_p.value_or(0.0F);
     if (!std::isfinite(floor) || floor < 0 || floor > 1 || (!drafts && floor != 0)) {

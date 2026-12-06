@@ -248,8 +248,9 @@ build/apps/ninfer-serve qwen4-35b-a3b-ud-q4_k_xl.ninfer \
 Layers 0-19 use TP on devices 0/1, layers 20-39 and the head use TP on devices 2/3. Each stage has
 an independent `TensorParallelExchange` rank subset on the same `DeviceContext`; cross-stage calls
 copy the completed residual to both ranks of the next group. MoE banks, GDN/QSA state, replay
-indices and the head are bound per stage. This first version requires `--spec none`; MTP, DFlash2,
-DSpine, latent MoE and dense Qwen4 are refused rather than taking untested execution paths.
+indices and the head are bound per stage. TP+PP supports `--spec none` and MTP, whose block also
+runs TP within the last stage with per-rank attention/MoE state and capture-safe activation links.
+DFlash2, DSpine, latent MoE and dense Qwen4 remain refused on the mesh.
 
 The real UD-Q4_K_XL regression produces complete legal output and passes the existing first-token
 check. With 131K/4-way Vision/rk4v4 serving, the mesh measured 84.9/134.3/189.5 steady tok/s at
