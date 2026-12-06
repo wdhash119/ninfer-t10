@@ -9698,8 +9698,11 @@ struct Executor::Impl {
     SequenceImage save_image(std::uint32_t s, const SequenceSnapshot* at,
                              std::span<std::byte* const> pages, std::size_t page_bytes) {
         const SequenceState& sequence = sequences.at(s);
-        if (at != nullptr && (at->layers.size() != state_count() || (mtp && at->mtp.size() != 2) ||
-                              (drafter && at->ring.bytes == 0))) {
+        // A snapshot carries two MTP buffers per MTP rank: a pipeline's leader stage holds one
+        // per tensor-parallel rank, so the guard counts them the way save and restore do.
+        if (at != nullptr &&
+            (at->layers.size() != state_count() ||
+             (mtp && at->mtp.size() != 2 * mtp_rank_count()) || (drafter && at->ring.bytes == 0))) {
             throw std::invalid_argument("qwen4_exp image: the snapshot holds no state");
         }
         const std::uint32_t position = at != nullptr ? at->position : sequence.position;

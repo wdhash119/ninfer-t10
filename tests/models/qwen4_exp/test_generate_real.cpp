@@ -981,7 +981,8 @@ int check_speculative(const Model& model, DeviceContext& device, ExecutorOptions
 // to host memory and loaded into another sequence, must continue as the original did (greedy
 // tokens identical to the plain decode), the snapshot's after the original moved on.
 int check_images(const Model& model, DeviceContext& device, ExecutorOptions options,
-                 const std::vector<Prompt>& prompts, const std::vector<std::vector<int>>& plain) {
+                 const std::vector<Prompt>& prompts, const std::vector<std::vector<int>>& plain,
+                 const char* mode) {
     options.sequences = 2;
     Executor executor(model, device, options);
     std::vector<__nv_bfloat16> logits(model.config().vocab_size);
@@ -1015,7 +1016,7 @@ int check_images(const Model& model, DeviceContext& device, ExecutorOptions opti
     for (const auto& [label, tokens] : {std::pair{"live", decoded(live, live_pages)},
                                         std::pair{"snapshot", decoded(earlier, snapshot_pages)}}) {
         const bool same = tokens == plain[0];
-        std::cout << (same ? "OK   " : "FAIL ") << "sequence image (" << label
+        std::cout << (same ? "OK   " : "FAIL ") << "sequence image (" << mode << ", " << label
                   << ") continues as the original\n";
         failures += same ? 0 : 1;
     }
@@ -1220,12 +1221,16 @@ int run(const char* artifact_path) {
     failures += check_packed_prompts(*model, device, options);
     failures += check_prompt_cut(*model, device, options, "plain");
     failures += check_kv_only(*model, device, options, "plain");
-    failures += check_images(*model, device, options, prompts, replayed);
+    failures += check_images(*model, device, options, prompts, replayed, "plain");
     if (load.mtp) {
         ExecutorOptions speculative = options;
         speculative.draft_tokens    = drafts;
         failures += check_prompt_cut(*model, device, speculative, "MTP");
         failures += check_kv_only(*model, device, speculative, "MTP");
+        // The context cache saves images of a drafting sequence too, and a pipeline's leader stage
+        // snapshots one MTP buffer pair per tensor-parallel rank; without this the engine's first
+        // image save after a long prompt is the first time that layout is ever written.
+        failures += check_images(*model, device, speculative, prompts, replayed, "MTP");
         failures += check_wide_verify(*model, device, speculative);
         failures += check_speculative(*model, device, speculative, prompts, replayed);
     } else {

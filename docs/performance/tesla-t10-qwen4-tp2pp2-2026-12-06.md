@@ -183,6 +183,56 @@ the text.
 balanced launch aborts startup because the profile's `--draft-tokens 1` is left behind — spell the
 flags out or pick a spec-none profile.
 
+## Four lanes, measured end to end
+
+A launcher-shaped pass — warm-up, one cold 19,510-token prompt, a 96-token single-stream decode,
+four mixed concurrent decodes (192/128/96/32 tokens), four concurrent 4,894-token prefills, and, in
+its own run, four concurrent 16,059-token prefills — against the uncensored artifact with the
+committed binary. The five TP4 arms hash every response identically to one another; the mesh arms
+hash identically to one another and differ from TP4 the way two different reductions do. Steady
+numbers, greedy, `temperature 0`:
+
+| Configuration | 19.5K cold prefill | one stream | four mixed decodes | four 4.9K prefills | four 16K prefills |
+|---|---:|---:|---:|---:|---:|
+| TP4, MTP1, 4096 / rounds 8 | 10.75 s (1,814 tok/s) | 128.5 tok/s | 2.78 s | 12.26 s (1,597) | 35.5 s (1,810) |
+| TP4, chunk 2048 | 11.24 s (1,735) | 127.9 | 2.72 s | 12.77 s (1,533) | — |
+| TP4, rounds 4 | 10.70 s (1,824) | 129.7 | 2.70 s | 12.14 s (1,612) | — |
+| TP4, rounds 16 | 10.77 s (1,811) | 128.3 | 2.69 s | 12.33 s (1,588) | — |
+| 2TP+2PP, MTP1 | 7.88 s (2,475) | 115.8 | 2.93 s | 12.76 s (1,534) | 26.9 s (2,388) |
+
+The scheduling knobs are at their optimum, so leave them alone. A 2,048-token chunk costs about 5%
+of cold prefill and 4% of the four-lane prefill wall, `--prefill-chunk 8192` is clamped back to
+4,096 (the log still says "prompt chunks of 4096 tokens"), and `--decode-rounds-per-prefill` 4 and
+16 land inside the run-to-run spread of a single 2.7-second batch. What the four-lane wall is made
+of is four prompts going through one prefill path: their time to first token is where they queue —
+8.8, 21.9, 28.7 and 35.4 s on TP4 for four 16K prompts, against 6.8, 16.2, 21.6 and 26.9 s on the
+mesh. At 4.9K tokens a prompt the two topologies are level, because queueing and warm-up dominate.
+
+The topology decides which half of a request gets faster. Pipeline overlap across two stages gives
+the mesh +36% on one long prompt and +32% on four concurrent 16K prefills (2,388 against
+1,810 tok/s aggregate, and every lane's first token earlier), while TP4 keeps +11% decode on one
+stream (128.5 against 115.8 tok/s) and a 5% shorter four-way mixed batch, and 3.1 GiB less free
+memory to spend on KV. `PROFILE=balanced` stays the default for chat traffic; `PROFILE=mesh-mtp`
+is the arm for four lanes that each bring a long document.
+
+That arm had one defect of its own behind it, which this benchmark walked into. The context cache
+saves a sequence image when a lane's prefix has to leave the device, and `save_image()` decided
+whether a snapshot "holds no state" by requiring exactly two MTP buffers. A pipeline's leader stage
+holds one MTP buffer pair per tensor-parallel rank, so on 2TP+2PP the check failed: the first
+four-way batch after a long prompt returned `HTTP 500` — `qwen4_exp image: the snapshot holds no
+state`, on the same lane each time — and those requests were lost. `save_image()` now compares
+against `2 * mtp_rank_count()`, the way `copy_mtp()` and `size_snapshot()` already did, and
+`check_images` runs with drafts enabled as well as without, so `ninfer_qwen4_exp_generate_real`
+qualifies an MTP image save on a mesh (66.59 MB against 66.38 MB with drafts off) instead of the
+first user who evicts a lane. Mesh spec-none never hit it, which is why the profile that ships
+looked clean.
+
+Capacity at four lanes on TP4 with rk4v4 and one device state slot: 131,072 per request leaves
+1.86 GiB free; 196,608 fits with 531.6 MiB free and answers a 182,768-token needle correctly at
+1,645 tok/s of cold prefill; 262,144 does not start (`cudaErrorMemoryAllocation` during startup,
+even with `--kv-headroom-mib 2048`). The mesh has room to go further — 4.96 GiB free at the same
+131,072 — and reaches 512K per request, above.
+
 ## Residency and long context
 
 A subsequent residency pass removed weights that a mesh never executes: the duplicate whole head on
@@ -219,7 +269,8 @@ shortcut.
 
 `PROFILE=mesh /public/llm/ninfer-qwen4-35b-a3b.sh` selects 131K, four concurrent requests,
 rk4v4, one device checkpoint slot and `--stage-layers 20,20 --spec none`. The API key and port
-remain configurable as before. `PROFILE=mesh-mtp` selects the same capacity and mesh with MTP1, now
-a measured arm rather than an experiment: it answers what spec-none answers and trades one-stream
-latency for throughput. `PROFILE=mesh-long` selects 512K per request at four-way concurrency with
-spec-none; the same API key and port settings apply.
+remain configurable as before. `PROFILE=mesh-mtp` selects the same capacity and mesh with MTP1: it
+answers what spec-none answers, is 32% faster at four concurrent long prefills, and is 11% slower
+to decode one stream — pick it for document-heavy four-lane traffic, `balanced` for chat.
+`PROFILE=mesh-long` selects 512K per request at four-way concurrency with spec-none; the same API
+key and port settings apply.
