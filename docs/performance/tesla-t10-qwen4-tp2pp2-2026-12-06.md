@@ -211,6 +211,22 @@ of is four prompts going through one prefill path: their time to first token is 
 8.8, 21.9, 28.7 and 35.4 s on TP4 for four 16K prompts, against 6.8, 16.2, 21.6 and 26.9 s on the
 mesh. At 4.9K tokens a prompt the two topologies are level, because queueing and warm-up dominate.
 
+`--prefill-stall-budget-ms`, which the launcher keeps commented out, is not on the table for this
+family at all: the engine refuses it for Qwen4Exp — "sizes its own prefill steps;
+--prefill-stall-budget-ms applies to Qwen3.5-family models". The sharing knob that does apply is
+`--prefill-fold-hold-ms N`, which lets a prompt's last chunk wait up to N ms so a queued request can
+join the same pass ([shared prefill pieces](../maintainer/shared-prefill-pieces-design.md)). On
+2TP+2PP with MTP1 it is a wash at 25 and 150 ms. The mixed four-way batch holds 2.91-2.93 s in all
+three arms; its first tokens go from 167, 228, 399 and 751 ms with the hold off to 182, 228, 419 and
+606 ms at 150 ms — the last lane 19% earlier — and to 167, 351, 521 and 751 ms at 25 ms, where the
+middle lanes are later for no gain. Four concurrent 4.9K prefills get a little *worse*: 12.62-12.66 s
+with first tokens at 2.84, 5.94, 11.42 and 12.24 s, against 12.76 s and 2.98, 4.68, 9.36 and 10.18 s
+unheld. The reason is in `execution::shared_pass_chunks()`: a pass is two chunks wide only with the
+staged-batch probe on, the model dealt across devices, **and** the exchange cut into pieces, and
+pieces lose on these cards — so a pass is one 4,096-row chunk here, and the window the hold waits
+for only opens when a queued prompt fits the rows the current chunk leaves. Long prompts leave few.
+Leave the hold at 0 and the rounds at 8; both arms answered with the same bytes as the unheld one.
+
 The stage split is flat around the middle: 24,16 buys 1.5% of one long prompt and gives back 2.3%
 of four concurrent ones, 28,12 loses both, and a pure four-stage pipeline (no tensor parallelism at
 all) is last at everything — 1,292 tok/s of cold prefill, 95.5 tok/s decoded on one stream, 3.71 s
@@ -287,6 +303,19 @@ document requests also completed without errors. `PROFILE=mesh-long` selects thi
 four-lane configuration; `PROFILE=mesh` retains the lower-latency 131K default. Operators needing
 more headroom can override `--max-context 393216` (384K).
 
+With `--spec mtp` that ladder moves down a rung, and not only by the weights: the MTP block bound
+for each tensor-parallel rank of the leader stage adds 1.1 GiB (27.7 against 26.6 GiB loaded), and a
+verifying pass is two rows wide, so everything the runtime sizes from `--max-context` sizes twice.
+The same four lanes with drafts on start at 384K with 2.07 GiB free and at 448K with 1.31 GiB free,
+and refuse to start at 512K — `cudaErrorMemoryAllocation` inside runtime initialization, which
+`--kv-headroom-mib 2048` and `1024` do not cure, so the reserve is not where the shortfall is.
+512K with drafts therefore wants three lanes: 1,572,864 tokens and 1.64 GiB free, which keeps the
+context and the drafts by giving up the fourth request. 448K over four lanes works with drafts on —
+a cold 429,413-token needle answered `493817` after 3 m 09.7 s (2,270 tok/s of prefill, zero tokens
+reused), decoded at 90.2 tok/s under MTP1, and the same prompt answered from its cached prefix in
+0.21 s afterwards. Re-measured with the committed binary, spec-none at 512K reports 619.6 MiB free,
+so the table above stands.
+
 Cold 16K prefill A/Bs kept the existing 4,096-token chunk and INT8 prompt partials: 4,096 tokens
 5.783 s, 2,048 tokens 5.753 s (only 0.5%, not significant), 1,024 tokens 6.416 s, and BF16 partials
 5.891 s. Packed prompt spans are still disabled under tensor parallelism because their planes and
@@ -301,4 +330,7 @@ remain configurable as before. `PROFILE=mesh-mtp` selects the same capacity and 
 answers what spec-none answers, is 32% faster at four concurrent long prefills, and is 11% slower
 to decode one stream — pick it for document-heavy four-lane traffic, `balanced` for chat.
 `PROFILE=mesh-long` selects 512K per request at four-way concurrency with spec-none; the same API
-key and port settings apply.
+key and port settings apply. From 2026-12-06 the four-card instance runs `mesh-mtp`: 2TP+2PP with
+MTP1 at 131K and four lanes. To give those lanes more room add `--max-context 458752` (448K, 1.31
+GiB left, needle-verified with drafts on); 512K with drafts means `--max-concurrency 3`, or
+`PROFILE=mesh-long` for 512K at four lanes without them.
