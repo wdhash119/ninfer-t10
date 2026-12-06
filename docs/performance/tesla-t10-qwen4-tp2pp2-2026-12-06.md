@@ -323,6 +323,15 @@ shortfall is never the reserve. Both artifacts measure the same footprint on the
 | `mesh-long` | 2TP+2PP, 4 lanes, spec-none | 524,288 | 619.6 MiB | verified: the 450,067-token needle above |
 | `single` | 1PP×4 stages, 1 lane, INT8 KV, MTP7 adaptive | 851,968 | 1.91 GiB | 1,048,576 leaves 749.6 MiB |
 
+The bar is read off the line the engine prints at startup, which understates steady use by about
+1.1 GiB: the media cache behind `--vision` (1.00 GiB) and the graph pools arrive after it. At the
+458,752 rung the tightest card then holds **196 MiB free**, and holds exactly that through seven
+minutes of 429,413-, 284,268- and 203,068-token requests plus four concurrent 99,492-token lanes and
+a mixed batch — 84 samples, never lower, 0 errors — so the floor is flat rather than creeping. An
+operator who wants a full GiB spare at runtime takes 393,216 (2.07 GiB at startup); one who wants
+512K with drafts at four lanes either runs three lanes or looks first at `--vision`, whose cache is
+most of the 1.1 GiB that separates 448K from 512K here.
+
 The `single` profile was written for one card and is really a four-stage pipeline here, which is why
 it reaches 832K where the four-lane shapes stop at 448K: one lane pays for 40 layers of state once,
 not four times. Rungs are cheap to probe but not free — each one costs a ~3-minute cold start — and
