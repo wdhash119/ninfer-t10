@@ -188,9 +188,9 @@ flags out or pick a spec-none profile.
 A launcher-shaped pass — warm-up, one cold 19,510-token prompt, a 96-token single-stream decode,
 four mixed concurrent decodes (192/128/96/32 tokens), four concurrent 4,894-token prefills, and, in
 its own run, four concurrent 16,059-token prefills — against the uncensored artifact with the
-committed binary. The five TP4 arms hash every response identically to one another; the mesh arms
-hash identically to one another and differ from TP4 the way two different reductions do. Steady
-numbers, greedy, `temperature 0`:
+committed binary. The six TP4 arms hash every response identically to one another; the three mesh
+arms hash identically to one another and differ from TP4 the way two different reductions do. The
+pipeline-only arm differs from both. Steady numbers, greedy, `temperature 0`:
 
 | Configuration | 19.5K cold prefill | one stream | four mixed decodes | four 4.9K prefills | four 16K prefills |
 |---|---:|---:|---:|---:|---:|
@@ -199,6 +199,9 @@ numbers, greedy, `temperature 0`:
 | TP4, rounds 4 | 10.70 s (1,824) | 129.7 | 2.70 s | 12.14 s (1,612) | — |
 | TP4, rounds 16 | 10.77 s (1,811) | 128.3 | 2.69 s | 12.33 s (1,588) | — |
 | 2TP+2PP, MTP1 | 7.88 s (2,475) | 115.8 | 2.93 s | 12.76 s (1,534) | 26.9 s (2,388) |
+| 2TP+2PP 24,16, MTP1 | 7.77 s (2,512) | 116.5 | 2.90 s | 12.56 s (1,559) | 27.5 s (2,336) |
+| 2TP+2PP 28,12, MTP1 | 8.31 s (2,348) | 116.2 | 2.96 s | 12.65 s (1,547) | 29.1 s (2,208) |
+| 1TP+4PP 10,10,10,10, MTP1 | 15.10 s (1,292) | 95.5 | 3.71 s | 16.97 s (1,154) | 49.5 s (1,298) |
 
 The scheduling knobs are at their optimum, so leave them alone. A 2,048-token chunk costs about 5%
 of cold prefill and 4% of the four-lane prefill wall, `--prefill-chunk 8192` is clamped back to
@@ -207,6 +210,31 @@ of cold prefill and 4% of the four-lane prefill wall, `--prefill-chunk 8192` is 
 of is four prompts going through one prefill path: their time to first token is where they queue —
 8.8, 21.9, 28.7 and 35.4 s on TP4 for four 16K prompts, against 6.8, 16.2, 21.6 and 26.9 s on the
 mesh. At 4.9K tokens a prompt the two topologies are level, because queueing and warm-up dominate.
+
+The stage split is flat around the middle: 24,16 buys 1.5% of one long prompt and gives back 2.3%
+of four concurrent ones, 28,12 loses both, and a pure four-stage pipeline (no tensor parallelism at
+all) is last at everything — 1,292 tok/s of cold prefill, 95.5 tok/s decoded on one stream, 3.71 s
+for the mixed four-way batch — because every rank computes whole rows for its ten layers and each
+token walks four ranks in turn. It does leave 6.05 GiB free, the most of any configuration here.
+`--stage-layers 20,20` stays the mesh default.
+
+That closes the prefill question for this box, and it says prompt spans are the wrong thing to
+build next under tensor parallelism. Cold 16K prompts cost the machine 9.1 s each on TP4 however
+they arrive: two together finish at 9.1 and 18.1 s, four at 8.8, 21.9, 28.7 and 35.4 s, and the
+aggregate is 1,810 to 1,814 tok/s at one lane or four. A span cannot raise a rate that is already
+flat in concurrency; the layer-major spans that [Performance measures](../performance.md#prompt-spans-with-device-experts)
+reports as a 2.0-2.2× first-token win had a different starting point — 256-token chats, where a
+span of eight prompts reaches 2,048 rows to an expert call and one prompt alone reaches 256. Here a
+chunk is already 4,096 rows with the experts resident, so an expert's weights are read over 4,096
+tokens before the call ends. What spans would buy is queue fairness for the lanes behind the first,
+and the two-stage mesh already buys more of that (its four lanes see 6.8, 16.2, 21.6 and 26.9 s
+against TP4's 8.8, 21.9, 28.7 and 35.4 s) on top of 32% more prefill throughput. The planes a span
+needs are also the part that cannot be shared today: they are sized per rank from the rank's own
+row split, and the segment schedule puts rank 0 alone ahead of the layers.
+
+One caveat about these walls: they are cold-prefill numbers. The same 16K prompt a second time reuses
+its cached prefix and returns its first token in 0.0 to 0.1 s, so a four-lane load of shared
+documents looks nothing like the tables above.
 
 The topology decides which half of a request gets faster. Pipeline overlap across two stages gives
 the mesh +36% on one long prompt and +32% on four concurrent 16K prefills (2,388 against
