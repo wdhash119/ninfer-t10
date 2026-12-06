@@ -303,6 +303,44 @@ document requests also completed without errors. `PROFILE=mesh-long` selects thi
 four-lane configuration; `PROFILE=mesh` retains the lower-latency 131K default. Operators needing
 more headroom can override `--max-context 393216` (384K).
 
+### What each profile defaults to
+
+Long context is the point of this instance, so every launcher profile now defaults to the longest
+context it can hold steadily, and "steadily" is a measured bar rather than a taste: a normal profile
+takes the highest rung that starts and still reports **at least 1 GiB free** at startup; a `-long`
+profile takes the highest rung that also completed a real request at that length, with **at least
+512 MiB free**. `--kv-headroom-mib 4096` stays where it is, because the rungs below show that the
+shortfall is never the reserve. Both artifacts measure the same footprint on the constrained card
+(within 5 MiB at every rung checked), so one set of numbers serves both launchers.
+
+| Profile | Shape | `--max-context` | Free at startup | Next rung up |
+|---|---|---:|---:|---|
+| `balanced` | TP4, 4 lanes, MTP1 | 163,840 | 1.19 GiB | 196,608 leaves 531.6 MiB |
+| `long` | TP4, 2 lanes, MTP3 adaptive | 262,144 | 1.58 GiB | 327,680 leaves 715.6 MiB |
+| `throughput` | TP4, 8 lanes, spec-none | 98,304 | 1.83 GiB | 131,072 leaves 853.6 MiB |
+| `mesh` | 2TP+2PP, 4 lanes, spec-none | 458,752 | 1.33 GiB | 524,288 leaves 619.6 MiB |
+| `mesh-mtp` | 2TP+2PP, 4 lanes, MTP1 | 458,752 | 1.31 GiB | 491,520 does not start |
+| `mesh-long` | 2TP+2PP, 4 lanes, spec-none | 524,288 | 619.6 MiB | verified: the 450,067-token needle above |
+| `single` | 1PP×4 stages, 1 lane, INT8 KV, MTP7 adaptive | 851,968 | 1.91 GiB | 1,048,576 leaves 749.6 MiB |
+
+The `single` profile was written for one card and is really a four-stage pipeline here, which is why
+it reaches 832K where the four-lane shapes stop at 448K: one lane pays for 40 layers of state once,
+not four times. Rungs are cheap to probe but not free — each one costs a ~3-minute cold start — and
+a rung that fails, fails at `cudaErrorMemoryAllocation` inside `decode_graph.cpp` a few seconds
+after `weights ready`, with no capacity line at all. That is what 491,520 does on `mesh-mtp`, with
+either artifact.
+
+Four lanes at the `mesh-mtp` default were then asked for four long documents at once: four
+distinct 99,492-token prompts finished in 160.6 s (2,477.6 tok/s aggregate — 37% faster than TP4's
+four 16K lanes per token) with first tokens at 52.9, 99.6, 132.2 and 158.8 s. Their 16-token
+answers decode at 5.8 tok/s on three of the four lanes, because those lanes are generating while
+another lane is still prefilled: with `--concurrent-prefill` on, a queued 100K-token prefill is not
+interrupted for a request that wants sixteen tokens. A mixed batch sent after the long load returned
+the usual 57.4-87.1 tok/s with the same response hashes as every other mesh arm, at 0 errors, so
+this is scheduling, not state damage. Operators who would rather pay first-token latency for steady
+decode should lower `--decode-rounds-per-prefill` (measured flat on short loads, but it is the knob
+that starves a prefill instead of a decode) or keep one lane short.
+
 With `--spec mtp` that ladder moves down a rung, and not only by the weights: the MTP block bound
 for each tensor-parallel rank of the leader stage adds 1.1 GiB (27.7 against 26.6 GiB loaded), and a
 verifying pass is two rows wide, so everything the runtime sizes from `--max-context` sizes twice.
@@ -324,13 +362,14 @@ shortcut.
 
 ## Launch
 
-`PROFILE=mesh /public/llm/ninfer-qwen4-35b-a3b.sh` selects 131K, four concurrent requests,
-rk4v4, one device checkpoint slot and `--stage-layers 20,20 --spec none`. The API key and port
-remain configurable as before. `PROFILE=mesh-mtp` selects the same capacity and mesh with MTP1: it
-answers what spec-none answers, is 32% faster at four concurrent long prefills, and is 11% slower
-to decode one stream — pick it for document-heavy four-lane traffic, `balanced` for chat.
-`PROFILE=mesh-long` selects 512K per request at four-way concurrency with spec-none; the same API
-key and port settings apply. From 2026-12-06 the four-card instance runs `mesh-mtp`: 2TP+2PP with
-MTP1 at 131K and four lanes. To give those lanes more room add `--max-context 458752` (448K, 1.31
-GiB left, needle-verified with drafts on); 512K with drafts means `--max-concurrency 3`, or
-`PROFILE=mesh-long` for 512K at four lanes without them.
+`PROFILE=mesh /public/llm/ninfer-qwen4-35b-a3b.sh` selects 448K, four concurrent requests, rk4v4,
+one device checkpoint slot and `--stage-layers 20,20 --spec none`. The API key and port remain
+configurable as before. `PROFILE=mesh-mtp` selects the same 448K mesh with MTP1: it answers what
+spec-none answers and is 32% faster at four concurrent long prefills, at 11% slower single-stream
+decode. `PROFILE=mesh-long` is the one rung higher — 512K at four lanes, spec-none, 619.6 MiB free —
+and 512K with drafts means `--max-concurrency 3` (1,572,864 tokens, 1.64 GiB free). Every profile now
+defaults to the longest context that clears the bar above: `balanced` 163,840, `long` 262,144,
+`throughput` 98,304, `mesh` and `mesh-mtp` 458,752, `mesh-long` 524,288, `single` 851,968.
+From 2026-12-06 the four-card instance runs `mesh-mtp`: 2TP+2PP with MTP1 at 448K per request and
+four lanes, verified cold at 429,413 tokens (2,272 tok/s, 189 s to first token, `493817` correct,
+90.2 tok/s decoded under MTP1, 0.21 s from the cache on a repeat).
