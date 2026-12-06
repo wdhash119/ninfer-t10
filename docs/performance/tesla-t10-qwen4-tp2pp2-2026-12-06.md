@@ -127,10 +127,43 @@ mesh spec-none as the default and use MTP1 only as an experimental arm. Raw rows
 `mesh-mtp*-20261206`, `mesh-none*-20261206` and `tp4-mtp-current-20261206` under the tuning
 directory; engine/state logs are beside the artifact.
 
+## Residency and long context
+
+A subsequent residency pass removed weights that a mesh never executes: the duplicate whole head on
+physical rank 0, head shares outside the last stage, and embeddings outside the first stage (except
+the pipeline MTP leader, which still needs its own). Spec-none weights are now 6.82 / 6.00 / 7.09 /
+6.70 GiB on devices 0-3, down from 7.40 / 6.20 / 7.35 / 6.96 GiB. Mesh spec-none, mesh+MTP and
+TP4+MTP real engine regressions all pass after this change.
+
+The freed memory is usable without lowering KV precision. All these are four-lane rk4v4 startups:
+
+| Per-request context | Total KV | Reported free |
+|---:|---:|---:|
+| 131K | 524,288 | 4.98 GiB |
+| 196K | 786,432 | 4.33 GiB |
+| 262K | 1,048,576 | 3.60 GiB |
+| 320K | 1,310,720 | 2.80 GiB |
+| 384K | 1,572,864 | 2.09 GiB |
+| 448K | 1,835,008 | 1.33 GiB |
+| 512K | 2,097,152 | 623.6 MiB |
+
+The 512K configuration completed a cold 450,067-token needle request (zero reused tokens), answered
+`493817`, and sustained 2,352.9 prefill tok/s over 191.28 seconds. Four concurrent 16K-token
+document requests also completed without errors. `PROFILE=mesh-long` selects this optional 512K,
+four-lane configuration; `PROFILE=mesh` retains the lower-latency 131K default. Operators needing
+more headroom can override `--max-context 393216` (384K).
+
+Cold 16K prefill A/Bs kept the existing 4,096-token chunk and INT8 prompt partials: 4,096 tokens
+5.783 s, 2,048 tokens 5.753 s (only 0.5%, not significant), 1,024 tokens 6.416 s, and BF16 partials
+5.891 s. Packed prompt spans are still disabled under tensor parallelism because their planes and
+layer-major execution need TP-aware allocation; do not enable that path as a context or prefill
+shortcut.
+
 ## Launch
 
 `PROFILE=mesh /public/llm/ninfer-qwen4-35b-a3b.sh` selects 131K, four concurrent requests,
 rk4v4, one device checkpoint slot and `--stage-layers 20,20 --spec none`. The API key and port
 remain configurable as before. `PROFILE=mesh-mtp` selects the same capacity and mesh with MTP1 for
 further investigation; it is not the default because its throughput gain is not stable and the
-pre-existing Chinese MTP smoke described above remains open.
+pre-existing Chinese MTP smoke described above remains open. `PROFILE=mesh-long` selects 512K per
+request at four-way concurrency with spec-none; the same API key and port settings apply.

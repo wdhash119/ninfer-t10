@@ -1973,8 +1973,12 @@ struct Executor::Impl {
         }
         for (std::size_t r = 1; tensor() && r < device.size(); ++r) {
             RankBinding bind(device, r);
-            rank_heads.push_back(
-                make_projection(std::vector{model.input(w.head_shares[r], "text/final_hidden")}));
+            if (r >= model.head_rank()) {
+                rank_heads.push_back(
+                    make_projection(std::vector{model.input(w.head_shares[r], "text/final_hidden")}));
+            } else {
+                rank_heads.emplace_back();
+            }
             rank_final_mixers.push_back(make_hc(model, w.rank_final_mixers[r - 1], config));
         }
         if (tensor()) {
@@ -2001,7 +2005,12 @@ struct Executor::Impl {
         }
         layers = visit_plans(std::move(stored), 0);
         for (std::size_t r = 1; tensor() && r < device.size(); ++r) {
-            rank_embedding_tables.push_back(native_weight(model.weight(model.embedding(r)).view));
+            if (r < model.tensor_group_size() ||
+                (model.mtp_config() && r == model.head_rank())) {
+                rank_embedding_tables.push_back(native_weight(model.weight(model.embedding(r)).view));
+            } else {
+                rank_embedding_tables.emplace_back();
+            }
             std::vector<LayerPlan> plans;
             for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
                 const bool owns = !tensor() ||
