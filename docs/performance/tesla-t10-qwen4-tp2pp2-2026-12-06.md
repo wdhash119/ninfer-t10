@@ -55,11 +55,10 @@ mesh suite in eager and CUDA Graph modes, including speculative repeat/facts, fo
 snapshot/image continuation, packed batches and K/V-only replay. Its mesh mode is enabled with
 `NINFER_QWEN4_EXP_DEVICES=0,1,2,3 NINFER_QWEN4_EXP_STAGE_LAYERS=20,20`.
 
-A separate Chinese greedy/logprob smoke exposed malformed output under MTP. Reverting temporarily
-to unmodified HEAD reproduced the same issue on TP4+MTP, while mesh spec-none stayed coherent, so
-this is an existing MTP-path issue rather than a mesh-only regression. `PROFILE=mesh-mtp` therefore
-remains an opt-in configuration, not the production default; do not use the malformed-output smoke
-as evidence that MTP is ready to replace the default.
+A separate Chinese greedy/logprob smoke exposed malformed output under MTP, on TP4 as well as on
+the mesh; mesh spec-none stayed coherent, so it read as an existing MTP-path issue rather than a
+mesh regression. It was one, and it is fixed: see [MTP replay state fixed](#mtp-replay-state-fixed)
+below, which also supersedes the throughput conclusion in this section.
 
 ## Performance
 
@@ -125,7 +124,64 @@ MTP1's four-client range was 185.4-216.1 (median about 192.4), against 186.6-187
 acceptance-driven variation exceeds any reliable four-client gain. MTP3 is clearly worse. Keep
 mesh spec-none as the default and use MTP1 only as an experimental arm. Raw rows are in
 `mesh-mtp*-20261206`, `mesh-none*-20261206` and `tp4-mtp-current-20261206` under the tuning
-directory; engine/state logs are beside the artifact.
+directory; engine/state logs are beside the artifact. Those MTP1 rows were measured with the wrong
+verification state described below, so their acceptance figures mean little; the corrected serving
+numbers are in [MTP replay state fixed](#mtp-replay-state-fixed).
+
+## MTP replay state fixed
+
+`--spec mtp` turned greedy output into runs of `.`, `(`, CJK fragments and digits on both TP4 and
+2TP+2PP, at every context length, while the identical launch with `--spec none` answered cleanly —
+and the log still reported about 90% draft acceptance, because the target wanted `.` and the MTP
+block agreed with it. High acceptance was hiding a wrong verification, not an unlucky drafter.
+
+A probe on the real artifact separated the paths: from one prompt snapshot, `273 12` decoded one
+token at a time gives `12, 15`; a single two-token `Executor::forward` of the same pair also gives
+`12, 15`, so the wide tensor-parallel call, its exchanges and CUDA Graphs are fine; `Executor::verify`
+of the same pair from the same snapshot gave `877, 16`. Layer traces put the first divergence in
+layer 1's Gated DeltaNet — its Q/K/V, gates, convolution history and state read back identical on
+every rank, and only the three ranks after the first produced a different output.
+
+The state pools are per rank and every rank indexes its own: `RankState::gdn_local` maps a layer to
+that rank's slot in its pool, and both the ordinary decode path (`state.ssm`, allocated from it) and
+the commit fold go through that map. `gdn_part()` instead took the verification's recurrent states
+from `Executor::Impl::gdn_local[index]`, the executor-level map, which is the layer's index in the
+*first* rank's pool. Rank 0 agrees with itself, which is why the defect looked confined to the later
+ranks; on this artifact layer 1 is pool entry 0 under the executor map and entry 1 under every
+rank's own map, so the verification conditioned on another layer's state. The anchor column is then
+already wrong, so the round "accepts" its own garbage. `rank.gdn_local[index]` fixes TP4 and the
+mesh at once; `gdn_local` and `qsa_local` stay as they are, since the indexer side already reads the
+per-rank map.
+
+With the fix, `ninfer_qwen4_exp_generate_real` at one draft reports `SAME speculative versus plain`
+for every prompt — short answers, the 96-token water-cycle prose, the 4,463-token needle, batched,
+packed and after snapshots — in CUDA Graph and eager mode, under `NINFER_QWEN4_EXP_STAGE_LAYERS=40`
+(TP4), `=20,20` (mesh) and the plain four-stage split. `ninfer_qwen4_exp_engine_real` prints the
+same eight tokens over TP4 and PP4: `273 12 15 15 15 15 15 15`. The probe is kept as
+`check_wide_verify` in that test (the old map fails it: `DIFF ... wide=877,16`), and two GDN op
+cases were added at the A3B TP4 share — four key heads, eight value heads, verify width 2 — to
+`gated_delta_net_replay_record` and `gdn_replay_fold`, which pass on each of the four cards.
+
+Serving, 131K per request, four lanes, rk4v4, greedy, 96 tokens per request:
+
+| Configuration | Single-stream decode | Per lane at four clients | Four-lane wall |
+|---|---:|---:|---:|
+| TP4, MTP1 | 118.6 tok/s | 43.7-54.6 | 2.48 s |
+| TP4, no MTP | 97.4 tok/s | 37.0-44.2 | 2.81 s |
+| 2TP+2PP, MTP1 | 102.2 tok/s | 44.4-58.0 | 2.40 s |
+
+MTP1 answers byte for byte what spec-none answers: five requests (Chinese and English, single and
+four-way) hashed identically in both arms, so the +21.8% single-stream decode and the 11.7% shorter
+four-lane batch are gains and not drift. The uncensored Q8-engram artifact behaves the same (124.4
+tok/s single-stream, 45.7-54.2 per lane, same hashes as its own spec-none run on the shared
+prompts). Acceptance runs 72.6-90.9% across those requests, so keep reading the counters next to
+the text.
+
+`PROFILE=balanced` (`--spec mtp --draft-tokens 1`) is the launcher default again and
+`PROFILE=mesh-mtp` is a supported arm rather than an experiment. Two launcher traps remain:
+`--invariant-attention` refuses Qwen4Exp artifacts outright, and appending `--spec none` to a
+balanced launch aborts startup because the profile's `--draft-tokens 1` is left behind — spell the
+flags out or pick a spec-none profile.
 
 ## Residency and long context
 
@@ -163,7 +219,7 @@ shortcut.
 
 `PROFILE=mesh /public/llm/ninfer-qwen4-35b-a3b.sh` selects 131K, four concurrent requests,
 rk4v4, one device checkpoint slot and `--stage-layers 20,20 --spec none`. The API key and port
-remain configurable as before. `PROFILE=mesh-mtp` selects the same capacity and mesh with MTP1 for
-further investigation; it is not the default because its throughput gain is not stable and the
-pre-existing Chinese MTP smoke described above remains open. `PROFILE=mesh-long` selects 512K per
-request at four-way concurrency with spec-none; the same API key and port settings apply.
+remain configurable as before. `PROFILE=mesh-mtp` selects the same capacity and mesh with MTP1, now
+a measured arm rather than an experiment: it answers what spec-none answers and trades one-stream
+latency for throughput. `PROFILE=mesh-long` selects 512K per request at four-way concurrency with
+spec-none; the same API key and port settings apply.

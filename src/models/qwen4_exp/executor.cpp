@@ -4888,7 +4888,7 @@ struct Executor::Impl {
         Tensor o(columns(p.o, vd, column, 2), DType::BF16, {dh, nv, n});
         const float scale = 1.0F / std::sqrt(float(dh));
         if (record) {
-            const Tensor states = rank.gdn->layer_view(gdn_local[index]).recurrent;
+            const Tensor states = rank.gdn->layer_view(rank.gdn_local[index]).recurrent;
             const Tensor slot(static_cast<std::int32_t*>(rank.slot_ids.p) + part.sequence->slot,
                               DType::I32, {1});
             Tensor o4 = o.view({dh, nv, n, 1});

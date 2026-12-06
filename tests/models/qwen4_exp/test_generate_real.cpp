@@ -725,6 +725,56 @@ void decode_speculative(Executor& executor, const Model& model,
     }
 }
 
+// A two-token verification from a prompt snapshot against two single-token target passes. The
+// replay must read the same per-rank recurrent state as the ordinary decode path.
+int check_wide_verify(const Model& model, DeviceContext& device, ExecutorOptions options) {
+    options.sequences = 1;
+    Executor executor(model, device, options);
+    std::vector<std::int32_t> prompt;
+    std::uint32_t seed = 4;
+    while (prompt.size() < 1100) {
+        seed = seed * 1664525U + 1013904223U;
+        prompt.push_back(static_cast<std::int32_t>(1000U + (seed >> 8U) % 30000U));
+    }
+    const std::size_t vocab  = model.config().vocab_size;
+    const std::size_t domain = model.resources().public_token_count;
+    std::vector<__nv_bfloat16> logits(vocab);
+    for (std::size_t at = 0; at < prompt.size(); at += options.prefill_chunk) {
+        const std::size_t count = std::min<std::size_t>(options.prefill_chunk, prompt.size() - at);
+        executor.forward(0, std::span(prompt).subspan(at, count),
+                         at + count == prompt.size() ? 1 : 0);
+    }
+    read_logits(executor, logits);
+    const int first = argmax(logits, domain);
+    SequenceSnapshot snapshot;
+    executor.snapshot(0, snapshot);
+    executor.forward(0, std::span(&first, 1), 1);
+    read_logits(executor, logits);
+    const int second = argmax(logits, domain);
+    executor.forward(0, std::span(&second, 1), 1);
+    read_logits(executor, logits);
+    const int third = argmax(logits, domain);
+    executor.restore(0, snapshot);
+    const std::array<int, 2> pair{first, second};
+    const std::array<std::uint32_t, 1> sequence{0};
+    executor.verify(sequence, pair);
+    std::vector<__nv_bfloat16> wide(2 * vocab);
+    if (cudaStreamSynchronize(executor.head_stream()) != cudaSuccess ||
+        cudaMemcpy(wide.data(), executor.logits(2).data, wide.size() * 2,
+                   cudaMemcpyDeviceToHost) != cudaSuccess) {
+        throw std::runtime_error("reading the two-token logits failed");
+    }
+    const std::vector<__nv_bfloat16> wide_second(wide.begin(), wide.begin() + vocab);
+    const std::vector<__nv_bfloat16> wide_third(wide.begin() + vocab, wide.end());
+    const int wide_tokens[2] = {argmax(wide_second, domain), argmax(wide_third, domain)};
+    const bool same = wide_tokens[0] == second && wide_tokens[1] == third;
+    std::cout << (same ? "SAME " : "DIFF ")
+              << "two-token verify versus single steps: first=" << first
+              << " single=" << second << "," << third << " wide=" << wide_tokens[0] << ","
+              << wide_tokens[1] << '\n';
+    return same ? 0 : 1;
+}
+
 // Check expected facts, fixed-profile repeats and snapshot continuation. Report plain/MTP and
 // batch-composition differences without treating another arithmetic profile as an exact oracle.
 int check_speculative(const Model& model, DeviceContext& device, ExecutorOptions options,
@@ -1161,6 +1211,10 @@ int run(const char* artifact_path) {
     if (const char* graphs = std::getenv("NINFER_QWEN4_EXP_CUDA_GRAPHS")) {
         options.cuda_graphs = std::string_view(graphs) != "0";
     }
+    if (env_or("NINFER_QWEN4_EXP_WIDE_ONLY", "0") == "1") {
+        options.draft_tokens = drafts;
+        return check_wide_verify(*model, device, options);
+    }
     const auto replayed = generate(*model, device, options, prompts, failures);
     failures += check_batch_and_snapshot(*model, device, options);
     failures += check_packed_prompts(*model, device, options);
@@ -1172,6 +1226,7 @@ int run(const char* artifact_path) {
         speculative.draft_tokens    = drafts;
         failures += check_prompt_cut(*model, device, speculative, "MTP");
         failures += check_kv_only(*model, device, speculative, "MTP");
+        failures += check_wide_verify(*model, device, speculative);
         failures += check_speculative(*model, device, speculative, prompts, replayed);
     } else {
         std::cout << "speculative decoding: not checked (no MTP block, or no drafts)\n";

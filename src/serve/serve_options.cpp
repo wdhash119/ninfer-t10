@@ -258,7 +258,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --tensor-parallel             divide each layer inside a device group: GDN\n"
            "                                heads, KV heads, dense FFN rows or MoE experts;\n"
            "                                with --stage-layers, groups form PP stages\n"
-           "                                (Qwen4 TP+PP requires --spec none)\n"
+           "                                (Qwen4 TP and TP+PP draft with --spec mtp)\n"
            "  --tensor-split A,B,...        relative share of each --devices entry (default:\n"
            "                                by each card's measured bandwidth and free memory)\n" +
            std::string(product::kTensorAttentionHelp) + std::string(product::kExpertPlacementHelp) +

@@ -342,6 +342,8 @@ int main() {
     failures += run_case(9, 6, 3, {6, 1, 4}, 1797U, 3);
     failures += run_case(9, 1, 3, {}, 1798U, 3);
     failures += run_case(10, 16, 2, {11, 16}, 1799U, 5);
+    // Qwen4-35B-A3B's TP4 share: four key heads, eight value heads and a two-column MTP verify.
+    failures += run_case(8, 2, 1, {}, 1800U, 4);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gated_delta_net_replay_record\n";
     return failures == 0 ? 0 : 1;
 }

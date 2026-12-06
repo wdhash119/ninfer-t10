@@ -853,6 +853,8 @@ int main(int argc, char** argv) {
     failures += run_case({4, 12, 2560, 4}, 16, 2, {9, 16}, 1887U);
     failures += run_case({3, 9, 1920, 3}, 6, 3, {6, 2, 4}, 1889U, true);
     failures += run_case({3, 10, 2560, 5}, 16, 2, {13, 16}, 1891U);
+    // Qwen4-35B-A3B's TP4 share, including an accepted anchor and one draft.
+    failures += run_case({28, 8, 2048, 4}, 2, 1, {2}, 1893U, true);
     failures += run_record_fold_rounds<16>();
     failures += run_record_fold_rounds<32>();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_replay_fold\n";

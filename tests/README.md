@@ -264,6 +264,14 @@ NINFER_QWEN4_EXP_EXPERTS=host \
   ctest --test-dir build -R ninfer_qwen4_exp_generate_real --output-on-failure
 ```
 
+`NINFER_QWEN4_EXP_STAGE_LAYERS` splits the model over `NINFER_QWEN4_EXP_DEVICES`: `20,20` is two
+stages of two tensor-parallel ranks each, `40` is one stage of four (tensor parallelism alone);
+the load line prints `stages 11 11 10 8` for four stages and `stages 40` for one. With drafts,
+`NINFER_QWEN4_EXP_WIDE_ONLY=1` runs the one check that separates a verification from the wide
+forward it stands in for, and reports in a single line whether a two-token verification from a
+prompt snapshot returns the tokens of the two single steps — where a verification that reads the
+wrong per-rank recurrent state fails first.
+
 Its Ops are also composed over a slice of the BF16 checkpoint against an FP64 golden.
 The public Engine regression requires a text+ngram+MTP artifact and, by default, two 24 GiB GPUs.
 It qualifies K=1/4/8/15 for output and thinking budgets, post-thinking sampling, penalties, seeded
