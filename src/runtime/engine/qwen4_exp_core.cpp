@@ -825,6 +825,18 @@ struct Qwen4ExpCore::Request {
     Clock::time_point prefill_counted_at;
     SpeculativeStats speculative; // MTP rounds, an Engine with drafts only
     runtime::MtpAdaptiveSignal mtp_signal; // how far its drafts survive, with --adaptive-mtp
+    struct PendingProgress {
+        cudaEvent_t event       = nullptr;
+        std::uint32_t processed = 0;
+        std::shared_ptr<std::atomic<bool>> recorded;
+    };
+    std::deque<PendingProgress> pending_progress;
+
+    ~Request() {
+        for (const PendingProgress& entry : pending_progress) {
+            if (entry.event != nullptr) { (void)cudaEventDestroy(entry.event); }
+        }
+    }
 };
 
 struct Qwen4ExpCore::Impl {
@@ -1439,6 +1451,7 @@ struct Qwen4ExpCore::Impl {
     // for the context cache, since the sequence may have stopped anywhere.
     void fail(const std::shared_ptr<Request>& request, std::exception_ptr error) {
         if (!request_error(error)) { std::rethrow_exception(error); }
+        clear_prompt_progress(*request);
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
@@ -1863,6 +1876,9 @@ struct Qwen4ExpCore::Impl {
         bool decoding = false;
         for (const Slot& slot : slots) {
             if (!slot.request) { continue; }
+            if (!slot.request->decoding && !slot.request->pending_progress.empty()) {
+                poll_prompt_progress(*slot.request);
+            }
             if (slot.request->decoding) {
                 // A request runs a decode step unless its kept logits still wait for their mask.
                 decoding = decoding || !slot.request->awaiting_sample || mask_ready(*slot.request);
@@ -2369,8 +2385,27 @@ struct Qwen4ExpCore::Impl {
             slot.anchor_media = slot.media;
         }
         if (r.observation.prompt_progress) {
-            CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
-            observe_prompt(r);
+            if (r.prefilled < prompt_n) {
+                cudaEvent_t event = nullptr;
+                {
+                    RankBinding bind(device, executor.head_rank());
+                    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+                }
+                auto recorded = std::make_shared<std::atomic<bool>>(false);
+                try {
+                    executor.record_head_event(event, recorded);
+                } catch (...) {
+                    RankBinding bind(device, executor.head_rank());
+                    (void)cudaEventDestroy(event);
+                    throw;
+                }
+                r.pending_progress.push_back({event, r.prefilled, std::move(recorded)});
+                poll_prompt_progress(r);
+            } else if (r.branches) {
+                clear_prompt_progress(r);
+                CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
+                observe_prompt(r);
+            }
         }
         if (r.prefilled < prompt_n) { return; }
         if (r.branches) { return; } // the next steps run the branches
@@ -2603,16 +2638,52 @@ struct Qwen4ExpCore::Impl {
     }
 
     // Publishes how much of the prompt is in to a request that observes its progress.
-    void observe_prompt(Request& r) {
+    void observe_prompt(Request& r, std::uint32_t processed) {
         {
             std::lock_guard lock(r.mutex);
             r.stream_progress = PromptProgress{
                 .total_prompt_tokens     = static_cast<std::uint32_t>(r.prompt_tokens.size()),
                 .reused_prompt_tokens    = r.reused,
-                .processed_prompt_tokens = r.prefilled,
+                .processed_prompt_tokens = processed,
                 .elapsed_ns              = elapsed_ns(r.admitted, Clock::now())};
         }
         r.cv.notify_all();
+    }
+
+    void observe_prompt(Request& r) { observe_prompt(r, r.prefilled); }
+
+    void poll_prompt_progress(Request& r) {
+        if (r.pending_progress.empty()) { return; }
+        RankBinding bind(device, instance.executor->head_rank());
+        bool advanced           = false;
+        std::uint32_t processed = 0;
+        while (!r.pending_progress.empty()) {
+            const auto& front = r.pending_progress.front();
+            if (front.recorded && !front.recorded->load(std::memory_order_acquire)) { break; }
+            const cudaError_t status = cudaEventQuery(front.event);
+            if (status == cudaErrorNotReady) { break; }
+            CUDA_CHECK(status);
+            processed = r.pending_progress.front().processed;
+            CUDA_CHECK(cudaEventDestroy(r.pending_progress.front().event));
+            r.pending_progress.pop_front();
+            advanced = true;
+        }
+        if (advanced) { observe_prompt(r, processed); }
+    }
+
+    void clear_prompt_progress(Request& r) {
+        if (r.pending_progress.empty()) { return; }
+        for (const auto& entry : r.pending_progress) {
+            if (entry.recorded && !entry.recorded->load(std::memory_order_acquire)) {
+                (void)instance.executor->head_stream();
+                break;
+            }
+        }
+        RankBinding bind(device, instance.executor->head_rank());
+        for (const auto& entry : r.pending_progress) {
+            if (entry.event != nullptr) { (void)cudaEventDestroy(entry.event); }
+        }
+        r.pending_progress.clear();
     }
 
     // Whether a branched read's prompt step of `n` tokens is its last and its first branch fits
@@ -2788,6 +2859,8 @@ struct Qwen4ExpCore::Impl {
         auto& executor      = *instance.executor;
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
+        clear_prompt_progress(r);
+        if (r.observation.prompt_progress) { observe_prompt(r, prompt_n); }
         r.prefill_end = Clock::now();
         count_prefill(r, prompt_n - r.reused, r.prefill_end);
         const auto& exec = r.options.execution;

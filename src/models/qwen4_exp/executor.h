@@ -33,6 +33,7 @@
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen3_5/program/vision_control.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -430,7 +431,8 @@ public:
     // Worker-thread scope only. The owner retains the flag until the eager call returns, then
     // clears the borrow. No consumer thread mutates Program state through this method.
     void bind_cancellation(const std::atomic<bool>* cancelled) noexcept;
-    [[nodiscard]] cudaStream_t head_stream() const noexcept;
+    [[nodiscard]] cudaStream_t head_stream() const;
+    void record_head_event(cudaEvent_t event, std::shared_ptr<std::atomic<bool>> recorded = {});
 
 private:
     struct Impl;
