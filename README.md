@@ -111,7 +111,12 @@ After an upstream merge, run `build/apps/ninfer-calibrate --device 0` once. The 
 against another catalog is ignored, which leaves the engine timing the routes at every start
 (273 s instead of 39 s). The 2026-11-27 merge moved the digest `b70799ec7029a5c2` →
 `04dc2a532ffaf48d` and the entry from 87 keys to 125; see
-[the merge report](docs/performance/tesla-t10-upstream-merge-2026-11-27.md).
+[the merge report](docs/performance/tesla-t10-upstream-merge-2026-11-27.md). Whether a merge moved
+the digest is one startup line away, not a measurement: start any build and read the first lines for
+`device profile nvidia-tesla-t10-sm75: 125 routed keys` (accepted) or for `was calibrated against
+route catalog …, this build's is …; it is ignored` (refused). Read it before spending a calibration,
+and build `ninfer-calibrate` in the same pass: a target list that stops at
+`ninfer-serve` leaves the calibration app on the previous build's version header.
 
 ### Start the C1 optimized configuration
 
@@ -159,8 +164,20 @@ build/apps/ninfer-serve /path/to/qwen3_8_27b_nvfp4-quasar-proposal.ninfer \
 ## What changed upstream
 
 Upstream moves fast; this fork takes it in whole merges and measures what lands on a Turing card.
-The most recent batch is **45 commits through `009f86c48` (upstream `2026-12-05.6`), merged as
-`5894379`**: every request in a prompt pass samples its own first token, a context cache may hold
+The most recent batch is **68 commits through `ca4b29d3c` (upstream `2026-12-06.3` → `2026-12-07.2`),
+merged as `9241a8fc2`**: a decode step reads a pass's weights into the L2 cache ahead of the kernels
+that take them, several sequences' one-token parts take a projection or a convolution in one call,
+a conversation's context images share host pages by default, the GDN and GGUF MoE workspaces are
+sized by the shapes a rank actually runs, and Qwen4-35B-A3B gains ModelOpt NVFP4 imports with
+published GSQ-RCO IQ2_S and IQ3_S artifacts. The read-ahead reaches none of this machine: its floor
+is a 16 MiB cache, the T10 has 4 MiB, and a rank under tensor parallelism creates no lanes at all,
+so what remains open here is the batched one-call decode. Its catalog digest did move, after
+upstream pruned two small-T attention candidates, so the T10 entry was measured again (125 keys in
+241.8 s, `b6194792580e7d69`); [the merge
+report](docs/performance/tesla-t10-upstream-merge-2026-12-07.md) carries that, the startup and
+capacity comparison, and the test classification. Before it, **45 commits through `009f86c48`
+(upstream `2026-12-05.6`), merged as `5894379`**: every request in a prompt pass samples its own
+first token, a context cache may hold
 more requests than the serving batch, the context lookup widths are sized from the batch (the 8 GB
 tier takes them from the measured route), Qwen4's Vision tower streams over pipeline stages with an
 optional host copy beside the experts, expert streams are built and published outside the global
@@ -179,8 +196,10 @@ invalidated the calibrated T10 profile. [The merge
 report](docs/performance/tesla-t10-upstream-merge-2026-11-27.md) carries the measurement, the
 digest move, and the recalibration;
 [2026-11-20](docs/performance/tesla-t10-upstream-merge-2026-11-20.md) is the merge before it. The
-entry has moved twice since (125 keys, `b5ec17354a974e7f` today); the 2026-12-06 batch is the
-counterexample, a merge whose digest did not move, so the stored entry was accepted as it stood.
+entry has moved three times since (125 keys, `b6194792580e7d69` today); the 2026-12-06 batch is the
+counterexample, a merge whose digest did not move, so the stored entry was accepted as it stood. The
+check is one startup log line, not a re-measurement: see the calibration note in
+[Build](#build) and [the 2026-12-07 report](docs/performance/tesla-t10-upstream-merge-2026-12-07.md).
 
 ## Where this comes from
 
