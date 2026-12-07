@@ -56,9 +56,30 @@ def make_png_b64(width: int = 64, height: int = 64) -> str:
     return base64.b64encode(png).decode("ascii")
 
 
-def wait_healthy(port: int, timeout: float, log_path: str = "") -> None:
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    # Check zombie state on Linux
+    stat_p = f"/proc/{pid}/stat"
+    if os.path.exists(stat_p):
+        try:
+            with open(stat_p, "r") as f:
+                if ") Z " in f.read():
+                    return False
+        except OSError:
+            pass
+    return True
+
+
+def wait_healthy(port: int, timeout: float, log_path: str = "", server_pid: int = 0) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
+        if not pid_alive(server_pid):
+            break
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as r:
                 if r.status == 200:
@@ -233,9 +254,10 @@ def main() -> int:
     ap.add_argument("--niah-chars", type=int, default=256000)
     ap.add_argument("--skip-vision", action="store_true")
     ap.add_argument("--skip-niah", action="store_true")
+    ap.add_argument("--server-pid", type=int, default=0)
     args = ap.parse_args()
 
-    wait_healthy(args.port, 600, args.serve_log)
+    wait_healthy(args.port, 600, args.serve_log, args.server_pid)
 
     # Warmup
     _ = stream_chat(

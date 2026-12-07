@@ -141,4 +141,5 @@ python3 /public/src/ninfer-t10/bench/qwen4_t10_bench.py \
     --out "$OUT_JSON" \
     --serve-log "$SERVE_LOG" \
     --vram-csv "$VRAM_CSV" \
+    --server-pid "$SERVER_PID" \
     $EXTRA_BENCH_ARGS

@@ -1009,6 +1009,10 @@ struct RankState {
     std::array<DeviceBuffer, 4> kv_staging;
     const LayerState* kv_staged = nullptr;
     std::uint32_t kv_staged_end = 0;
+    cudaStream_t kv_copy_stream = nullptr;
+    cudaEvent_t kv_copy_done    = nullptr;
+    cudaEvent_t kv_stage_free   = nullptr;
+    bool kv_copy_pending        = false;
     // A looping loop adapter's pass states of a chunk's columns, on a rank that runs its core, and
     // LoopCD's weight of each sequence (FP32 [sequences]; zero turns it off).
     DeviceBuffer loop_backing, loop_omega;
@@ -1570,10 +1574,7 @@ struct Executor::Impl {
         kv_layout =
             paged_kv_storage_layout(options.kv_cache, static_cast<std::int32_t>(config.head_dim));
         if (options.kv_resident != 0) { stream_kv(options.kv_resident); }
-        if (model.tensor_parallel() && stream_slots != 0) {
-            throw std::invalid_argument("qwen4_exp: tensor parallelism keeps every KV position on "
-                                        "the devices (no --kv-resident)");
-        }
+
         memory.ranks.resize(device.size());
         plan_span_chunks();
         plan_weights();
@@ -1767,6 +1768,12 @@ struct Executor::Impl {
             for (const cudaStream_t lane : rank.ahead) {
                 if (lane != nullptr) { cudaStreamDestroy(lane); }
             }
+            if (rank.kv_copy_stream != nullptr) {
+                (void)ninfer::wait_for_stream(rank.kv_copy_stream);
+                cudaStreamDestroy(rank.kv_copy_stream);
+            }
+            if (rank.kv_copy_done != nullptr) { cudaEventDestroy(rank.kv_copy_done); }
+            if (rank.kv_stage_free != nullptr) { cudaEventDestroy(rank.kv_stage_free); }
         }
         if (mtp_staged != nullptr) {
             RankBinding bind(device, model.head_rank());
@@ -3337,7 +3344,7 @@ struct Executor::Impl {
                 plane.host    = std::make_unique<PinnedHostBuffer>(plane.bytes);
                 plane.p       = plane.host->data();
                 state.pool[i] = DeviceBuffer(kv_plane_bytes(i, ops::kKvStreamPageTokens,
-                                                            stream_slots));
+                                                            stream_slots, heads));
                 device_kv += state.pool[i].bytes;
                 memory.host_kv_bytes += plane.bytes;
             } else {
@@ -3365,27 +3372,82 @@ struct Executor::Impl {
     void allocate_staging() {
         if (stream_slots == 0) { return; }
         for (RankState& rank : ranks) {
-            const bool attention =
-                std::any_of(layers.begin(), layers.end(), [&](const LayerPlan& plan) {
-                    return plan.qsa && plan.rank == rank.rank;
-                }) ||
-                (mtp && rank.rank == model.head_rank());
-            if (!attention) { continue; }
+            std::uint64_t local_heads    = 0;
+            const std::size_t stage      = tensor() ? (rank.rank / model.tensor_group_size()) : rank.rank;
+            const std::size_t local_rank = tensor() ? (rank.rank % model.tensor_group_size()) : 0;
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                const LayerPlan& plan = plan_of(rank.rank, i);
+                if (!plan.qsa || plan.qsa->kv_heads <= 0) { continue; }
+                if (tensor()) {
+                    if (model.stages().placement(i).stage != stage ||
+                        local_rank >= model.attention_ranks()) {
+                        continue;
+                    }
+                } else if (plan.rank != rank.rank) {
+                    continue;
+                }
+                local_heads = std::max<std::uint64_t>(
+                    local_heads, static_cast<std::uint64_t>(plan.qsa->kv_heads));
+            }
+            if (mtp && rank.rank >= model.head_rank() &&
+                rank.rank < model.head_rank() + mtp_rank_count()) {
+                const MtpPlan& mp = mtp_plan(rank.rank - model.head_rank());
+                if (mp.layer.qsa && mp.layer.qsa->kv_heads > 0) {
+                    local_heads = std::max<std::uint64_t>(
+                        local_heads, static_cast<std::uint64_t>(mp.layer.qsa->kv_heads));
+                }
+            }
+            if (local_heads == 0) { continue; }
             RankBinding bind(device, rank.rank);
             const auto planes = kv_planes();
             for (std::size_t i = 0; i < planes.size(); ++i) {
                 if (planes[i].first == 0) { continue; }
-                rank.kv_staging[i] = DeviceBuffer(kv_plane_bytes(i, kPagedKVPageSize, pages));
+                rank.kv_staging[i] =
+                    DeviceBuffer(kv_plane_bytes(i, kPagedKVPageSize, pages, local_heads));
                 memory.ranks[rank.rank].workspace_bytes += rank.kv_staging[i].bytes;
             }
+            CUDA_CHECK(cudaStreamCreateWithFlags(&rank.kv_copy_stream, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&rank.kv_copy_done, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&rank.kv_stage_free, cudaEventDisableTiming));
         }
+    }
+
+    // MFlashKV-inspired async H2D staging: overlap copying the next QSA layer's host KV into
+    // `rank.kv_staging` on `rank.kv_copy_stream` while preceding GDN layers run on `rank.stream`.
+    void prefetch_qsa_stage(const LayerState& state, RankState& rank, std::uint32_t first) {
+        if (rank.kv_copy_stream == nullptr || first == 0) { return; }
+        if (rank.kv_staged == &state && rank.kv_staged_end >= first) { return; }
+        const std::uint64_t used = (std::uint64_t(first) + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        if (used == 0) { return; }
+        RankBinding bind(device, rank.rank);
+        CUDA_CHECK(cudaStreamWaitEvent(rank.kv_copy_stream, rank.kv_stage_free, 0));
+        for (std::size_t i = 0; i < state.kv.size(); ++i) {
+            const KvPlane& plane = state.kv[i];
+            if (plane.p == nullptr) { continue; }
+            CUDA_CHECK(cudaMemcpyAsync(rank.kv_staging[i].p, plane.p, plane.bytes / pages * used,
+                                       cudaMemcpyHostToDevice, rank.kv_copy_stream));
+        }
+        CUDA_CHECK(cudaEventRecord(rank.kv_copy_done, rank.kv_copy_stream));
+        rank.kv_staged       = &state;
+        rank.kv_staged_end   = first;
+        rank.kv_copy_pending = true;
     }
 
     // Before a prompt chunk of a streamed layer: the rank's staging copy holds the layer's
     // positions before `first`, copied from its host copy unless the copy is still there from the
-    // layer's previous chunk.
+    // layer's previous chunk or already arriving on `kv_copy_stream`.
     void stage(const LayerState& state, RankState& rank, std::uint32_t first) {
-        if (rank.kv_staged == &state && rank.kv_staged_end >= first) { return; }
+        if (rank.kv_staged == &state && rank.kv_staged_end >= first) {
+            if (rank.kv_copy_pending) {
+                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, rank.kv_copy_done, 0));
+                rank.kv_copy_pending = false;
+            }
+            return;
+        }
+        if (rank.kv_copy_pending) {
+            CUDA_CHECK(cudaStreamWaitEvent(rank.stream, rank.kv_copy_done, 0));
+            rank.kv_copy_pending = false;
+        }
         const std::uint64_t used = (std::uint64_t(first) + kPagedKVPageSize - 1) / kPagedKVPageSize;
         for (std::size_t i = 0; i < state.kv.size(); ++i) {
             const KvPlane& plane = state.kv[i];
@@ -4406,11 +4468,19 @@ struct Executor::Impl {
         const auto forget = [&](LayerState& state, std::size_t rank) {
             if (state.map.table == nullptr) { return; }
             RankBinding bind(device, rank);
+            if (ranks[rank].kv_copy_pending && ranks[rank].kv_copy_stream != nullptr) {
+                CUDA_CHECK(ninfer::wait_for_stream(ranks[rank].kv_copy_stream));
+                ranks[rank].kv_copy_pending = false;
+            }
             ops::kv_stream_reset(state.map, ranks[rank].stream);
-            if (ranks[rank].kv_staged == &state) { ranks[rank].kv_staged = nullptr; }
+            if (ranks[rank].kv_staged == &state) {
+                ranks[rank].kv_staged     = nullptr;
+                ranks[rank].kv_staged_end = 0;
+            }
         };
         for (std::size_t i = 0; i < layers.size(); ++i) {
-            forget(sequence.layers[i], layers[i].rank);
+            each_part(sequence, i,
+                      [&](std::size_t r, const LayerPlan&, LayerState& state) { forget(state, r); });
         }
         if (mtp) {
             each_mtp_part(sequence, [&](std::size_t r, const MtpPlan&, LayerState& state,
@@ -5541,7 +5611,7 @@ struct Executor::Impl {
                 } else if (rank.kv_staged == &state && rank.kv_staged_end >= in.first) {
                     const PagedKVLayerView staged =
                         kv_view([&](std::size_t i) { return rank.kv_staging[i].p; },
-                                kPagedKVPageSize, paged_count, rank.block_table.p, paged_count);
+                                kPagedKVPageSize, paged_count, rank.block_table.p, paged_count, nk);
                     ops::kv_cache_append(ko, v3, positions, staged, s);
                     rank.kv_staged_end = in.first + std::uint32_t(n);
                 }
@@ -5556,11 +5626,11 @@ struct Executor::Impl {
             if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
             read = kv_view([&](std::size_t i) { return state.pool[i].p; }, ops::kKvStreamPageTokens,
                            static_cast<std::int32_t>(stream_slots), state.map.table,
-                           state.map.blocks);
+                           state.map.blocks, nk);
         } else if (streamed) {
             stage(state, rank, in.first);
             read = kv_view([&](std::size_t i) { return rank.kv_staging[i].p; }, kPagedKVPageSize,
-                           paged_count, rank.block_table.p, paged_count);
+                           paged_count, rank.block_table.p, paged_count, nk);
             ops::kv_cache_append(ko, v3, positions, read, s);
             rank.kv_staged_end = in.first + std::uint32_t(n);
         }
@@ -5583,6 +5653,9 @@ struct Executor::Impl {
                                           1.0F / std::sqrt(float(d)), ws, attention, s);
         }
         if (streamed && !pooled_read) {
+            if (rank.kv_stage_free != nullptr) {
+                CUDA_CHECK(cudaEventRecord(rank.kv_stage_free, s));
+            }
             ops::kv_stream_evict(state.map, block(in.first),
                                  block(in.first + std::uint32_t(n) - 1) + 1, s);
         }
@@ -6249,6 +6322,21 @@ struct Executor::Impl {
             ahead_forked[lane] = true;
             return true;
         };
+        const auto prefetch_next_qsa_single = [&](std::size_t from) {
+            if (stream_slots == 0 || !prompt_pass || parts.size() != 1 ||
+                t <= static_cast<std::int32_t>(stream_width) ||
+                parts.front().sequence->position == 0) {
+                return;
+            }
+            for (std::size_t j = from; j < segment.end; ++j) {
+                if (!layers[j].qsa) { continue; }
+                if (kv_only_pass && j + 1 == layers.size()) { break; }
+                prefetch_qsa_stage(parts.front().sequence->layers[j], rank,
+                                   parts.front().sequence->position);
+                break;
+            }
+        };
+        prefetch_next_qsa_single(segment.begin);
         for (std::size_t i = segment.begin; i < segment.end; ++i) {
             const LayerPlan& plan = layers[i];
             const bool kv_only    = kv_only_pass && i + 1 == layers.size();
@@ -6290,6 +6378,7 @@ struct Executor::Impl {
                 plan, i, rank, parts, t, state_slot(i, rank.rank),
                 [&](const Part& part) -> LayerState& { return part.sequence->layers[i]; }, nullptr,
                 kv_only);
+            if (plan.qsa && !kv_only) { prefetch_next_qsa_single(i + 1); }
             if (kv_only) { break; }
             {
                 auto scope = rank.workspace->scope();
@@ -6680,6 +6769,25 @@ struct Executor::Impl {
                 });
             }
         }
+        const auto prefetch_next_qsa_tp = [&](std::size_t from) {
+            if (stream_slots == 0 || !prompt_pass || parts.size() != 1 ||
+                t <= static_cast<std::int32_t>(stream_width) ||
+                parts.front().sequence->position == 0) {
+                return;
+            }
+            for (std::size_t j = from; j < segment.end; ++j) {
+                if (!layers[j].qsa) { continue; }
+                if (kv_only_pass && j + 1 == layers.size()) { break; }
+                for (std::size_t r = 0; r < model.attention_ranks(); ++r) {
+                    on(r, [&](RankState& rank) {
+                        prefetch_qsa_stage(state_of(*parts.front().sequence, base + r, j), rank,
+                                           parts.front().sequence->position);
+                    });
+                }
+                break;
+            }
+        };
+        prefetch_next_qsa_tp(segment.begin);
         // A layer's MoE output is written into the stack by the next layer's read, unless the PLE
         // comes between.
         bool pending = false;
@@ -6756,6 +6864,7 @@ struct Executor::Impl {
                                         },
                                         partial);
                           });
+            if (layers[i].qsa) { prefetch_next_qsa_tp(i + 1); }
             for (std::size_t r = 0; r < n; ++r) {
                 on(r, [&](RankState& rank) {
                     Tensor stack  = stack_of(rank);
@@ -7416,6 +7525,10 @@ struct Executor::Impl {
         for (auto& rank : ranks) {
             RankBinding bind(device, rank.rank);
             CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+            if (rank.kv_copy_stream != nullptr) {
+                CUDA_CHECK(ninfer::wait_for_stream(rank.kv_copy_stream));
+                rank.kv_copy_pending = false;
+            }
         }
     }
 
