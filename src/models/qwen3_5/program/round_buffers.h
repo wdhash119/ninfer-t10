@@ -38,10 +38,16 @@ struct RoundStateSpec {
     bool causal_scoring          = false;
     // The head's logits: FP32 where its format writes the unrounded sums, else BF16.
     DType logits_dtype = DType::BF16;
-    // LoopCD-Hidden (TextConfig::loop): its lanes (KV table rows) and a batched prefill's columns;
-    // zero lanes without.
-    std::uint32_t loop_lanes   = 0;
-    std::uint32_t loop_columns = 0;
+            if (visit != nullptr) {
+                if (visit->keep_first) { copy_residual(loop_first); }
+                if (visit->contrast) {
+                    loop_contrast(x, loop_first.data != nullptr ? loop_first : loop_previous);
+                }
+            }
+            if (full && current_layer_query_boundary_ != nullptr && current_layer_query_boundary_->completed != nullptr) {
+                current_layer_query_boundary_->completed(current_layer_query_boundary_->owner,
+                    {{layer, static_cast<std::uint32_t>(compact), ctx_.active_rank()},
+                     static_cast<std::uint32_t>(x.ne[1]), ctx_.stream});
 };
 
 // Stable pinned/device transfer format for ordinary decode. The full fixed-size object is copied
@@ -72,6 +78,7 @@ struct OrdinaryDecodeEgress {
 struct MtpDecodeIngress {
     std::array<TokenId, kMaximumSpeculativeRows> anchors{};
     std::array<std::int32_t, kMaximumSpeculativeRows> base_frontiers{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> logical_frontiers{};
     std::array<std::int32_t, kMaximumSpeculativeRows> remaining_budgets{};
     std::array<std::int32_t, kMaximumSpeculativeRows> current_extents{};
     std::array<std::int32_t, kMaximumSpeculativeRows> target_valid_columns{};
@@ -103,6 +110,12 @@ struct DFlashDecodeIngress {
     std::array<TokenId, kMaximumSpeculativeRows> anchors{};
     std::array<std::int32_t, kMaximumSpeculativeRows> execution_frontiers{};
     std::array<std::int32_t, kMaximumSpeculativeRows> context_frontiers{};
+    // Draft-side local-ring coordinates. DFlash (Full paged pool in the target's compact space)
+    // keeps the compact coordinate, but DFlash2 is cyclic-only: its rings are addressed by
+    // `position mod S` and are not moved by a KVMem window compaction, so it keeps logical
+    // positions. Using compact coordinates here makes `removed_tokens` shift every ring slot and
+    // collapses acceptance once the context crosses the B/R window.
+    std::array<std::int32_t, kMaximumSpeculativeRows> draft_frontiers{};
     std::array<std::int32_t, kMaximumSpeculativeRows> proposal_extents{};
     std::array<std::int32_t, kMaximumSpeculativeRows> target_valid_columns{};
     std::array<std::int32_t, kMaximumSpeculativeRows> proposal_valid_columns{};
@@ -119,6 +132,9 @@ struct DFlashDecodeIngress {
     // Rows whose proposal is the ngram copy payload below; other rows keep the neural drafter's
     // proposal. Read on the device, so one captured ngram-family graph serves every mixture.
     std::array<std::int32_t, kMaximumSpeculativeRows> copy_rows{};
+    // DFlash2: the lowest logical ring position still guaranteed live after a KVMem reselection;
+    // older slots are masked in the draft attention. DFlash keeps 0 (its Full pool reads by row).
+    std::array<std::int32_t, kMaximumSpeculativeRows> draft_floors{};
     // Neural rounds copy only the prefix before ngram_tokens. Keep all controls above it;
     // proposal-only payloads below it preserve the existing vector-aligned offsets. The arrays
     // are column-major per row (row stride = the round's draft width k, <= verify maximum):
@@ -187,6 +203,7 @@ struct DFlashDecodeStateLayout {
     TensorRegion verify_positions;
     std::optional<TensorRegion> candidate_ids;
     std::optional<TensorRegion> proposal_q;
+    std::optional<TensorRegion> packed_draft_tokens,packed_candidate_ids,packed_proposal_q;
     TensorRegion append_positions;
     TensorRegion append_counts;
     TensorRegion draft_tokens;
@@ -278,6 +295,7 @@ struct MtpDecodeState {
     DeviceSpan egress;
     Tensor anchors;
     Tensor base_frontiers;
+    Tensor logical_frontiers;
     Tensor remaining_budgets;
     Tensor current_extents;
     Tensor target_valid_columns;
@@ -329,6 +347,8 @@ struct DFlashDecodeState {
     Tensor anchors;
     Tensor execution_frontiers;
     Tensor context_frontiers;
+    Tensor draft_frontiers;
+    Tensor draft_floors;
     Tensor proposal_extents;
     Tensor target_valid_columns;
     Tensor proposal_valid_columns;
@@ -347,6 +367,7 @@ struct DFlashDecodeState {
     Tensor verify_positions;
     Tensor candidate_ids;
     Tensor proposal_q;
+    Tensor packed_draft_tokens,packed_candidate_ids,packed_proposal_q;
     Tensor append_positions;
     Tensor append_counts;
     Tensor draft_tokens;

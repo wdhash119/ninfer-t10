@@ -1,3 +1,5 @@
+#include "ops/linear/t5/t5_project.h"
+
 #include "core/layout.h"
 #include "core/qtype.h"
 #include "core/weight.h"
@@ -148,15 +150,20 @@ std::size_t linear_add_route_workspace_bytes(QType qtype, std::int32_t output_ro
     }
     if (is_gguf(qtype)) {
         const detail::GgufShape shape{qtype, output_rows, input_rows};
-        return detail::gguf_project_workspace_bytes({&shape, 1}, min_tokens, max_tokens);
+        return detail::gguf_linear_add_workspace_bytes(shape, min_tokens, max_tokens);
     }
-    if (qtype == QType::T2_G128_FP16) {
+    if (qtype == QType::T5_G128_FP16) {
+        if (output_rows <= 0) { throw std::invalid_argument("linear_add workspace: T5 rows must be positive"); }
+        return detail::t5_workspace_capacity_bytes(policy, input_rows, max_tokens);
+    }
+    if (is_ternary(qtype)) {
         (void)linear_workspace_capacity_bytes(qtype, output_rows, input_rows, LinearPolicy::A16Only,
                                               min_tokens, max_tokens);
         WorkspaceLayoutBuilder layout;
         (void)layout.alloc(DType::BF16, {output_rows, max_tokens});
         return std::max(layout.peak_bytes(1),
-                        detail::t2_a8_workspace_bytes(output_rows, input_rows, policy, max_tokens));
+                        detail::t2_a8_workspace_bytes(output_rows, input_rows, policy, max_tokens,
+                                                       qtype == QType::PTQ1_G128_FP16));
     }
     if (qtype == QType::BF16) {
         (void)detail::bf16_linear_add_select(output_rows, input_rows, min_tokens);
@@ -237,22 +244,8 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
     }
 
     if (is_gguf(w.qtype)) {
-        // Block layouts used to fall through to the generic ggml kernel whatever the width. The
-        // prefill routes above were always meant to take these products - the family table names the
-        // down and out projections, this architecture's TP4 shares included - and they only missed
-        // them because this qtype arm sits ahead of that dispatch and returned. Now that a ggml block
-        // stream can be read into the integer layout the cuBLAS mainloop wants, try it here under the
-        // same family, output-shape and token-width gates as the Q4 arm below, then fall back. That
-        // arm's `aligned_to(w.scales, 16)` assertion is deliberately not copied: a block stream
-        // carries its scales inside the blocks, so there is no scale plane to align.
-        const auto* gguf_cublas_family = detail::cublas_linear_add_family(w.k);
-        if (allows_cublas_prefill(policy) && gguf_cublas_family != nullptr && w.n == 5120 &&
-            detail::cublas_prefill_takes(*gguf_cublas_family, t) &&
-            detail::w4_cublas_prefill_supported(w, t)) {
-            detail::w4_cublas_add_launch(x, w, residual_out, ws, stream);
-            return;
-        }
-        detail::gguf_linear_add(x, w, residual_out, ws, stream, vector_input);
+        detail::gguf_swiglu(x, gate_up_weight, nullptr, out, ws, stream, gguf::GateActivation::Silu,
+                            vector_input, policy);
         return;
     }
 
@@ -266,7 +259,12 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
         return;
     }
 
-    if (w.qtype == QType::T2_G128_FP16) {
+    if (w.qtype == QType::T5_G128_FP16) {
+        Tensor* outputs[]{&residual_out};
+        detail::t5_project(x, w, outputs, true, policy, &ws, stream);
+        return;
+    }
+    if (is_ternary(w.qtype)) {
         if (detail::t2_a8_admits(policy) && detail::t2_a8_supported(w, t)) {
             detail::t2_a8_linear_add(x, w, residual_out, ws, stream);
             return;

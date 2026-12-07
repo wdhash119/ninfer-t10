@@ -22,6 +22,7 @@ class KVAddressSpaceStore;
 class HostKVExtentStore;
 class KVPrefixForkReservation;
 class KVActiveSnapshotReservation;
+class KVLayerStripeWrite;
 
 class HostKVExtentCapability {
 public:
@@ -815,6 +816,7 @@ public:
     }
 
 private:
+    friend class KVLayerStripeWrite;
     struct Page {
         std::uint32_t generation        = 1;
         std::uint64_t content_epoch     = 0;
@@ -1951,6 +1953,7 @@ public:
     }
 
 private:
+    friend class KVLayerStripeWrite;
     struct Address {
         std::uint32_t generation          = 1;
         std::uint32_t page_count          = 0;
