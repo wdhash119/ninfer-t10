@@ -1671,6 +1671,23 @@ struct Executor::Impl {
             }
             if (short_of_memory) { select_key_bytes = std::size_t(1024) * (262144 / 4 + 1) * 4; }
         }
+        {
+            const std::size_t select_cap_mib = []() -> std::size_t {
+                if (const char* env = std::getenv("NINFER_QSA_SELECT_KEY_MIB")) {
+                    return static_cast<std::size_t>(std::max(0, std::atoi(env)));
+                }
+                return 256;
+            }();
+            if (select_cap_mib > 0) {
+                const std::size_t cap_bytes = select_cap_mib << 20;
+                const std::size_t raw_bytes =
+                    std::size_t(options.prefill_chunk) * pooled_slots * 4;
+                if (raw_bytes > cap_bytes &&
+                    (select_key_bytes == 0 || select_key_bytes > cap_bytes)) {
+                    select_key_bytes = cap_bytes;
+                }
+            }
+        }
         plan_vision();
         allocate_ranks();
         allocate_loop();
