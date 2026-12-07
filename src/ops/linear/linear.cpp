@@ -101,6 +101,12 @@ bool sm70_route(const Tensor& x, const Weight& w, LinearPolicy policy,
            (workspace != nullptr || detail::sm70::direct_tokens(x.ne[1]));
 }
 
+bool turing_bf16_route(const Weight& w, std::int32_t tokens, const WorkspaceArena* workspace) {
+    return current_device_turing() && w.qtype == QType::BF16 &&
+           w.layout == QuantLayout::Contiguous && w.qdata != nullptr && w.k % 2 == 0 &&
+           tokens >= 32 && workspace != nullptr;
+}
+
 const detail::CublasPrefillFamily* t10_cublas_partial_family(std::int32_t rows,
                                                                std::int32_t cols,
                                                                LinearPolicy policy) {
@@ -131,6 +137,18 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         const auto activation = detail::sm70::prepare_for(
             x, w.n, *workspace, stream, detail::sm70::integer_takes(w, x.ne[1], policy));
         detail::sm70::project_for(activation, w, {&all, 1}, stream);
+        return;
+    }
+    if (turing_bf16_route(w, x.ne[1], workspace)) {
+        detail::sm70::Destination all{nullptr, w.n, 0, 0, w.n, false};
+        if (out.dtype == DType::FP32) {
+            all.fp32 = static_cast<float*>(out.data);
+        } else {
+            all.data = static_cast<__nv_bfloat16*>(out.data);
+        }
+        auto scope            = workspace->scope();
+        const auto activation = detail::sm70::prepare(x, w.n, *workspace, stream);
+        detail::sm70::project(activation, w, {&all, 1}, stream);
         return;
     }
     if (is_gguf(w.qtype)) {
@@ -280,6 +298,11 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     const auto routes = [&](std::int32_t lo, std::int32_t hi) {
         return linear_route_workspace_bytes(qtype, output_rows, input_rows, policy, lo, hi);
     };
+    if (qtype == QType::BF16 && current_device_turing() && input_rows % 2 == 0 &&
+        max_tokens >= 32) {
+        return std::max(routes(min_tokens, max_tokens),
+                        detail::sm70::workspace_bytes(output_rows, input_rows, max_tokens));
+    }
     // Every width of a dense format takes an sm_70 route there, except the NVFP4 int8 family.
     if (policy == LinearPolicy::AllowNvfp4Int8) { return routes(min_tokens, max_tokens); }
     return detail::sm70::capacity(qtype, output_rows, input_rows, min_tokens, max_tokens, policy,

@@ -422,6 +422,28 @@ cublasHandle_t blas_handle() {
 
 // logits rows [first, first + rows) of every token (column-major, ldc = experts + 1) = W . m for
 // W BF16 [rows][hidden] and m BF16 [tokens][hidden].
+__global__ void __launch_bounds__(256)
+    mr_bf16_to_f16_kernel(const __nv_bfloat16* __restrict__ src, __half* __restrict__ dst,
+                          std::int64_t count) {
+    const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t i   = idx * 2;
+    if (i + 1 < count) {
+        const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(src + i));
+        *reinterpret_cast<__half2*>(dst + i) = __floats2half2_rn(
+            fminf(fmaxf(v.x, -65504.0f), 65504.0f), fminf(fmaxf(v.y, -65504.0f), 65504.0f));
+    } else if (i < count) {
+        dst[i] = __float2half_rn(fminf(fmaxf(__bfloat162float(src[i]), -65504.0f), 65504.0f));
+    }
+}
+
+void mr_convert_f16(const __nv_bfloat16* src, __half* dst, std::int64_t count,
+                    cudaStream_t stream) {
+    const std::int64_t pairs = (count + 1) / 2;
+    mr_bf16_to_f16_kernel<<<static_cast<unsigned>((pairs + 255) / 256), 256, 0, stream>>>(
+        src, dst, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void logits_gemm(cudaStream_t stream, const __nv_bfloat16* w, int rows, const __nv_bfloat16* m,
                  int tokens, int hidden, float* logits, int ldc) {
     const cublasHandle_t handle = blas_handle();
@@ -433,6 +455,20 @@ void logits_gemm(cudaStream_t stream, const __nv_bfloat16* w, int rows, const __
                      hidden, m, CUDA_R_16BF, hidden, &zero, logits, CUDA_R_32F, ldc,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("moe_route: logits GEMM failed");
+    }
+}
+
+void logits_gemm_f16(cudaStream_t stream, const __half* w, int rows, const __half* m, int tokens,
+                     int hidden, float* logits, int ldc) {
+    const cublasHandle_t handle = blas_handle();
+    if (cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("moe_route: cublasSetStream failed");
+    }
+    const float one = 1.0f, zero = 0.0f;
+    if (cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, hidden, &one, w, CUDA_R_16F,
+                     hidden, m, CUDA_R_16F, hidden, &zero, logits, CUDA_R_32F, ldc,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("moe_route: logits F16 GEMM failed");
     }
 }
 
@@ -456,6 +492,11 @@ std::size_t moe_route_workspace_bytes(std::int32_t tokens, std::int32_t experts)
             "tokens must be positive and experts in [8, 512]");
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::FP32, {experts + 1, tokens});
+    if (current_device_turing() && tokens > kColumnChunk) {
+        constexpr std::int32_t kMaxHidden = FlashNext::kHidden;
+        (void)layout.alloc(DType::FP16, {kMaxHidden, experts + 1});
+        (void)layout.alloc(DType::FP16, {kMaxHidden, tokens});
+    }
     return layout.peak_bytes(1);
 }
 
@@ -549,8 +590,22 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                   : gemv.template operator()<float, false>(x);
         } else if (tokens > kColumnChunk) {
             const auto* x = static_cast<const __nv_bfloat16*>(m.data);
-            logits_gemm(stream, r, experts, x, tokens, kHidden, logits_p, experts + 1);
-            logits_gemm(stream, g, 1, x, tokens, kHidden, logits_p + experts, experts + 1);
+            if (current_device_turing()) {
+                auto* r16 = static_cast<__half*>(
+                    workspace.alloc(DType::FP16, {kHidden, experts + 1}).data);
+                auto* g16 = r16 + std::size_t(experts) * kHidden;
+                auto* x16 =
+                    static_cast<__half*>(workspace.alloc(DType::FP16, {kHidden, tokens}).data);
+                mr_convert_f16(r, r16, std::int64_t(experts) * kHidden, stream);
+                mr_convert_f16(g, g16, kHidden, stream);
+                mr_convert_f16(x, x16, std::int64_t(tokens) * kHidden, stream);
+                logits_gemm_f16(stream, r16, experts, x16, tokens, kHidden, logits_p, experts + 1);
+                logits_gemm_f16(stream, g16, 1, x16, tokens, kHidden, logits_p + experts,
+                                experts + 1);
+            } else {
+                logits_gemm(stream, r, experts, x, tokens, kHidden, logits_p, experts + 1);
+                logits_gemm(stream, g, 1, x, tokens, kHidden, logits_p + experts, experts + 1);
+            }
             if (lowrank.up != nullptr) {
                 const std::int64_t count = std::int64_t(experts) * tokens;
                 moe_route_update_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0,

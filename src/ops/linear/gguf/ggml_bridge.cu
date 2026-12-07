@@ -1888,19 +1888,74 @@ int dequantized_rows_per_pass(int k, std::size_t scratch_bytes) {
     return static_cast<int>(std::min<std::size_t>(scratch_bytes / row, 1U << 20) / 128 * 128);
 }
 
+namespace detail {
+__global__ void __launch_bounds__(256)
+    gb_bf16_to_f16_kernel(const __nv_bfloat16* __restrict__ src, __half* __restrict__ dst,
+                          std::int64_t count) {
+    const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t i   = idx * 2;
+    if (i + 1 < count) {
+        const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(src + i));
+        *reinterpret_cast<__half2*>(dst + i) = __floats2half2_rn(
+            fminf(fmaxf(v.x, -65504.0f), 65504.0f), fminf(fmaxf(v.y, -65504.0f), 65504.0f));
+    } else if (i < count) {
+        dst[i] = __float2half_rn(fminf(fmaxf(__bfloat162float(src[i]), -65504.0f), 65504.0f));
+    }
+}
+} // namespace detail
+
 void dequantized_product(GgmlType type, const void* weight, std::int64_t row_bytes, int rows, int k,
                          const __nv_bfloat16* x, int columns, float* out,
                          std::int64_t out_column_stride, void* scratch, std::size_t scratch_bytes,
                          cudaStream_t stream) {
-    const int pass = dequantized_rows_per_pass(k, scratch_bytes);
-    if (pass <= 0) { throw std::invalid_argument("gguf dequantized product: scratch too small"); }
     cublasHandle_t blas = detail::blas_handle();
     if (cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("gguf: cublasSetStream failed");
     }
-    auto* rows_bf16    = static_cast<__nv_bfloat16*>(scratch);
-    const float alpha  = 1.0f;
-    const float beta   = 0.0f;
+    const float alpha = 1.0f;
+    const float beta  = 0.0f;
+    if (current_device_turing() && columns >= 32) {
+        const std::size_t col_bytes = std::size_t(k) * sizeof(__half);
+        const std::size_t half_cap  = (scratch_bytes / 2) / 256 * 256;
+        const int col_pass =
+            std::min(columns, static_cast<int>(half_cap / std::max<std::size_t>(col_bytes, 1)));
+        if (col_pass >= 32) {
+            const std::size_t x16_bytes =
+                (std::size_t(col_pass) * col_bytes + 255) / 256 * 256;
+            const int row_pass = dequantized_rows_per_pass(k, scratch_bytes - x16_bytes);
+            if (row_pass > 0) {
+                auto* x16      = static_cast<__half*>(scratch);
+                auto* rows_f16 = reinterpret_cast<__half*>(static_cast<char*>(scratch) + x16_bytes);
+                for (int c0 = 0; c0 < columns; c0 += col_pass) {
+                    const int c_count        = std::min(col_pass, columns - c0);
+                    const std::int64_t elems = std::int64_t(c_count) * k;
+                    const std::int64_t pairs = (elems + 1) / 2;
+                    detail::gb_bf16_to_f16_kernel<<<static_cast<unsigned>((pairs + 255) / 256),
+                                                    256, 0, stream>>>(
+                        x + std::int64_t(c0) * k, x16, elems);
+                    detail::check(cudaGetLastError(), "gguf f16 x convert");
+                    for (int first = 0; first < rows; first += row_pass) {
+                        const int count = std::min(row_pass, rows - first);
+                        dequantize_rows(type, static_cast<const char*>(weight) + first * row_bytes,
+                                        row_bytes, k, nullptr, count, rows_f16, k, stream);
+                        const cublasStatus_t status = cublasGemmEx(
+                            blas, CUBLAS_OP_T, CUBLAS_OP_N, count, c_count, k, &alpha, rows_f16,
+                            CUDA_R_16F, k, x16, CUDA_R_16F, k, &beta,
+                            out + std::int64_t(c0) * out_column_stride + first, CUDA_R_32F,
+                            static_cast<int>(out_column_stride), CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        if (status != CUBLAS_STATUS_SUCCESS) {
+                            throw std::runtime_error("gguf dequantized f16 product: cublasGemmEx failed");
+                        }
+                    }
+                }
+                return;
+            }
+        }
+    }
+    const int pass = dequantized_rows_per_pass(k, scratch_bytes);
+    if (pass <= 0) { throw std::invalid_argument("gguf dequantized product: scratch too small"); }
+    auto* rows_bf16 = static_cast<__nv_bfloat16*>(scratch);
     for (int first = 0; first < rows; first += pass) {
         const int count = std::min(pass, rows - first);
         dequantize_rows(type, static_cast<const char*>(weight) + first * row_bytes, row_bytes, k,

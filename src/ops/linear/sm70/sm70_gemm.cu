@@ -157,7 +157,7 @@ void gemm(const __half* w, std::int32_t rows, std::int32_t k, const __half* x, s
     // and the output rows x tokens (ldc), so C = A^T B.
     check_blas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, k, &alpha, w, CUDA_R_16F,
                             k, x, CUDA_R_16F, k, &beta, out, CUDA_R_32F, static_cast<int>(ldc),
-                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                "cublasGemmEx");
 }
 
