@@ -11,6 +11,7 @@
 #include "serve/generation_service.h"
 #include "serve/http_server.h"
 #include "serve/serve_options.h"
+#include "serve/startup_stats.h"
 #include "serve/stop_control.h"
 
 #include <spdlog/logger.h>
@@ -392,6 +393,7 @@ int main(int argc, char** argv) {
              }});
     const StopEvents stop_events(stop_control);
     bool serving = false;
+    const auto startup_started = std::chrono::steady_clock::now();
 
     try {
         ninfer::serve::HttpServer server(options, logger, logging.terminal_panel());
@@ -530,6 +532,24 @@ int main(int argc, char** argv) {
                                                       : server.public_model_id(),
                                      !options.api_key.empty());
         operational_log.server_urls(options.host, options.port, server.webui_enabled());
+        if (logger->should_log(spdlog::level::info)) {
+            try {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - startup_started);
+                auto stats = ninfer::serve::startup_stats(options.build_version, elapsed, options.router());
+                if (!options.router()) {
+                    if (const auto model = registry.observe(server.public_model_id())) {
+                        const auto& service = model->service();
+                        ninfer::serve::add_startup_model_stats(stats, service.engine_options(),
+                                                              service.load_summary());
+                    }
+                }
+                logger->info("startup stats | {}", stats.dump(-1, ' ', false,
+                                                            nlohmann::json::error_handler_t::replace));
+            } catch (const std::exception&) {
+                // Optional diagnostics must not affect a ready server.
+            }
+        }
 
         const bool ok = server.listen();
         if (!ok) {

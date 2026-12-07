@@ -3118,6 +3118,13 @@ request bodies, credentials, or arbitrary client error messages.
 If a tool marker is returned to text because its structure or tool identity cannot be represented,
 Serve emits one warning with only the failure classification, never the generated markup.
 
+At info log level, a ready server emits one `startup stats | {…}` line. Its JSON payload
+reports the backend build, serving mode, and milliseconds from HTTP startup to model readiness.
+For a single model, it also includes the loaded architecture and weight formats, device count
+and primary GPU class, effective context and prefill size, maximum concurrency, and KVMem,
+speculative decoding and vision settings. The data comes from the loaded engine. The record
+stays in the local service log and contains no model names, paths, arguments or device UUIDs.
+
 ## Structured request log
 
 `--request-log-jsonl FILE` enables the machine-readable measurement log. The server opens `FILE`

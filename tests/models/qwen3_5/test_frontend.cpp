@@ -12,6 +12,7 @@
 #include "models/qwen3_5/program/tool_open_mask.h"
 #include "text/unicode.h"
 #include "text/structured_output.h"
+#include "runtime/generated_history.h"
 
 #include <nlohmann/json.hpp>
 
@@ -1152,6 +1153,128 @@ int test_assistant_continuation() {
                   std::none_of(encoded.input_ids.begin(), encoded.input_ids.end(),
                                [](int id) { return id == 248068 || id == 248056; }),
               "assistant continuation reinterpreted literal controls");
+    return failures;
+}
+
+int test_generated_history_boundaries() {
+    const auto source = resources("");
+    const fi::Tokenizer tokenizer({source.tokenizer_json,source.tokenizer_config_json,source.generation_config_json});
+    auto prefix = std::make_shared<kvmem::GeneratedHistory::Prefix>();
+    prefix->text = "}STOPjunk";
+    prefix->ids = {kStopCutToken};
+    ninfer::history::Preparation work;
+    work.candidates.push_back(prefix);
+    work.template_eos = "<|im_end|>";
+    ninfer::history::Scope scope(&work);
+    fi::RenderedChat rendered;
+    rendered.text = prefix->text + "<|im_end|>x";
+    rendered.message_boundaries = {0, prefix->text.size()};
+    rendered.memory_query = ninfer::text::ByteSpan{rendered.text.size() - 1, rendered.text.size()};
+    auto encoded = fi::encode_rendered_chat(tokenizer, rendered, 4);
+    int failures = check(work.reused == 1 && encoded.input_ids == std::vector<int>({kStopCutToken,248046,0}) &&
+                         encoded.message_boundaries.back() == 1 && encoded.memory_query &&
+                         encoded.memory_query->begin == 2 && encoded.memory_query->count == 1,
+                         "accepted rows or native frontiers changed at exact capacity");
+    work.reused = 0;
+    encoded = fi::encode_rendered_chat(tokenizer, rendered, 3);
+    failures += check(work.reused == 0 && encoded.input_ids.front() != kStopCutToken,
+                      "over-capacity history suppressed canonical fallback");
+    rendered.literal_spans.push_back({prefix->text.size(), rendered.text.size()-1});
+    encoded = fi::encode_rendered_chat(tokenizer, rendered);
+    failures += check(work.reused == 0 && encoded.input_ids.front() != kStopCutToken,
+                      "literal user EOT became a template-owned seam");
+    rendered.literal_spans.clear();
+    work.template_eos = "<unused>";
+    encoded = fi::encode_rendered_chat(tokenizer, rendered);
+    failures += check(work.reused == 0 && encoded.input_ids.front() != kStopCutToken,
+                      "a generic special token became an accepted EOT");
+
+    // Multimodal 1: pure-text generated prefix followed by a new image after seam (req#92 -> req#93).
+    const std::string img1 = kvmem::media_fingerprint("image", "PNG-A", 5, "resize=0,detail=0");
+    const std::string img2 = kvmem::media_fingerprint("image", "PNG-B", 5, "resize=0,detail=0");
+    work = {};
+    work.candidates.push_back(prefix);
+    work.template_eos = "<|im_end|>";
+    work.media_identities = {img1};
+    fi::RenderedChat with_suffix_media;
+    const std::string pad_run = "<|image_pad|><|image_pad|>";
+    with_suffix_media.text = prefix->text + "<|im_end|><|vision_start|>" + pad_run + "<|vision_end|>x";
+    const std::size_t pad_begin = prefix->text.size() + std::string_view("<|im_end|><|vision_start|>").size();
+    const std::size_t pad_end = pad_begin + pad_run.size();
+    with_suffix_media.message_boundaries = {0, prefix->text.size()};
+    with_suffix_media.media_token_runs.push_back(
+        fi::MediaTokenRunByteSpec{.bytes = {pad_begin, pad_end}, .modality = fi::Modality::Image, .item_index = 0, .frame_index = 0});
+    with_suffix_media.memory_query = ninfer::text::ByteSpan{pad_begin, with_suffix_media.text.size()};
+    encoded = fi::encode_rendered_chat(tokenizer, with_suffix_media, 64);
+    failures += check(work.reused == 1 && encoded.input_ids.front() == kStopCutToken &&
+                      encoded.media_token_runs.size() == 1 &&
+                      encoded.media_token_runs[0].tokens.count == 2 &&
+                      encoded.media_token_runs[0].tokens.begin == 3 &&
+                      work.prompt.text == with_suffix_media.text &&
+                      work.prompt.media.size() == 1 &&
+                      work.prompt.media[0].byte_begin == pad_begin &&
+                      work.prompt.media[0].byte_end == pad_end &&
+                      work.prompt.media[0].token_begin == 3 &&
+                      work.prompt.media[0].token_end == 5,
+                      "pure-text generated prefix failed to reuse before appended suffix media");
+
+    // Multimodal 2: history already containing media followed by another turn with same prefix media + new suffix media.
+    auto media_prefix = std::make_shared<kvmem::GeneratedHistory::Prefix>(work.prompt);
+    media_prefix->ids = encoded.input_ids;
+    media_prefix->text += "}STOPjunk";
+    media_prefix->ids.push_back(kStopCutToken);
+    const std::size_t media_prefix_len = media_prefix->ids.size();
+    work = {};
+    work.candidates.push_back(media_prefix);
+    work.template_eos = "<|im_end|>";
+    work.media_identities = {img1, img2};
+    fi::RenderedChat with_two_media;
+    with_two_media.text = media_prefix->text + "<|im_end|><|vision_start|>" + pad_run + "<|vision_end|>y";
+    const std::size_t pad2_begin = media_prefix->text.size() + std::string_view("<|im_end|><|vision_start|>").size();
+    const std::size_t pad2_end = pad2_begin + pad_run.size();
+    with_two_media.message_boundaries = {0, media_prefix->text.size()};
+    with_two_media.media_token_runs.push_back(
+        fi::MediaTokenRunByteSpec{.bytes = {pad_begin, pad_end}, .modality = fi::Modality::Image, .item_index = 0, .frame_index = 0});
+    with_two_media.media_token_runs.push_back(
+        fi::MediaTokenRunByteSpec{.bytes = {pad2_begin, pad2_end}, .modality = fi::Modality::Image, .item_index = 1, .frame_index = 0});
+    encoded = fi::encode_rendered_chat(tokenizer, with_two_media, 64);
+    failures += check(work.reused == media_prefix_len &&
+                      encoded.input_ids[0] == kStopCutToken &&
+                      encoded.input_ids[media_prefix_len - 1] == kStopCutToken &&
+                      encoded.media_token_runs.size() == 2 &&
+                      encoded.media_token_runs[0].tokens.begin == 3 &&
+                      encoded.media_token_runs[0].tokens.count == 2 &&
+                      encoded.media_token_runs[1].tokens.begin == media_prefix_len + 2 &&
+                      encoded.media_token_runs[1].tokens.count == 2 &&
+                      work.prompt.media.size() == 2,
+                      "multimodal history failed to reuse prefix media and map suffix media");
+
+    // Multimodal 3: changed prefix image identity must reject generated history reuse.
+    work.reused = 0;
+    work.media_identities = {img2, img2};
+    encoded = fi::encode_rendered_chat(tokenizer, with_two_media, 64);
+    failures += check(work.reused == 0 && encoded.input_ids.front() != kStopCutToken,
+                      "swapped prefix image identity reused stale generated history");
+
+    // Multimodal 4: missing media identities must refuse reuse and skip prompt publication.
+    work.reused = 0;
+    work.prompt = {};
+    work.media_identities.clear();
+    encoded = fi::encode_rendered_chat(tokenizer, with_two_media, 64);
+    failures += check(work.reused == 0 && work.prompt.text.empty(),
+                      "missing media identities allowed unverified multimodal history");
+
+    // Multimodal 5: media identities present when template rendered zero media runs must reject.
+    work = {};
+    work.candidates.push_back(prefix);
+    work.template_eos = "<|im_end|>";
+    work.media_identities = {img1};
+    fi::RenderedChat dropped_media;
+    dropped_media.text = prefix->text + "<|im_end|>x";
+    dropped_media.message_boundaries = {0, prefix->text.size()};
+    encoded = fi::encode_rendered_chat(tokenizer, dropped_media, 64);
+    failures += check(work.reused == 0 && work.prompt.text.empty(),
+                      "dropped media placeholder run allowed unverified multimodal history");
     return failures;
 }
 
@@ -5507,6 +5630,9 @@ int test_qwen4_reasoning_close() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--generated-history-only") {
+        return test_generated_history_boundaries() == 0 ? 0 : 1;
+    }
     try {
     const FrontendResources owned = resources();
     const Frontend frontend       = make_frontend(owned);
@@ -5549,6 +5675,7 @@ int main(int argc, char** argv) {
     failures += test_rewrite_checkpoint_trace();
     failures += test_open_turn_rewrite_checkpoint();
     failures += test_gemma_text_before_calls();
+    failures += test_generated_history_boundaries();
     failures += test_adjacent_tool_message_boundary();
     failures += test_literal_cache_boundary();
     failures += test_reasoning_effort_substitution();

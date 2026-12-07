@@ -1043,6 +1043,7 @@ void apply_anthropic_prompt_cache_policy(const Json& body, GenerationRequest& re
 }
 
 void parse_common_prompt(const Json& body, GenerationRequest& request, ParsePurpose purpose) {
+    request.reset_generated_history = optional_bool(body, "cache_reset", false);
     lower_tools(body, request);
     parse_system(body, request);
     parse_messages(body, request);

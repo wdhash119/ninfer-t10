@@ -19,6 +19,7 @@ inline nlohmann::json kvmem_cache_reuse(const GenerationMetrics& metrics) {
     const auto restore= !actual ? Json(nullptr) : !*actual ? Json("miss") :
         metrics.prefix_reuse_path==PrefixReusePath::SharedStablePrefix ? Json("snapshot") : Json("continuation");
     return {{"cache_semantics_revision", 2}, {"restore_path",restore},
+            {"generated_history_tokens", metrics.generated_history_tokens},
             {"planned_cached_tokens", metrics.prefix_cache_hit_tokens},
             {"actual_cached_tokens", actual ? Json(*actual) : Json(nullptr)},
             {"planned_cache_source", kvmem_reuse_source(metrics.prefix_reuse_path, metrics.prefix_cache_hit_tokens)},

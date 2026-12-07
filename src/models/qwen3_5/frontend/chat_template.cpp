@@ -8,6 +8,7 @@
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/prompt_layout.h"
 #include "text/unicode.h"
+#include "runtime/generated_history.h"
 
 #include <algorithm>
 #include <array>
@@ -374,6 +375,11 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         } else if (disable_effort_ == DisableEffort::Off) {
             context["reasoning_effort"] = "off";
         }
+    }
+    if (history::preparing) {
+        const auto eos = special_tokens_.find("eos_token");
+        history::preparing->template_eos = eos != special_tokens_.end() && eos->is_string()
+            ? std::string_view(eos->get_ref<const std::string&>()) : std::string_view{};
     }
     if (continuation) {
         const auto& final = messages.back();

@@ -1121,6 +1121,7 @@ void parse_truncation(const Json& body) {
 
 ParsedPromptFields parse_prompt_fields(const Json& body, const RequestLimits& limits) {
     ParsedPromptFields out;
+    out.prompt.generation.reset_generated_history = optional_bool(body, "cache_reset", false);
     if (!body.contains("model") || !body.at("model").is_string() ||
         body.at("model").get_ref<const std::string&>().empty()) {
         bad_request("missing required field: model", "model");
@@ -1241,6 +1242,7 @@ void reject_unsupported_platform_fields(const Json& body) {
 
 void validate_common_top_level(const Json& body, bool create) {
     static const std::unordered_set<std::string> create_fields = {"access_programs",
+                                                                  "cache_reset",
                                                                   "background",
                                                                   "bad_words",
                                                                   "chat_template_kwargs",
@@ -1283,6 +1285,7 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "truncation",
                                                                   "user"};
     static const std::unordered_set<std::string> count_fields  = {"chat_template_kwargs",
+                                                                  "cache_reset",
                                                                   "conversation",
                                                                   "graft",
                                                                   "input",

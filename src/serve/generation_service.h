@@ -64,6 +64,7 @@ struct GenerationMetrics {
     // Actual logical prefill progress, including partial progress on cancellation.
     std::uint32_t computed_prefill_tokens     = 0;
     std::uint32_t prefix_cache_hit_tokens     = 0;
+    std::uint32_t generated_history_tokens    = 0;
     ninfer::PrefixReusePath prefix_reuse_path = ninfer::PrefixReusePath::Root;
     ninfer::MaterializationDiagnostics materialization;
 };

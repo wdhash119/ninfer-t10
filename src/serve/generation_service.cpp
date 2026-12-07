@@ -2,6 +2,7 @@
 #include "serve/openai_chat.h"
 #include "kvmem/monitor.hpp"
 #include "kvmem/monitor_rate.hpp"
+#include "runtime/generated_history.h"
 
 #include "product/media_acquire/acquire.h"
 #include "serve/console_log.h"
@@ -11,7 +12,10 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstddef>
 #include <iterator>
 #include <mutex>
@@ -19,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <unordered_map>
 
 namespace ninfer::serve {
 
@@ -29,6 +34,7 @@ struct RequestCapacity {
     std::size_t active = 0;
     std::size_t peak   = 0;
     const std::size_t maximum;
+    kvmem::GeneratedHistory history;
 };
 
 struct RequestLifetime {
@@ -45,7 +51,155 @@ struct RequestLifetime {
     std::shared_ptr<RequestCapacity> capacity;
     std::chrono::steady_clock::time_point started;
     std::chrono::steady_clock::time_point deadline;
+    std::string history_key;
+    kvmem::GeneratedHistory::Prefix history_prompt;
+    std::uint32_t history_rows = 0;
 };
+
+// Use length-delimited fields so arbitrary bytes or separators in text cannot
+// create a second interpretation. Protocol-generated call IDs are references:
+// identify their targets by declaration order after the wire graph is validated.
+static void history_field(std::string& key, std::string_view value) {
+    kvmem::append_history_field(key, value);
+}
+
+static std::string owned_media_identity(const ninfer::OwnedMedia& media) {
+    const std::string_view modality = media.kind == ninfer::MediaKind::Image ? "image" : "video";
+    std::string options = "resize=" + std::to_string(static_cast<int>(media.image_resize_policy)) +
+                          ",detail=" + std::to_string(static_cast<int>(media.image_detail));
+    return kvmem::media_fingerprint(modality, media.bytes.data(), media.bytes.size(), options);
+}
+
+using CallNumbers = std::unordered_map<std::string, std::size_t>;
+static bool history_turn(std::string& key, const ChatTurn& turn, const ninfer::ChatMessage* input_msg,
+                         CallNumbers& calls, std::size_t& next_call,
+                         std::vector<std::string>* media_identities) {
+    history_field(key, std::to_string(static_cast<int>(turn.role)));
+    history_field(key, turn.reasoning_content);
+    const std::size_t count = turn.content.size() == 1 &&
+                                      turn.content.front().kind == ContentKind::Text &&
+                                      turn.content.front().text.empty()
+                                  ? 0 : turn.content.size();
+    history_field(key, std::to_string(count));
+    std::size_t input_part_cursor = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& part = turn.content[i];
+        if (part.kind == ContentKind::Text) {
+            history_field(key, "t");
+            history_field(key, part.text);
+        } else {
+            if (!input_msg) { return false; }
+            const ninfer::OwnedMedia* owned = nullptr;
+            while (input_part_cursor < input_msg->parts.size()) {
+                const auto& candidate = input_msg->parts[input_part_cursor++];
+                if (candidate.kind == ninfer::MessagePartKind::Media) {
+                    owned = &candidate.media;
+                    break;
+                }
+            }
+            if (!owned) { return false; }
+            const std::string id = owned_media_identity(*owned);
+            history_field(key, "m");
+            history_field(key, id);
+            if (media_identities) { media_identities->push_back(id); }
+        }
+    }
+    history_field(key, std::to_string(turn.tool_calls.size()));
+    for (const auto& call : turn.tool_calls) {
+        history_field(key, call.name);
+        history_field(key, call.arguments_json);
+        calls[call.id] = next_call++;
+    }
+    auto target = calls.find(turn.tool_call_id);
+    history_field(key, turn.tool_call_id.empty() ? "" : target == calls.end()
+                          ? "id:" + turn.tool_call_id : "call:" + std::to_string(target->second));
+    history_field(key, turn.tool_result_name.value_or(""));
+    history_field(key, turn.tool_result_is_error ? "1" : "0");
+    return true;
+}
+
+static history::Preparation prepare_history(kvmem::GeneratedHistory& directory, std::string& key,
+                                             const GenerationRequest& request,
+                                             const PromptInput& input) {
+    history::Preparation work;
+    if (request.messages.size() != input.messages.size()) { return work; }
+    // Responses assigns an internal cache session per stored response. A caller
+    // resending full messages uses the same model and authentication domain.
+    // Keep those native cache handles out of the logical transcript identity.
+    history_field(key, input.options.lora ? "explicit" : "default");
+    if (input.options.lora) {
+        history_field(key, std::to_string(input.options.lora->size()));
+        for (const auto& adapter : *input.options.lora) {
+            history_field(key, std::to_string(adapter.id));
+            history_field(key, std::to_string(std::bit_cast<std::uint32_t>(adapter.scale)));
+        }
+    }
+    history_field(key, input.options.chat_template_kwargs_json);
+    history_field(key, std::to_string(input.options.tool_jsons.size()));
+    for (const auto& tool : input.options.tool_jsons) { history_field(key, tool); }
+    std::vector<std::size_t> ends;
+    CallNumbers calls;
+    std::size_t next_call = 0;
+    for (std::size_t i = 0; i < request.messages.size(); ++i) {
+        const auto& turn = request.messages[i];
+        if (!history_turn(key, turn, &input.messages[i], calls, next_call, &work.media_identities)) {
+            key.clear();
+            work.media_identities.clear();
+            return work;
+        }
+        if (turn.role == ChatRole::Assistant) { ends.push_back(key.size()); }
+    }
+    const auto last_role = request.messages.back().role;
+    if (!request.reset_generated_history &&
+        (last_role == ChatRole::User || last_role == ChatRole::Tool)) {
+        work.candidates = directory.candidates(key, ends);
+    }
+    if (std::getenv("KVMEM_TRACE_GENERATED_HISTORY")) {
+        std::fprintf(stderr,"KVMEM_HISTORY lookup_key_bytes=%zu candidates=%zu media=%zu\n",
+                     key.size(),work.candidates.size(),work.media_identities.size());
+    }
+    return work;
+}
+
+static bool uses_history(const GenerationRequest& req, const PromptInput& input) {
+    return req.cache_prompt && !req.raw_prompt && !req.messages.empty() &&
+           input.options.graft.empty() && req.continuation == PromptContinuationMode::NewAssistantTurn &&
+           !(req.layerwise_query && req.layerwise_query->begin);
+}
+
+static void publish_history(RequestLifetime& lifetime, const GenerationOutcome& outcome, Engine& engine,
+                            bool discarded_calls) {
+    auto prefix = std::move(lifetime.history_prompt);
+    if (prefix.ids.empty() || outcome.tokens.empty() || !outcome.branches.empty() ||
+        outcome.finish_reason == FinishReason::Cancelled || outcome.finish_reason == FinishReason::None) { return; }
+    ChatTurn reply;
+    reply.role = ChatRole::Assistant;
+    reply.reasoning_content = outcome.reasoning;
+    if (!outcome.text.empty()) { reply.content.push_back(ContentPart{.text = outcome.text}); }
+    for (const auto& call : outcome.tool_calls) {
+        reply.tool_calls.push_back({{}, call.name, call.arguments_json});
+    }
+    auto key = std::move(lifetime.history_key);
+    if (key.empty()) { return; }
+    CallNumbers unused;
+    std::size_t index = 0;
+    if (!history_turn(key, reply, nullptr, unused, index, nullptr)) { return; }
+    auto& history = lifetime.capacity->history;
+    if (discarded_calls || outcome.finish_reason == FinishReason::StopString || outcome.matched_stop_string) {
+        history.mark_ambiguous(std::move(key));
+        return;
+    }
+    for (auto token : outcome.tokens) {
+        const auto bytes = engine.token_bytes(token);
+        if (bytes.empty()) { history.mark_ambiguous(std::move(key)); return; }
+        prefix.text += bytes;
+        prefix.ids.push_back(token);
+    }
+    if (std::getenv("KVMEM_TRACE_GENERATED_HISTORY")) {
+        std::fprintf(stderr,"KVMEM_HISTORY publish_key_bytes=%zu prefix_rows=%zu\n",key.size(),prefix.ids.size());
+    }
+    history.publish(std::move(key), std::move(prefix));
+}
 
 ApiError request_error_to_api_error(const ninfer::RequestError& exception) {
     ApiError error;
@@ -536,6 +690,9 @@ StagedRequest GenerationService::stage_read(const BranchRead& read,
                                             const ContextCacheHints& context_cache) const {
     StagedRequest staged = stage(*read.request, GenerationConsumerMode::Aggregate, observation,
                                  std::move(is_cancelled), context_cache);
+    // A typed decision publishes a score, and can append raw readout tokens.
+    // Its model output is never a committed assistant message.
+    staged.prepared.lifetime->history_prompt = {};
     if (!read.continuation.empty()) {
         try {
             staged.submission.prompt =
@@ -741,7 +898,23 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
                 .deadline     = prepared.lifetime->deadline,
                 .cancellation = CancellationView(is_cancelled),
             };
+            std::optional<history::Preparation> history_work;
+            if (options_.kvmem.selected_tokens && cache_participation == CacheParticipation::ReadWrite &&
+                uses_history(request,input)) {
+                history_work = prepare_history(request_capacity_->history,prepared.lifetime->history_key,request,input);
+            }
+            const history::Scope history_scope(history_work ? &*history_work : nullptr);
             prompt = engine_->prepare(std::move(input), control);
+            if (std::getenv("KVMEM_TRACE_GENERATED_HISTORY")) {
+                std::fprintf(stderr,"KVMEM_HISTORY prepared=%d rendered_bytes=%zu reused=%zu\n",int(bool(history_work)),
+                             history_work ? history_work->prompt.text.size() : 0,history_work ? history_work->reused : 0);
+            }
+            if (history_work && !history_work->prompt.text.empty()) {
+                const auto ids = prompt.token_ids();
+                history_work->prompt.ids.assign(ids.begin(), ids.end());
+                prepared.lifetime->history_prompt = std::move(history_work->prompt);
+                prepared.lifetime->history_rows = static_cast<std::uint32_t>(history_work->reused);
+            }
         }
         check_preparation_control(prepared.lifetime->deadline, is_cancelled);
         if (request.layerwise_query) apply_layerwise_query_policy(prompt,*request.layerwise_query);
@@ -818,6 +991,12 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
             .deadline     = deadline,
             .cancellation = CancellationView(is_cancelled),
         };
+        std::optional<history::Preparation> history_work;
+        if (options_.kvmem.selected_tokens && options_.allow_prefix_reuse && uses_history(request, input)) {
+            history_work = prepare_history(request_capacity_->history,lifetime->history_key,request,input);
+            history_work->capacity_sentinel = static_cast<std::size_t>(options_.max_context) + 1;
+        }
+        const history::Scope history_scope(history_work ? &*history_work : nullptr);
         const int prompt_tokens =
             static_cast<int>(engine_->count_tokens(std::move(input), control));
         check_preparation_control(deadline, is_cancelled);
@@ -950,6 +1129,7 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.metrics.engine_timing                = result.engine_timing;
     outcome.metrics.computed_prefill_tokens      = result.computed_prompt_tokens;
     outcome.metrics.prefix_cache_hit_tokens      = result.reused_prompt_tokens;
+    outcome.metrics.generated_history_tokens     = prepared.lifetime ? prepared.lifetime->history_rows : 0;
     outcome.id_slot                              = result.slot;
     outcome.session_digest                       = result.session_digest;
     outcome.metrics.prefix_reuse_path            = result.prefix_reuse_path;
@@ -980,8 +1160,12 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     // Decoding is not constrained, so enforce it here: keep the first call and drop the rest. The
     // model can ask for the next one on the following turn, which is how a sequential executor
     // consumes them anyway.
-    if (!prepared.parallel_tool_calls && outcome.tool_calls.size() > 1) {
+    const bool discarded_calls = !prepared.parallel_tool_calls && outcome.tool_calls.size() > 1;
+    if (discarded_calls) {
         outcome.tool_calls.resize(1);
+    }
+    if (prepared.lifetime && !prepared.lifetime->history_prompt.ids.empty() && !cancellation.requested()) {
+        publish_history(*prepared.lifetime, outcome, *engine_, discarded_calls);
     }
     return outcome;
 }

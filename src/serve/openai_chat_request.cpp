@@ -970,6 +970,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
 
     OpenAIChatRequest output;
     output.generation.layerwise_query=parse_layerwise_query_policy(body);
+    output.generation.reset_generated_history = optional_bool(body, "cache_reset", false);
     if (body.contains("response_format") && !body.at("response_format").is_null()) {
         output.generation.structured_output =
             parse_structured_output(body.at("response_format"), true, "response_format");

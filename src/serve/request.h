@@ -244,6 +244,7 @@ struct GenerationRequest {
     // llama.cpp's cache_prompt: false keeps the request out of the context cache, neither reusing
     // a cached prefix nor retaining its own.
     bool cache_prompt = true;
+    bool reset_generated_history = false;
     std::vector<ToolDefinition> tools;
     std::size_t tool_name_max_length = kMaximumToolNameLength;
     ToolChoice tool_choice;
