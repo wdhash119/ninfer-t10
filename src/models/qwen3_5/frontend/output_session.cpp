@@ -1301,8 +1301,8 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
             }
             if (!state.utf8_pending.empty()) {
                 state.utf8_pending.clear();
-                feed_decoded_text(state, kUtf8Replacement, impl_->policy, impl_->preview_output,
-                                  count, nullptr);
+                feed_decoded_text(state, kUtf8Replacement, impl_->policy, impl_->tool_guard,
+                                  impl_->preview_output, count, nullptr);
             }
             if (state.in_reasoning) {
                 const ReasoningCloseScan scan =

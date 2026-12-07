@@ -38,16 +38,13 @@ struct RoundStateSpec {
     bool causal_scoring          = false;
     // The head's logits: FP32 where its format writes the unrounded sums, else BF16.
     DType logits_dtype = DType::BF16;
-            if (visit != nullptr) {
-                if (visit->keep_first) { copy_residual(loop_first); }
-                if (visit->contrast) {
-                    loop_contrast(x, loop_first.data != nullptr ? loop_first : loop_previous);
-                }
-            }
-            if (full && current_layer_query_boundary_ != nullptr && current_layer_query_boundary_->completed != nullptr) {
-                current_layer_query_boundary_->completed(current_layer_query_boundary_->owner,
-                    {{layer, static_cast<std::uint32_t>(compact), ctx_.active_rank()},
-                     static_cast<std::uint32_t>(x.ne[1]), ctx_.stream});
+    // LoopCD-Hidden (TextConfig::loop): its lanes (KV table rows) and a batched prefill's columns;
+    // zero lanes without.
+    std::uint32_t loop_lanes   = 0;
+    std::uint32_t loop_columns = 0;
+    // Extra stable storage ONLY for a DFlash2 mixed copy round with N < D. A target reset may not
+    // destroy it.
+    std::uint32_t layerwise_copy_pack_drafts = 0;
 };
 
 // Stable pinned/device transfer format for ordinary decode. The full fixed-size object is copied

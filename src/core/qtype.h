@@ -92,7 +92,8 @@ struct RowSplitFormat {
     case QType::Q5_G64_FP16: return {64, 32, 8, 2};
     case QType::Q6_G64_FP16: return {64, 32, 16, 2};
     case QType::Q8_G32_FP16: return {32, 32, 0, 2};
-    case QType::MXFP8: return {32, 32, 0, 1};  // one E4M3FN code per element, one E8M0 scale per group
+    // One E4M3FN code per element and one E8M0 scale per group: a byte each.
+    case QType::MXFP8: return {32, 32, 0, 1};
     case QType::T2_G128_FP16: return {128, 32, 0, 2};
     case QType::PTQ1_G128_FP16: return {128, 24, 2, 2};
     case QType::T5_G128_FP16: return {128, 26, 0, 2};
