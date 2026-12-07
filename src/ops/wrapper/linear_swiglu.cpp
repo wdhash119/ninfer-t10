@@ -219,8 +219,31 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     }
     const std::int32_t t   = x.ne[1];
     if (is_gguf(gate_up_weight.qtype)) {
-        detail::gguf_swiglu(x, gate_up_weight, nullptr, out, ws, stream, gguf::GateActivation::Silu,
-                            vector_input, policy);
+
+        detail::gguf_swiglu(x, gate_up_weight, nullptr, out, ws, stream,
+                            gguf::GateActivation::Silu, vector_input, policy);
+        return;
+    }
+    if (combined_share(gate_up_weight.qtype, gate_up_weight.n, gate_up_weight.k)) {
+        if (gate_up_weight.n <= 0 || gate_up_weight.n % 2 != 0 || t <= 0 ||
+            x.ne[0] != gate_up_weight.k || x.ne[2] != 1 || x.ne[3] != 1 ||
+            out.ne[0] != gate_up_weight.n / 2 || out.ne[1] != t || out.ne[2] != 1 || out.ne[3] != 1 ||
+            !x.is_contiguous() || !out.is_contiguous() || !aligned_to(x.data, 16) || !aligned_to(out.data, 16)) {
+            throw std::invalid_argument("linear_swiglu: invalid combined tensor share");
+        }
+        if (nvfp4_int8_share(gate_up_weight.qtype, gate_up_weight.n, gate_up_weight.k, policy)) {
+            detail::unified::nvfp4_linear_swiglu_int8_grouped_launch(
+                x, gate_up_weight, out, ws, share_int8_table(t), stream);
+            return;
+        }
+        if (gate_up_weight.qtype == QType::NVFP4 && policy == LinearPolicy::AllowNvfp4Int8) {
+            throw std::invalid_argument("linear_swiglu: NVFP4 int8 shares require N%256=0 and K=5120");
+        }
+        auto scope = ws.scope();
+        Tensor projected = ws.alloc(DType::FP32, {gate_up_weight.n, t});
+        linear(x, gate_up_weight, projected, policy, ws, stream);
+        silu_mul(projected.slice(0, 0, out.ne[0]),
+                 projected.slice(0, out.ne[0], out.ne[0]), out, stream);
         return;
     }
     const bool large_shape = x.ne[0] == 5120 && out.ne[0] == 17408 && gate_up_weight.n == 34816 &&
@@ -359,8 +382,9 @@ void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_
                    const void* vector_input) {
     validate_policy(policy);
     if (is_gguf(gate_weight.qtype) && is_gguf(up_weight.qtype)) {
-        detail::gguf_swiglu(x, gate_weight, &up_weight, out, ws, stream, gguf::GateActivation::Silu,
-                            vector_input, policy);
+
+        detail::gguf_swiglu(x, gate_weight, &up_weight, out, ws, stream,
+                            gguf::GateActivation::Silu, vector_input, policy);
         return;
     }
     if (!fp32_pair(gate_weight.qtype, up_weight.qtype)) {

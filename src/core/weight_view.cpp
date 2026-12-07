@@ -106,16 +106,20 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
     const auto k       = shape[1];
     out.padded_columns = k;
     if (is_row_split(layout)) {
-target_link_libraries(ninfer_ops PRIVATE ${NINFER_CUBLAS_TARGET})
+        const RowSplitFormat geometry = row_split_format(format);
+        if (geometry.group == 0) {
             throw std::invalid_argument("RowSplit requires a grouped integer format");
         }
-        if ((format == QType::PTQ1_G128_FP16 || format == QType::T5_G128_FP16) && (k % 128 || layout != QuantLayout::RowSplit)) {
+        if ((format == QType::PTQ1_G128_FP16 || format == QType::T5_G128_FP16) &&
+            (k % 128 || layout != QuantLayout::RowSplit)) {
             throw std::invalid_argument("PTQ1 requires RowSplit and whole 128-column groups");
         }
         out.group_size          = geometry.group;
         out.padded_columns      = aligned(k, 128);
         const auto groups       = out.padded_columns / out.group_size;
-  target_link_libraries(ninfer_kernels PRIVATE ninfer_core ${NINFER_CUDART_TARGET} ${NINFER_CUBLAS_TARGET})
+        out.code_bytes_per_row  = mul(groups, geometry.code_bytes);
+        out.high_bytes_per_row  = mul(groups, geometry.high_bytes);
+        out.scale_bytes_per_row = mul(groups, geometry.scale_bytes);
         out.code_bytes          = mul(n, out.code_bytes_per_row);
         out.high_offset         = aligned(out.code_bytes, 256);
         out.high_bytes          = mul(n, out.high_bytes_per_row);

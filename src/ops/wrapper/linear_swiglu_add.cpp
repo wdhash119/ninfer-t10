@@ -67,7 +67,7 @@ void linear_swiglu_add(const Tensor& x, const Weight& gate, const Weight* up, co
         {
             auto call = workspace.scope();
             detail::gguf_swiglu(x, gate, up, activation, workspace, stream,
-                                gguf::GateActivation::Silu, gp);
+                                gguf::GateActivation::Silu, nullptr, gp);
         }
         detail::gguf_linear_add(activation, down, residual, workspace, stream, dp);
         return;
@@ -76,7 +76,7 @@ void linear_swiglu_add(const Tensor& x, const Weight& gate, const Weight* up, co
     {
         auto call = workspace.scope();
         detail::gguf_swiglu(x, gate, up, activation, workspace, stream, gguf::GateActivation::Silu,
-                            gp, encoded);
+                            nullptr, gp, encoded);
     }
     const auto bytes = gguf::lt_planned_scratch_bytes(rows, down.n, t, false, form);
     void* scratch    = workspace.alloc_bytes(bytes).data;

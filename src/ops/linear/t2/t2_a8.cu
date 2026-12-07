@@ -477,17 +477,17 @@ bool t2_a8_small_shape_supported(std::int32_t output_rows, std::int32_t input_ro
 }
 
 bool t2_a8_supported(const Weight& w, std::int32_t tokens) {
-    if (w.layout != QuantLayout::RowSplit || w.qdata == nullptr || w.scales == nullptr) {
+    const bool ptq1 = w.qtype == QType::PTQ1_G128_FP16;
+    const bool admitted = ptq1 ? w.group == 128 && w.group_size == 128 &&
+                                     w.scale_dtype == DType::FP16 &&
+                                     tokens >= kPtq1TileMinTokens &&
+                                     w.qhigh != nullptr && w.high_plane_bytes != 0
+                                   : w.qtype == QType::T2_G128_FP16 && route(tokens) != Route::None;
+    if (!admitted || w.layout != QuantLayout::RowSplit || w.qdata == nullptr ||
+        w.scales == nullptr) {
         return false;
     }
-    // The PTQ1 tile route is a separate kernel band: it takes whole 128-column groups and only
-    // runs at or above its own token floor.
-    if (w.qtype == QType::PTQ1_G128_FP16) {
-        return w.group == 128 && w.group_size == 128 && w.scale_dtype == DType::FP16 &&
-               tokens >= kPtq1TileMinTokens && w.qhigh != nullptr && w.high_plane_bytes != 0 &&
-               w.padded_shape[1] == w.k && ptq1_a8_shape_supported(w.n, w.k);
-    }
-    if (w.qtype != QType::T2_G128_FP16) { return false; }
+    if (ptq1) { return ptq1_a8_shape_supported(w.n, w.k); }
     switch (route(tokens)) {
     case Route::SmallT:
         return t2_a8_shape_supported(w.n, w.k) || t2_a8_small_shape_supported(w.n, w.k);
@@ -517,8 +517,7 @@ std::size_t small_activation_bytes(std::int32_t input_rows, std::int32_t max_tok
 
 } // namespace
 
-std::size_t t2_a8_activation_bytes(std::int32_t input_rows, std::int32_t max_tokens,
-                                   bool ptq1_tile) {
+std::size_t t2_a8_activation_bytes(std::int32_t input_rows, std::int32_t max_tokens, bool ptq1_tile) {
     if (ptq1_tile) {
         if (max_tokens < kPtq1TileMinTokens) { return 0; }
         WorkspaceLayoutBuilder layout;
@@ -574,7 +573,8 @@ std::size_t t2_a8_activation_bytes(std::int32_t input_rows, std::int32_t max_tok
 }
 
 std::size_t t2_a8_workspace_bytes(std::int32_t output_rows, std::int32_t input_rows,
-                                  LinearPolicy policy, std::int32_t max_tokens, bool ptq1_tile) {
+                                  LinearPolicy policy, std::int32_t max_tokens,
+                                  bool ptq1_tile) {
     if (!t2_a8_admits(policy)) { return 0; }
     if (ptq1_tile) {
         return ptq1_a8_shape_supported(output_rows, input_rows)
@@ -582,7 +582,7 @@ std::size_t t2_a8_workspace_bytes(std::int32_t output_rows, std::int32_t input_r
                    : 0;
     }
     if (t2_a8_shape_supported(output_rows, input_rows)) {
-        return t2_a8_activation_bytes(input_rows, max_tokens, false);
+        return t2_a8_activation_bytes(input_rows, max_tokens);
     }
     if (t2_a8_small_shape_supported(output_rows, input_rows)) {
         return small_activation_bytes(input_rows, max_tokens);
@@ -621,11 +621,11 @@ T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace, cudaS
     const bool small = route(tokens) == Route::SmallT &&
                        (registered || t2_a8_small_shape_supported(kT2A8SmallRows, input_rows));
     if (x.dtype != DType::BF16 || x.data == nullptr || !x.is_contiguous() || x.ne[2] != 1 ||
-        x.ne[3] != 1 ||
-        (ptq1_tile
-             ? (tokens < kPtq1TileMinTokens ||
-                !ptq1_a8_shape_supported(T2PrefillI8Ptq1::kRows, input_rows))
-             : (route(tokens) == Route::None || !(registered || small))) {
+
+        x.ne[3] != 1 || (ptq1_tile ? tokens < kPtq1TileMinTokens
+                                   : route(tokens) == Route::None) ||
+        !(ptq1_tile ? ptq1_a8_shape_supported(T2PrefillI8Ptq1::kRows, input_rows)
+                    : (registered || small))) {
         throw std::invalid_argument(
             "t2 a8: x must be a contiguous BF16 [K, T] of a registered K, or of a whole number of "
             "512-k slabs inside the small-T band");
