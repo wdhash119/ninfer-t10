@@ -380,9 +380,12 @@ GgufVectorInput gguf_vector_input(const Weight& w, std::int32_t tokens) {
 }
 
 LinearShareUnits linear_share_units(QType format) noexcept {
-    // The GGUF integer matrix route requires whole 128-row output tiles on every rank.
-    // Stored GGUF blocks constrain columns separately; row-aligned cuts preserve the bytes.
-    if (is_gguf(format)) { return {128, 1}; }
+    // KVMem's GGUF route wants whole 128-row output tiles per rank, but this tree's tensor-share
+    // planner intersects the unit of every projection in a layer. Small row-split-wide projections
+    // (a Gated DeltaNet b_projection, say) carry only a handful of rows per head, so a 128-row
+    // unit there removes every head-granular cut and a 16-head tensor splits into one share. The
+    // GGUF kernels here own their own tile alignment, so GGUF keeps the neutral unit.
+    if (is_gguf(format)) { return {}; }
     switch (format) {
     case QType::T2_G128_FP16:
         return {32, detail::kT2RuntimeShapeK};

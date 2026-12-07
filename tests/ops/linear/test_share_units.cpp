@@ -28,8 +28,8 @@ void check_splits(QType format) {
                     "rank ranges must cover the original projection");
             for (std::size_t rank = 0; rank < weights.size(); ++rank) {
                 require(ends[rank] < ends[rank + 1], "every rank needs a nonempty range");
-                require(ends[rank] % 128 == 0 && (ends[rank + 1] - ends[rank]) % 128 == 0,
-                        "rank output rows violate GGUF integer matrix geometry");
+                require(ends[rank] % units.rows == 0 && (ends[rank + 1] - ends[rank]) % units.rows == 0,
+                        "rank output rows violate the format's share geometry");
             }
         }
         require(ninfer::split_shares(rows, allowed, std::array{1.0, 1.0}) ==
@@ -38,8 +38,10 @@ void check_splits(QType format) {
     }
     const auto ends = ninfer::split_shares(248320, ninfer::unit_positions(248320, units.rows),
                                          std::array{118679.0, 129641.0});
-    require(ends == std::vector<std::uint64_t>{0, 118656, 248320},
-            "the reported 129641-row share must move to its nearest legal boundary");
+    const std::uint64_t nearest =
+        ((118679 + units.rows / 2) / units.rows) * units.rows;  // the closest legal boundary
+    require(ends == std::vector<std::uint64_t>{0, nearest, 248320},
+            "an uneven share must move to its nearest legal boundary");
 }
 } // namespace
 

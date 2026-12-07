@@ -23,6 +23,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -2503,9 +2504,48 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
              std::max(options.speculative.draft_tokens, options.speculative.ngram_draft_tokens) +
                  options.speculative.draft_tokens <= options.kvmem.reserve_tokens);
         const bool memory_spec_supported = (ordinary || fixed_mtp || adaptive_mtp || memory_dflash2) && memory_ngram_supported &&
-            options.speculative.mtp_attention_window == 0;
+            // This tree carries the window as an optional; KVMem wants the plain zero default.
+            options.speculative.mtp_attention_window.value_or(0) == 0;
 
-        if (legacy_cache_flag || hybrid_option_flag || original_cache_selected ||
+        const bool reject_cache = legacy_cache_flag || hybrid_option_flag || original_cache_selected ||
+            options.context_cache.mode != ContextCacheMode::Legacy;
+        const bool reject_shape =
+            options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency ||
+            (options.enable_vision && options.vision_residency != VisionResidency::Resident &&
+                options.vision_residency != VisionResidency::Cpu) ||
+            !memory_spec_supported || options.concurrent_prefill;
+        const bool reject_prefill =
+            options.fast_prefill_kernel &&
+                (options.kv_cache != KvCacheStorage::Int8Group64 &&
+                 options.kv_cache != KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 &&
+                 options.kv_cache != KvCacheStorage::RotatedLloyd4KeyInt4Value &&
+                 options.kv_cache != KvCacheStorage::RotatedInt4KeyInt4ValueE8 &&
+                 options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value);
+        const bool reject_alloc = options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault;
+        const bool reject_kv =
+            options.kv_cache != KvCacheStorage::BFloat16 && options.kv_cache != KvCacheStorage::Int8Group64 &&
+             options.kv_cache != KvCacheStorage::Nvfp4Group16 &&
+             options.kv_cache != KvCacheStorage::Fp8KeyNvfp4Value &&
+             options.kv_cache != KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 &&
+             options.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
+             options.kv_cache != KvCacheStorage::RotatedLloyd4KeyInt4Value &&
+             options.kv_cache != KvCacheStorage::RotatedInt4KeyInt4ValueE8 &&
+             options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value;
+        if (getenv("NINFER_KVMEM_ADMISSION_DEBUG") != nullptr) {
+            std::fprintf(stderr,
+                         "KVMEM_ADMISSION cache=%d shape=%d prefill=%d alloc=%d kv=%d mode=%d "
+                         "conc=%u spec_ordinary=%d fixed=%d adaptive=%d dflash2=%d window=%u "
+                         "concurrent_prefill=%d fast_prefill=%d kv_cache=%d policy=%d devices=%zu\n",
+                         int(reject_cache), int(reject_shape), int(reject_prefill), int(reject_alloc),
+                         int(reject_kv), int(options.context_cache.mode), options.max_concurrency,
+                         int(ordinary), int(fixed_mtp), int(adaptive_mtp), int(memory_dflash2),
+                         options.speculative.mtp_attention_window.value_or(0),
+                         int(options.concurrent_prefill),
+                         int(options.fast_prefill_kernel), int(options.kv_cache),
+                         int(options.cuda_memory_policy), options.devices.size());
+        }
+        if (reject_cache || reject_shape || reject_prefill || reject_alloc || reject_kv ||
+            (legacy_cache_flag || hybrid_option_flag || original_cache_selected ||
             options.context_cache.mode != ContextCacheMode::Legacy ||
             options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency ||
             (options.enable_vision && options.vision_residency != VisionResidency::Resident &&
@@ -2524,7 +2564,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
              options.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
              options.kv_cache != KvCacheStorage::RotatedLloyd4KeyInt4Value &&
              options.kv_cache != KvCacheStorage::RotatedInt4KeyInt4ValueE8 &&
-             options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value)) {
+             options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value))) {
             throw std::invalid_argument("KVMem requires ordinary/fixed/adaptive MTP1..15 or single-GPU/layer-pipeline/heads-TP DFlash2 1..15 with 1..8 lanes, ngram1..63 (automatically capped at 15 with 2..8 lanes), single-GPU, layer-pipeline or heads-TP BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 generation, 1..8 text or resident/CPU-vision lanes, INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 fast prefill, "
                 "and exclusive ownership of history caching");
         }
