@@ -259,6 +259,16 @@ check. With 131K/4-way Vision/rk4v4 serving, the mesh measured 84.9/134.3/189.5 
 1/2/4 clients. The comparable TP4 no-MTP arm measured 167.5 at four clients. See
 [the T10 mesh report](performance/tesla-t10-qwen4-tp2pp2-2026-12-06.md).
 
+On four T10s the mesh's long-context arm keeps the Vision tower in host memory
+(`--vision-residency overlay`): on this model that frees 1.62 GiB on the constrained card (weights
+6.82 to 5.99 GiB, workspace 3.72 to 2.92 GiB) and costs a measured nothing on the image path - one
+image still answers in 1.5 s with the same bytes as the resident tower. The same shape therefore
+starts at 512K per request and four lanes with 2.24 GiB free instead of 619.6 MiB, and 576K over four
+lanes starts (1.45 GiB) and runs, at a 112 MiB steady floor. Measurements, the prefill and decode
+round accounting, and the negative results (`--prefill-cublas` inert, chunk 8192 clamped to 4096,
+`--no-cuda-graph` +6.2% only at one lane) are in
+[the 2026-12-07 report](performance/tesla-t10-qwen4-vision-overlay-2026-12-07.md).
+
 ## Checks on the release
 
 On one RTX A6000 (48 GB, 300 W of 300 W, driver 595.112.07, CUDA 13.4.3, the build for
