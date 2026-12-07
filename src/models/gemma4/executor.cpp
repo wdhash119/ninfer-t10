@@ -5,6 +5,7 @@
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
+#include "core/image_blocks.h"
 #include "core/pdl_scope.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
@@ -17,6 +18,7 @@
 #include "models/gemma4/vision_kernels.h"
 #include "models/divided_head.h"
 #include "models/dspine/runtime.h"
+#include "models/weight_read_ahead.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/sampling.h"
@@ -73,7 +75,7 @@ Weight matrix(const Model& model, std::initializer_list<WeightId> ids) {
 }
 
 // The matrices of `ids`: one when they are rows of one stored parent, else each on its own (a
-// mixed-format GGUF stores a block's Q, K and V in different formats).
+// mixed-format GGUF stores a block's Q, K and V, or its MLP's gate and up, in different formats).
 std::vector<Weight> matrices(const Model& model, std::initializer_list<WeightId> ids) {
     std::vector<ops::WeightInput> inputs;
     for (const WeightId id : ids) { inputs.push_back(model.input(id)); }
@@ -122,7 +124,8 @@ struct LayerPlan {
     bool full    = false;
     int head_dim = 0, kv_heads = 0, qkv_rows = 0;
     std::vector<Weight> qkv; // one [Q; K (; V)] parent, or the parts of a mixed-format block
-    Weight output, gate_up, down;
+    std::vector<Weight> gate_up; // one [gate; up] parent, or gate and up of different formats
+    Weight output, down;
     const float *input_norm = nullptr, *post_attention_norm = nullptr, *ffn_norm = nullptr,
                 *post_ffn_norm = nullptr, *layer_scalar = nullptr, *q_norm = nullptr,
                 *k_norm = nullptr;
@@ -171,7 +174,8 @@ std::size_t plane_row_bytes(KvPlane plane, int head_dim) {
 struct DraftLayer {
     bool full = false;
     int head_dim = 0, target = 0;
-    Weight query, output, gate_up, down;
+    Weight query, output, down;
+    std::vector<Weight> gate_up; // as LayerPlan's
     const float *input_norm = nullptr, *post_attention_norm = nullptr, *ffn_norm = nullptr,
                 *post_ffn_norm = nullptr, *layer_scalar = nullptr, *q_norm = nullptr;
 };
@@ -252,6 +256,7 @@ struct Executor::Impl {
     // The position at which each sequence's rings last came from a prompt, a checkpoint or an
     // image: they hold the window before it and what the sequence wrote since (rewind()).
     std::vector<std::uint32_t> ring_floor;
+    ImageFloors image_floors;
     // Rings no wider than the window keep no position's window once a decode step writes past
     // it. A sequence that may return to a position (hold()) saves the rows its next kHoldRows
     // decode steps overwrite; hold_base is that position, kNoHold without one.
@@ -286,6 +291,10 @@ struct Executor::Impl {
     // block's router scale while block_tail writes its guess.
     bool guess_pending       = false;
     const float* guess_scale = nullptr;
+    // A decode call of up to its columns() rows reads each block's weights into the L2 cache ahead
+    // of the kernels that take them (models/weight_read_ahead.h). Null with host or disk experts,
+    // with expert parallelism, and on a device whose L2 cache is too small for it.
+    std::unique_ptr<models::WeightReadAhead> ahead;
     bool media_timed = false;
     // The blocks run a prompt chunk (forward), not a decode or verification pass, whose routers
     // take the route bias (ExecutorOptions::expert_route_bias).
@@ -388,6 +397,7 @@ struct Executor::Impl {
         global_slots = int(round_up(options.max_context + 1, 256));
         positions.assign(options.sequences, 0);
         ring_floor.assign(options.sequences, 0);
+        image_floors.assign(options.sequences);
         hold_rows = options.draft_tokens == 0 &&
                             ring - int(config.sliding_window) < int(kHoldRows)
                         ? kHoldRows
@@ -489,7 +499,7 @@ struct Executor::Impl {
             p.qkv_rows = 0;
             for (const Weight& part : p.qkv) { p.qkv_rows += part.n; }
             p.output   = matrix(model, {lw.attention.output});
-            p.gate_up  = matrix(model, {lw.mlp_gate, lw.mlp_up});
+            p.gate_up  = matrices(model, {lw.mlp_gate, lw.mlp_up});
             p.down     = matrix(model, {lw.mlp_down});
             p.input_norm          = fp32(model, lw.input_norm, hidden);
             p.post_attention_norm = fp32(model, lw.post_attention_norm, hidden);
@@ -498,13 +508,11 @@ struct Executor::Impl {
             p.layer_scalar        = fp32(model, lw.layer_scalar, 1);
             p.q_norm              = fp32(model, lw.attention.query_norm, p.head_dim);
             p.k_norm              = fp32(model, lw.attention.key_norm, p.head_dim);
-            for (const Weight* m : {&p.output, &p.gate_up, &p.down}) {
+            std::vector<const Weight*> block{&p.output, &p.down};
+            for (const Weight& m : p.qkv) { block.push_back(&m); }
+            for (const Weight& m : p.gate_up) { block.push_back(&m); }
+            for (const Weight* m : block) {
                 if (!is_gguf(m->qtype)) {
-                    throw std::invalid_argument("Gemma 4 runs GGUF block matrices");
-                }
-            }
-            for (const Weight& m : p.qkv) {
-                if (!is_gguf(m.qtype)) {
                     throw std::invalid_argument("Gemma 4 runs GGUF block matrices");
                 }
             }
@@ -798,6 +806,7 @@ struct Executor::Impl {
         if (options.dspine) { make_spine(); }
         allocate_expert_peers();
         plan_guess();
+        plan_ahead();
         if (!model.expert_banks().empty()) {
             std::vector<ExpertDeliveryLayer> sources;
             for (const auto& bank : model.expert_banks()) { sources.push_back(bank.delivery); }
@@ -1184,7 +1193,7 @@ struct Executor::Impl {
             d.target   = d.full ? last_full : last_sliding;
             d.query    = matrix(model, {lw.query});
             d.output   = matrix(model, {lw.output});
-            d.gate_up  = matrix(model, {lw.mlp_gate, lw.mlp_up});
+            d.gate_up  = matrices(model, {lw.mlp_gate, lw.mlp_up});
             d.down     = matrix(model, {lw.mlp_down});
             d.input_norm          = fp32(model, lw.input_norm, draft_hidden);
             d.post_attention_norm = fp32(model, lw.post_attention_norm, draft_hidden);
@@ -1192,7 +1201,9 @@ struct Executor::Impl {
             d.post_ffn_norm       = fp32(model, lw.post_ffn_norm, draft_hidden);
             d.layer_scalar        = fp32(model, lw.layer_scalar, 1);
             d.q_norm              = fp32(model, lw.query_norm, d.head_dim);
-            for (const Weight* m : {&d.query, &d.output, &d.gate_up, &d.down}) {
+            std::vector<const Weight*> block{&d.query, &d.output, &d.down};
+            for (const Weight& m : d.gate_up) { block.push_back(&m); }
+            for (const Weight* m : block) {
                 if (!is_gguf(m->qtype)) {
                     throw std::invalid_argument("the Gemma 4 assistant runs GGUF block matrices");
                 }
@@ -1364,11 +1375,15 @@ struct Executor::Impl {
                 gguf_scratch = std::max(gguf_scratch, ops::detail::gguf_project_workspace_bytes(
                                                           {&shape, 1}, 1, int(t)));
             }
-            const ops::detail::GgufShape gu{p.gate_up.qtype, p.gate_up.n, p.gate_up.k};
+            // The MLP's [gate; up] plane: its parent's rows, or gate's and up's in one call.
+            std::vector<ops::detail::GgufShape> gu;
+            for (const Weight& part : p.gate_up) { gu.push_back({part.qtype, part.n, part.k}); }
+            if (gu.size() == 1) {
+                gguf_scratch = std::max(gguf_scratch, ops::detail::gguf_swiglu_workspace_bytes(
+                                                          gu.front(), nullptr, 1, 8));
+            }
             gguf_scratch = std::max(gguf_scratch,
-                                    ops::detail::gguf_swiglu_workspace_bytes(gu, nullptr, 1, 8));
-            gguf_scratch = std::max(gguf_scratch, ops::detail::gguf_project_workspace_bytes(
-                                                      {&gu, 1}, 1, int(t)));
+                                    ops::detail::gguf_project_workspace_bytes(gu, 1, int(t)));
         }
         const ops::detail::GgufShape hs{head.qtype, std::min<int>(head.n, vocab), head.k};
         gguf_scratch = std::max(gguf_scratch,
@@ -1718,6 +1733,54 @@ struct Executor::Impl {
         ops::detail::gguf_project(x, parts, *workspace, stream);
     }
 
+    // An MLP's middles [width][T], gelu(gate x) * (up x), from q8_1 inputs: the [gate; up] parent's
+    // fused kernel, or, gate and up apart, gate's rows into an FP32 plane and up's rows times their
+    // GELU, each by its format's vector kernel.
+    void geglu_q8(const Q8Act& x, const std::vector<Weight>& gate_up, int t, Tensor& middle) {
+        const int width = int(middle.ne[0]);
+        auto* out       = static_cast<__nv_bfloat16*>(middle.data);
+        if (gate_up.size() == 1) {
+            const Weight& w = gate_up.front();
+            gguf::vector_swiglu(ops::detail::gguf_type(w.qtype), w.qdata, row_bytes(w), width, w.k,
+                                x.base, t, out, width, stream, gguf::GateActivation::GeluTanh);
+            return;
+        }
+        auto* gate = static_cast<float*>(
+            workspace->alloc_bytes(std::size_t(t) * width * sizeof(float)).data);
+        ops::detail::GgufVectorProduct parts[2];
+        parts[0].weight                 = &gate_up[0];
+        parts[0].activation             = x.base;
+        parts[0].out.f32                = gate;
+        parts[0].out.column_stride      = width;
+        parts[1].weight                 = &gate_up[1];
+        parts[1].activation             = x.base;
+        parts[1].out.bf16               = out;
+        parts[1].out.column_stride      = width;
+        parts[1].out.epilogue           = gguf::Epilogue::GateProduct;
+        parts[1].out.gate               = gate;
+        parts[1].out.gate_column_stride = width;
+        parts[1].out.activation         = gguf::GateActivation::GeluTanh;
+        ops::detail::gguf_vector_project(parts, t, stream);
+    }
+
+    // The same middles from BF16 inputs x [H][T]. The integer matrix kernel takes whole 128-row
+    // tiles: the [gate; up] parent at once (2 x 2112 rows), or gate and up each into its rows of
+    // the plane, then GeGLU over the FP32 rows.
+    void geglu(const Tensor& x, const std::vector<Weight>& gate_up, Tensor& middle) {
+        const int width = int(middle.ne[0]), t = int(middle.ne[1]);
+        auto* plane     = static_cast<float*>(
+            workspace->alloc_bytes(std::size_t(t) * 2 * width * sizeof(float)).data);
+        std::vector<ops::detail::GgufProduct> parts(gate_up.size());
+        for (std::size_t i = 0, row = 0; i < parts.size(); row += gate_up[i].n, ++i) {
+            parts[i].weight   = &gate_up[i];
+            parts[i].f32      = plane;
+            parts[i].f32_rows = 2 * width;
+            parts[i].row      = std::int32_t(row);
+        }
+        ops::detail::gguf_project(x, parts, *workspace, stream);
+        kernels::geglu_rows(plane, t, width, static_cast<__nv_bfloat16*>(middle.data), stream);
+    }
+
     static constexpr std::size_t kStagingRegions = 8;
 
     // Tokens, positions, and when given sequences, key positions, a chunk's media unit per row and
@@ -1776,6 +1839,34 @@ struct Executor::Impl {
                               hidden, ids != nullptr ? ids : static_cast<const std::int32_t*>(d_tokens.p),
                               tokens, h, hidden, stream);
         kernels::scale(h, std::int64_t(tokens) * hidden, std::sqrt(float(hidden)), stream);
+    }
+
+    // The weight read-ahead of narrow decode calls, with device experts on one device.
+    // Gemma 4 26B-A4B (QAT Q4_0), one request without drafts: 448.9 -> 468.7 tok/s on an RTX 5090
+    // and 276.3 -> 303.8 on an RTX 4090; an RTX 3090's L2 cache admits no launch
+    // (ops::weight_read_ahead_budget). The output projection and the next block's QKV rows alone
+    // gave 463.4 on the RTX 5090.
+    void plan_ahead() {
+        if (model.expert_residency() != ExpertResidency::Device || model.expert_parallel()) {
+            return;
+        }
+        ahead = std::make_unique<models::WeightReadAhead>();
+        if (!ahead->active()) { ahead.reset(); }
+    }
+
+    // Block li's launch, at its start: the weights its kernels come to after the QKV product,
+    // in their order, then the next block's QKV rows.
+    void read_weights_ahead(std::size_t li) {
+        const LayerPlan& p = layers[li];
+        models::WeightSpans spans;
+        spans.add(p.output);
+        for (const Weight& w : p.gate_up) { spans.add(w); }
+        spans.add(p.down);
+        if (p.moe) { spans.add(p.router, std::int64_t(config.num_experts) * hidden * 4); }
+        if (li + 1 < layers.size()) {
+            for (const Weight& w : layers[li + 1].qkv) { spans.add(w); }
+        }
+        ahead->launch(spans, stream);
     }
 
     void plan_guess() {
@@ -1880,22 +1971,9 @@ struct Executor::Impl {
         // run their experts or missing experts are copied in (experts()).
         const auto mlp = [&] {
             if (q8) {
-                gguf::vector_swiglu(ops::detail::gguf_type(p.gate_up.qtype), p.gate_up.qdata,
-                                    row_bytes(p.gate_up), width, hidden, mlp_q.base, t,
-                                    static_cast<__nv_bfloat16*>(middle.data), width, stream,
-                                    gguf::GateActivation::GeluTanh);
+                geglu_q8(mlp_q, p.gate_up, t, middle);
             } else {
-                // The integer matrix kernel takes whole 128-row tiles: the [gate; up] parent at
-                // once (2 x 2112 rows), then GeGLU over its FP32 rows.
-                auto* plane = static_cast<float*>(
-                    workspace->alloc_bytes(std::size_t(t) * 2 * width * 4).data);
-                ops::detail::GgufProduct product;
-                product.weight   = &p.gate_up;
-                product.f32      = plane;
-                product.f32_rows = 2 * width;
-                ops::detail::gguf_project(mlp_in, {&product, 1}, *workspace, stream);
-                kernels::geglu_rows(plane, t, width, static_cast<__nv_bfloat16*>(middle.data),
-                                    stream);
+                geglu(mlp_in, p.gate_up, middle);
             }
             project(middle, p.down, dense);
         };
@@ -2908,9 +2986,11 @@ struct Executor::Impl {
         // One row guesses each MoE block's experts from the block before (guess()).
         const bool guess_call = guess_budget > 0 && b == 1;
         bool guessed          = false;
+        const bool ahead_call = ahead != nullptr && b <= ahead->columns();
         for (std::size_t li = 0; li < layers.size(); ++li) {
             const LayerPlan& p = layers[li];
             auto layer_scope   = workspace->scope();
+            if (ahead_call) { read_weights_ahead(li); }
             Tensor qkv = workspace->alloc(DType::BF16, {p.qkv_rows, b});
             if (q8) {
                 project_qkv_q8(xq, p, b, qkv);
@@ -3011,6 +3091,7 @@ struct Executor::Impl {
             }
             spine_tap(li, h, 0, b, 0);
         }
+        if (ahead_call) { ahead->join(stream); }
         if (guessed) {
             // The last read-ahead joins the main stream (a captured graph ends joined).
             CUDA_CHECK(cudaEventRecord(guess_done, guess_stream));
@@ -3395,10 +3476,7 @@ struct Executor::Impl {
         residual.mlp_q    = mlp_q.rows;
         kernels::attn_residual(residual, stream);
         Tensor middle = workspace->alloc(DType::BF16, {draft_width, n});
-        gguf::vector_swiglu(ops::detail::gguf_type(d.gate_up.qtype), d.gate_up.qdata,
-                            row_bytes(d.gate_up), draft_width, a, mlp_q.base, n,
-                            static_cast<__nv_bfloat16*>(middle.data), draft_width, stream,
-                            gguf::GateActivation::GeluTanh);
+        geglu_q8(mlp_q, d.gate_up, n, middle);
         Tensor dense = workspace->alloc(DType::BF16, {a, n});
         project(middle, d.down, dense);
         kernels::FfnCombineArgs combine;
@@ -3566,22 +3644,38 @@ struct Executor::Impl {
                 {v.scales + sequence * v.scale_seq, std::size_t(v.scale_row), std::size_t(v.scale_head)}};
     }
 
-    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
+    // The blocks an image at `position` starts with.
+    [[nodiscard]] std::uint32_t image_blocks(std::uint32_t position) const noexcept {
+        return options.image_blocks ? whole_image_blocks(position) : 0;
+    }
+
+    // The full-attention rows of `tokens` positions.
+    [[nodiscard]] std::uint64_t full_bytes(std::uint32_t tokens) const {
         std::uint64_t bytes = 0;
         for (const LayerPlan& p : layers) {
-            if (p.full) {
-                for (const FullRows& r : full_rows(p, 0)) { bytes += std::uint64_t(p.kv_heads) * position * r.row; }
-            } else {
-                for (const auto& ring : ring_buffers(p, 0)) { bytes += ring.second; }
+            if (!p.full) { continue; }
+            for (const FullRows& r : full_rows(p, 0)) {
+                bytes += std::uint64_t(p.kv_heads) * tokens * r.row;
             }
+        }
+        return bytes;
+    }
+
+    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
+        std::uint64_t bytes = full_bytes(position);
+        for (const LayerPlan& p : layers) {
+            if (p.full) { continue; }
+            for (const auto& ring : ring_buffers(p, 0)) { bytes += ring.second; }
         }
         return bytes + (spine ? spine->image_bytes(position) : 0);
     }
 
-    // Copies a sequence's image between the device and the host pages: the rings (from or to its
-    // checkpoint with `checkpoint`) and the full-attention rows below `position`.
+    // Copies a sequence's image between the device and the host pages from page `first_page` on:
+    // its blocks, then the rings (from or to its checkpoint with `checkpoint`) and the
+    // full-attention rows past them below `position`.
     void copy_image(std::uint32_t sequence, std::uint32_t position, std::span<std::byte* const> pages,
-                    std::size_t page_bytes, bool save, bool checkpoint) {
+                    std::size_t page_bytes, bool save, bool checkpoint,
+                    std::size_t first_page = 0) {
         if (page_bytes == 0 || pages.size() < (image_bytes(position) + page_bytes - 1) / page_bytes) {
             throw std::invalid_argument("gemma4 image: pages do not hold the image");
         }
@@ -3590,7 +3684,9 @@ struct Executor::Impl {
             while (bytes > 0) {
                 const std::size_t in_page = std::min(bytes, page_bytes - at % page_bytes);
                 std::byte* host           = pages[at / page_bytes] + at % page_bytes;
-                if (save) {
+                if (at / page_bytes < first_page) {
+                    // held already
+                } else if (save) {
                     CUDA_CHECK(cudaMemcpyAsync(host, device, in_page, cudaMemcpyDeviceToHost, stream));
                 } else {
                     CUDA_CHECK(cudaMemcpyAsync(device, host, in_page, cudaMemcpyHostToDevice, stream));
@@ -3600,11 +3696,22 @@ struct Executor::Impl {
                 at += in_page;
             }
         };
+        const auto full = [&](const LayerPlan& p, std::size_t begin, std::size_t end) {
+            for (const FullRows& r : full_rows(p, sequence)) {
+                for (int h = 0; h < p.kv_heads; ++h) {
+                    copy(r.base + h * r.head + begin * r.row, (end - begin) * r.row);
+                }
+            }
+        };
+        const std::size_t whole = std::size_t(image_blocks(position)) * kImageBlockTokens;
+        for (std::size_t begin = 0; begin < whole; begin += kImageBlockTokens) {
+            for (const LayerPlan& p : layers) {
+                if (p.full) { full(p, begin, begin + kImageBlockTokens); }
+            }
+        }
         for (const LayerPlan& p : layers) {
             if (p.full) {
-                for (const FullRows& r : full_rows(p, sequence)) {
-                    for (int h = 0; h < p.kv_heads; ++h) { copy(r.base + h * r.head, std::size_t(position) * r.row); }
-                }
+                full(p, whole, position);
                 continue;
             }
             const auto rings = ring_buffers(p, sequence);
@@ -3619,9 +3726,10 @@ struct Executor::Impl {
     }
 
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes) {
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page) {
         const std::uint32_t position = at != nullptr ? at->position : positions.at(sequence);
-        copy_image(sequence, position, pages, page_bytes, true, at != nullptr);
+        copy_image(sequence, position, pages, page_bytes, true, at != nullptr, first_page);
         return {position};
     }
 
@@ -3633,6 +3741,7 @@ struct Executor::Impl {
         back(sequence, image.position, false);
         copy_image(sequence, image.position, pages, page_bytes, false, false);
         positions.at(sequence)  = image.position;
+        image_floors.loaded(sequence);
         ring_floor.at(sequence) = image.position;
         hold_base.at(sequence)  = kNoHold;
         if (drafting()) { anchored[sequence] = 0; }
@@ -3646,6 +3755,7 @@ struct Executor::Impl {
     void restore(std::uint32_t sequence, const SequenceSnapshot& from) {
         copy_rings(sequence, false);
         positions[sequence]  = from.position;
+        image_floors.lower(sequence, from.position);
         ring_floor[sequence] = from.position;
         hold_base[sequence]  = kNoHold;
         if (drafting()) { anchored[sequence] = 0; }
@@ -3669,6 +3779,7 @@ struct Executor::Impl {
             }
         }
         positions[sequence] = at - tokens;
+        image_floors.lower(sequence, at - tokens);
         hold_base[sequence] = kNoHold;
         if (drafting()) { anchored[sequence] = 0; }
         return true;
@@ -3721,8 +3832,17 @@ std::uint64_t Executor::image_bytes(std::uint32_t position) const {
 }
 
 SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                                   std::span<std::byte* const> pages, std::size_t page_bytes) {
-    return impl_->save_image(sequence, at, pages, page_bytes);
+                                   std::span<std::byte* const> pages, std::size_t page_bytes,
+                                   std::size_t first_page) {
+    return impl_->save_image(sequence, at, pages, page_bytes, first_page);
+}
+
+std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
+    return impl_->full_bytes(impl_->image_blocks(position) * kImageBlockTokens);
+}
+
+std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
+    return impl_->image_floors.take(sequence);
 }
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
@@ -3745,6 +3865,7 @@ void Executor::release_hold(std::uint32_t sequence) { impl_->release_hold(sequen
 
 void Executor::reset(std::uint32_t sequence) {
     impl_->positions.at(sequence)  = 0;
+    impl_->image_floors.lower(sequence, 0);
     impl_->ring_floor.at(sequence) = 0;
     impl_->hold_base.at(sequence)  = Impl::kNoHold;
     if (impl_->drafting()) { impl_->anchored.at(sequence) = 0; }

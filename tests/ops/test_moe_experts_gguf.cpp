@@ -94,6 +94,18 @@ float exact_nvfp4(const std::uint8_t* block, int element) {
     return float(multiplier * values[code & 7U] * (code & 8U ? -1 : 1));
 }
 
+// The tensor-core form's bounds against the FP64 oracle of the routed experts: its only casts
+// are the middles' BF16 store (2^-9 relative at most) and FP32 sums.
+constexpr double kTensorCoreRms = 4e-3, kTensorCoreMax = 2e-2;
+
+bool bf16_tensor_cores() {
+    int device = 0, major = 0;
+    return cudaGetDevice(&device) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
+               cudaSuccess &&
+           major >= 8;
+}
+
 void check(cudaError_t status, const char* what) {
     if (status != cudaSuccess) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(status));
@@ -353,7 +365,8 @@ int run_case(const Case& c, std::uint32_t seed) {
         Tensor t_m(d_m.p, DType::BF16, {kHidden, tokens}),
             t_ids(d_ids.p, DType::I32, {kTopK, tokens}), t_w(d_w.p, DType::FP32, {kTopK, tokens}),
             t_s(d_s.p, DType::FP32, {tokens}), t_y(d_y.p, DType::FP32, {kHidden, tokens});
-        WorkspaceArena workspace(ops::moe_experts_gguf_workspace_bytes(tokens, c.scaled));
+        WorkspaceArena workspace(
+            ops::moe_experts_gguf_workspace_bytes(kHidden, kExperts, tokens, c.scaled));
         ops::moe_experts_gguf(t_m, t_ids, t_w, &t_s, banks, workspace, t_y, nullptr);
         check(cudaDeviceSynchronize(), "moe_experts_gguf");
         std::vector<float> got(std::size_t(kHidden) * tokens);
@@ -392,6 +405,7 @@ int run_case(const Case& c, std::uint32_t seed) {
         }
         // The FP64 oracle of every output, and a y's relative L2 and gross error against it.
         std::vector<double> oracle(std::size_t(kHidden) * tokens, 0.0);
+        std::vector<double> routed_oracle(oracle.size(), 0.0); // without the shared expert
         for (int t = 0; t < tokens; ++t) {
             std::vector<float> x(kHidden);
             for (int i = 0; i < kHidden; ++i) {
@@ -409,6 +423,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 }
                 for (int r = 0; r < kHidden; ++r) { want[r] += weights[t * kTopK + j] * o[r]; }
             }
+            std::copy(want, want + kHidden, routed_oracle.begin() + std::ptrdiff_t(t) * kHidden);
             const auto s = expert_output(sgate.rows_of(0), sup.rows_of(0), sdown.rows_of(0), x);
             for (int r = 0; r < kHidden; ++r) { want[r] += shared[t] * s[r]; }
         }
@@ -430,6 +445,71 @@ int run_case(const Case& c, std::uint32_t seed) {
                       << " rms=" << rms << " max=" << max << '\n';
             return ok ? 0 : 1;
         };
+        if (c.gate == QType::GGUF_NVFP4 && c.up == QType::GGUF_NVFP4 &&
+            c.down == QType::GGUF_NVFP4 && tokens <= 8 && bf16_tensor_cores()) {
+            // The tensor-core form: BF16 tensor-core products of the stored weights with the BF16
+            // inputs and middles, no q8_1 activation. The routed sum differs from the FP64 oracle
+            // by the BF16 middle store, the FP32 sums and the per-pair FP32 rounding only.
+            ops::GgufMoeWeights tc = banks;
+            tc.tensor_core         = true;
+            tc.gate.aligned16      = true;
+            tc.up.aligned16        = true;
+            tc.down.aligned16      = true;
+            const auto run_tc = [&](const Tensor* gate) {
+                ops::moe_experts_gguf(t_m, t_ids, t_w, gate, tc, workspace, t_y, nullptr);
+                check(cudaDeviceSynchronize(), "the tensor-core form");
+                std::vector<float> out(got.size());
+                d_y.copy_to_host(out.data(), out.size() * 4);
+                return out;
+            };
+            const std::vector<float> routed = run_tc(nullptr), repeat = run_tc(nullptr),
+                                     whole = run_tc(&t_s);
+            double num = 0, den = 0, worst = 0, scale = 0;
+            for (std::size_t i = 0; i < routed.size(); ++i) {
+                const double d = double(routed[i]) - routed_oracle[i];
+                num += d * d;
+                den += routed_oracle[i] * routed_oracle[i];
+                worst = std::max(worst, std::abs(d));
+                scale = std::max(scale, std::abs(routed_oracle[i]));
+            }
+            const double rms = std::sqrt(num / std::max(den, 1e-30)),
+                         max = worst / std::max(scale, 1e-30);
+            const bool same = std::memcmp(routed.data(), repeat.data(), routed.size() * 4) == 0;
+            const bool ok   = std::isfinite(rms) && rms < kTensorCoreRms && max < kTensorCoreMax && same;
+            std::cout << (ok ? "OK   " : "FAIL ") << c.name << " T=" << tokens
+                      << ", tensor cores, routed experts rms=" << rms << " max=" << max
+                      << (same ? "" : ", a repeat differs") << '\n';
+            failures += ok ? 0 : 1;
+            failures += against_oracle(whole, ", tensor cores,");
+            {
+                // Beside a caller's read-ahead the form reads its rows another way (the banks of
+                // hidden 2048): the same bytes, the shared expert on the side stream.
+                ops::GgufMoeSide side;
+                check(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking), "side stream");
+                check(cudaEventCreateWithFlags(&side.fork, cudaEventDisableTiming), "fork event");
+                check(cudaEventCreateWithFlags(&side.join, cudaEventDisableTiming), "join event");
+                side.read_ahead = true;
+                {
+                    auto scope       = workspace.scope();
+                    const auto state = ops::moe_experts_gguf_decode_begin(t_m, t_ids, &t_s, tc,
+                                                                          workspace, nullptr, &side);
+                    ops::moe_experts_gguf_decode_finish(state, t_ids, nullptr, t_w, tc, nullptr,
+                                                        nullptr, nullptr, nullptr, t_y, nullptr);
+                }
+                check(cudaDeviceSynchronize(), "the tensor-core form beside a read-ahead");
+                std::vector<float> beside(got.size());
+                d_y.copy_to_host(beside.data(), beside.size() * 4);
+                const bool equal = std::memcmp(beside.data(), whole.data(), whole.size() * 4) == 0;
+                std::cout << (equal ? "OK   " : "FAIL ") << c.name << " T=" << tokens
+                          << ", tensor cores beside a read-ahead: "
+                          << (equal ? "the same bytes" : "differs") << '\n';
+                failures += equal ? 0 : 1;
+                check(cudaEventDestroy(side.fork), "fork event");
+                check(cudaEventDestroy(side.join), "join event");
+                check(cudaStreamDestroy(side.stream), "side stream");
+            }
+            d_y.copy_from_host(got.data(), got.size() * 4);
+        }
         {
             // Expert parallelism: parts over range tables, the shared expert in the first, or in
             // a later one, combine to the whole call's y bit for bit.
@@ -443,7 +523,8 @@ int run_case(const Case& c, std::uint32_t seed) {
                 std::vector<DeviceBuffer> tables, fixed;
                 std::vector<Tensor> parts;
                 WorkspaceArena part_workspace(
-                    ops::moe_experts_gguf_part_workspace_bytes(tokens, c.scaled));
+                    ops::moe_experts_gguf_part_workspace_bytes(kHidden, kExperts, tokens,
+                                                               c.scaled));
                 for (std::size_t p = 0; p < n; ++p) {
                     const int begin = ends[p], end = ends[p + 1];
                     tables.push_back(gate.range_table(begin, end));
@@ -507,7 +588,8 @@ int run_case(const Case& c, std::uint32_t seed) {
                 std::vector<DeviceBuffer> buffers, fixed;
                 std::vector<Tensor> parts;
                 WorkspaceArena part_workspace(
-                    ops::moe_experts_gguf_part_workspace_bytes(tokens, c.scaled));
+                    ops::moe_experts_gguf_part_workspace_bytes(kHidden, kExperts, tokens,
+                                                               c.scaled));
                 const auto table_of = [&](const DeviceBuffer& run) {
                     DeviceBuffer table(sizeof(void*));
                     table.copy_from_host(&run.p, sizeof(void*));
@@ -679,7 +761,8 @@ int run_case(const Case& c, std::uint32_t seed) {
                     if (second[p] < 0) { continue; }
                     const auto* x = reinterpret_cast<const std::uint16_t*>(m.data()) +
                                     (p / kTopK) * std::size_t(kHidden);
-                    const auto y = cpu_expert(gate, up, down, second[p], x);
+                    const auto y = cpu_expert(gate, up, down, second[p], x,
+                                              c.scaled ? scales.data() + 3 * second[p] : nullptr);
                     products.insert(products.end(), y.begin(), y.end());
                     pairs.push_back(std::int32_t(p));
                 }
@@ -875,7 +958,8 @@ int wide_call(const char* name, QType gate_up, QType down_format, std::uint32_t 
     d_ids.copy_from_host(ids.data(), ids.size() * 4);
     d_w.copy_from_host(weights.data(), weights.size() * 4);
     d_s.copy_from_host(shared.data(), shared.size() * 4);
-    WorkspaceArena workspace(ops::moe_experts_gguf_workspace_bytes(kTokens, false));
+    WorkspaceArena workspace(
+        ops::moe_experts_gguf_workspace_bytes(kHidden, kExperts, kTokens, false));
     const auto run = [&](int first, int tokens, void* y) {
         const auto at = [&](const DeviceBuffer& b, std::size_t per_token, std::size_t bytes) {
             return static_cast<std::uint8_t*>(b.p) + std::size_t(first) * per_token * bytes;

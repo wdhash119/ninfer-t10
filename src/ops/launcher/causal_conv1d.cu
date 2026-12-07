@@ -105,10 +105,13 @@ void causal_conv1d_smallt_launch(const Tensor& x, const Tensor& weight, const Te
 
     const CausalConvContiguousOutput<__nv_bfloat16> out_map{static_cast<__nv_bfloat16*>(out.data),
                                                             C};
-    causal_conv1d_smallt_kernel<<<grid, block, 0, stream>>>(
+    ninfer::pdl::launch_arch(
+        dim3(static_cast<unsigned>(grid)), block, 0, stream,
+        causal_conv1d_smallt_kernel<CausalConvContiguousOutput<__nv_bfloat16>>,
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.data),
         static_cast<const __nv_bfloat16*>(conv_state_in.data),
-        static_cast<__nv_bfloat16*>(conv_state_out.data), out_map, C, T);
+        static_cast<__nv_bfloat16*>(conv_state_out.data), out_map, C, T, CausalConvGating{},
+        static_cast<const std::int32_t*>(nullptr), std::int64_t{0});
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -169,11 +172,42 @@ void causal_conv1d_smallt_split_launch(const Tensor& x, const Tensor& weight,
     with_split_output(
         static_cast<__nv_bfloat16*>(out0.data), static_cast<__nv_bfloat16*>(out1.data),
         static_cast<__nv_bfloat16*>(out2.data), geometry, 1, [&](auto out_map) {
-            causal_conv1d_smallt_kernel<<<grid, block, 0, stream>>>(
+            ninfer::pdl::launch_arch(dim3(static_cast<unsigned>(grid)), block, 0, stream,
+                                     causal_conv1d_smallt_kernel<decltype(out_map)>,
+                                     static_cast<const __nv_bfloat16*>(x.data),
+                                     static_cast<const __nv_bfloat16*>(weight.data),
+                                     static_cast<const __nv_bfloat16*>(conv_state_in.data),
+                                     static_cast<__nv_bfloat16*>(conv_state_out.data), out_map, C,
+                                     T, gates, static_cast<const std::int32_t*>(nullptr),
+                                     std::int64_t{0});
+        });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void causal_conv1d_smallt_split_slots_launch(const Tensor& x, const Tensor& weight,
+                                             Tensor& conv_states, const Tensor& slots, Tensor& out0,
+                                             Tensor& out1, Tensor& out2,
+                                             CausalConvSplitGeometry geometry, cudaStream_t stream,
+                                             const CausalConvGating* gating) {
+    const std::int32_t C = x.ne[0];
+    const std::int32_t B = x.ne[1];
+    require_split_cover(geometry, C);
+    const dim3 block(kCausalConvChannelTile, 1);
+    const CausalConvGating gates = gating != nullptr ? *gating : CausalConvGating{};
+    const int grid = grid_for(C, kCausalConvChannelTile, "small-T") + (gates.n > 0 ? 1 : 0);
+    const std::int64_t slot_stride = static_cast<std::int64_t>(conv_states.nb[2]) /
+                                     static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+    auto* states = static_cast<__nv_bfloat16*>(conv_states.data);
+    with_split_output(
+        static_cast<__nv_bfloat16*>(out0.data), static_cast<__nv_bfloat16*>(out1.data),
+        static_cast<__nv_bfloat16*>(out2.data), geometry, 1, [&](auto out_map) {
+            ninfer::pdl::launch_arch(
+                dim3(static_cast<unsigned>(grid), static_cast<unsigned>(B)), block, 0, stream,
+                causal_conv1d_smallt_kernel<decltype(out_map), true>,
                 static_cast<const __nv_bfloat16*>(x.data),
                 static_cast<const __nv_bfloat16*>(weight.data),
-                static_cast<const __nv_bfloat16*>(conv_state_in.data),
-                static_cast<__nv_bfloat16*>(conv_state_out.data), out_map, C, T, gates);
+                static_cast<const __nv_bfloat16*>(states), states, out_map, C, 1, gates,
+                static_cast<const std::int32_t*>(slots.data), slot_stride);
         });
     CUDA_CHECK(cudaGetLastError());
 }

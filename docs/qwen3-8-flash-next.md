@@ -408,7 +408,11 @@ that reads them in place, not by the copy engine: a decode or verification call'
 admissions, while a replayed layer waits for them; prompt chunks keep the copy engine. The service
 only lists such a call's copies: after the call's cached experts a kernel waits on the device until
 the list is published, then copies it, and the call's second stage follows, so the service submits
-no device work there.
+no device work there. On a card that reads weights ahead
+([weight read-ahead](#weight-read-ahead)) a call of one token copies its misses with that kernel
+on every driver, because the lanes are a branch beside the graph's wait: device work the service
+submitted there never finished. Latent experts read nothing ahead there and keep the copy engine
+([Edge0](edge0.md#run)).
 
 ### The CPU share
 
@@ -803,12 +807,16 @@ there as it passes, so the experts cross the bus once for both sides
 on any sequence, also when they arrive together, since a prompt that has not started prefilling
 looks for images again at its first step. An image is the paged KV and pooled keys
 of its positions, its recurrent state, and the MTP block's, about 114 MB plus 26 KiB a position in
-BF16 KV. The images live in 8 MiB pages of pinned memory that stay pinned for later images: the
+BF16 KV; a conversation's images keep the pages of its earlier tokens once
+([Shared pages](serving.md#shared-pages)).
+The images live in 8 MiB pages of pinned memory that stay pinned for later images: the
 pages of two images of a whole context (within a quarter of the budget) are pinned at startup.
 Once the Engine has had nothing to run for 50 ms, it pins more pages in 64 MiB chunks until the
-whole budget is pinned; a request that arrives meanwhile waits for the chunk in progress (about
-32 ms, [measured](#media-conversations-on-one-rtx-4090)), and the store pins pages itself only when
-the free ones fall short. Pinning while a request waits is slow where the
+whole budget is pinned (on Windows and WSL2, while shared GPU memory keeps 1 GiB for later pins;
+the budget shrinks to the pages that pinned, [Windows](build-windows.md#build)); a request that
+arrives meanwhile waits for the chunk in progress (about 32 ms,
+[measured](#media-conversations-on-one-rtx-4090)), and the store pins pages itself only when the
+free ones fall short. Pinning while a request waits is slow where the
 experts and the page cache fill the host's memory: on an RTX 4090 host with IQ3_S host experts,
 pinning the two images of a 32K-token prompt held a short prompt after it for 2.3 s, and faulting
 in pageable memory for them 1.8 s; into the pages pinned at startup they copy in 15 ms, and the
@@ -1516,6 +1524,33 @@ calls: the CPU pool's calling thread could return before the last job's thread s
 read the previous phase's stamp. With the stamp in place before the pool returns, the same 45 pairs
 decoded 0.985-1.128 times as fast, 1.031 on the geometric mean; per format 0.990 (rk4v4, all five
 pairs slower by 0.2-1.5%) to 1.068 (k8v4). Every answer had the same tokens.
+
+### Weight read-ahead
+
+A decode call reads each layer's weights into the card's L2 cache ahead of the kernels that take
+them, as [Qwen4-35B-A3B](qwen4-35b-a3b.md#weight-read-ahead) does on a card whose L2 cache holds
+16 MiB or more; with host or disk experts, in calls of one token. The GSQ-RCO Coder IQ1_M release
+with the IQ4_NL table on one RTX 5090 at 600 W (driver 595.91.07, Ryzen 7 7700; CUDA 13.4, the
+build for `75;80;86;89;120a`, 2026-12-07), the build before and this one in turn, a two-turn
+coding chat of 256 greedy tokens a turn, tok/s of the first and the second turn:
+
+| Experts | Drafts | Before | Now |
+|---|---|---:|---:|
+| host | none | 164.7 / 165.3 | 178.4 / 178.1 |
+| host | automatic MTP | 294.2 / 276.2 | 294.4 / 276.3 |
+| disk | none | 98.3 / 129.2 | 106.5 / 140.6 |
+
+Every answer had the tokens of the build before. With 16 slots, host experts, INT8 KV and no
+drafts, 1, 2, 4 and 8 requests ran at 138.1, 201.3, 268.9 and 333.3 tok/s before and at 144.7,
+198.8, 272.7 and 358.2 now; over six passes of 1,024 tokens two requests averaged 200.2 and 203.1.
+After a 6,500-token prompt the two turns (192 tokens each, with logprobs) decoded at 155.6 / 157.5
+before and 169.5 / 170.4 now, with the same tokens and logprobs. `ninfer-perplexity` on the first
+40 KB of `wikitext/00.txt` (9,234 tokens, INT8 KV) gives 4.217452 with host experts and with disk
+experts, the value before.
+
+A call of several tokens keeps the copy engine for its misses and reads nothing ahead: with the
+lanes in every call up to eight tokens, MTP rounds ran at 292.5 / 274.9 tok/s against 294.4 / 276.2
+before, and with the copy kernel in calls of two tokens two requests averaged 197.4 against 203.1.
 
 ### MTP
 
