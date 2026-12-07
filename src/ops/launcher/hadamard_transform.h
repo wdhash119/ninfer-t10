@@ -31,7 +31,10 @@ void gated_rmsnorm_hadamard_d128_launch(const Tensor& x, const Tensor& weight, c
                                         std::int32_t heads_per_column, Tensor& out,
                                         cudaStream_t stream, void* vector_input, bool transposed);
 void sigmoid_mul_hadamard_launch(const Tensor& gate, const Tensor& x, const Tensor& signs,
-                                 Tensor& out, cudaStream_t stream);
+                                 Tensor& out, cudaStream_t stream, void* vector_input,
+                                 bool transposed);
+void embedding_rotated_ternary_launch(const Tensor& ids, const Weight& table, const Tensor& signs,
+                                      Tensor& out, cudaStream_t stream);
 void embedding_rotated_ptq1_launch(const Tensor& ids, const Weight& table, const Tensor& signs,
                                    Tensor& out, cudaStream_t stream);
 

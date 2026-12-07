@@ -69,7 +69,7 @@ void linear_swiglu_add(const Tensor& x, const Weight& gate, const Weight* up, co
             detail::gguf_swiglu(x, gate, up, activation, workspace, stream,
                                 gguf::GateActivation::Silu, nullptr, gp);
         }
-        detail::gguf_linear_add(activation, down, residual, workspace, stream, dp);
+        detail::gguf_linear_add(activation, down, residual, workspace, stream, nullptr, dp);
         return;
     }
     void* encoded = workspace.alloc_bytes(gguf::lt_activation_bytes(rows, t, form)).data;
