@@ -407,8 +407,8 @@ The table lists executable defaults. The examples above select INT8 KV and MTP3.
 | `--draft-confidence C` | DSpark only: verify a round's drafts up to the first its confidence head scores below `C` (`0..1`); `0` verifies every draft | `0.5` |
 | `--lm-head-draft` | require the optimized proposal head | used when the artifact stores it, except by Qwen3.8-Flash-Next's DFlash2 drafts, which take the whole head unless this flag asks for it ([Qwen4-35B-A3B](qwen4-35b-a3b.md#dflash2-drafting)) |
 | `--full-draft-head` | draft through the full output head even when the artifact stores a proposal head | off |
-| `--mtp-attention-window auto\|N` | MTP only: the draft head attends to the first 64 keys and the newest `N` before its query, verification keeps full attention; `0` reads the whole history (see [serving](serving.md#mtp-attention-window)) | `auto` (Qwen3.5-core models: 4096 from position 32768) |
-| `--lookup-ngram N` | context-lookup drafting alongside `--spec` (Flint, DeepSeek-V4.1 and Inkling 2 without it; DeepSeek-V4.1 refuses it beside `--spec dspark`): the last `N` tokens are matched against the sequence so far and what followed is proposed (up to `--lookup-draft-tokens`), from the occurrence the sequence was already copying while it still matches, else from the newest; exact, since verification rejects a wrong guess | `0` (off); without `--spec` `8` for Flint at `--max-concurrency 1` and beside Qwen4-35B-A3B's automatic MTP at `--max-concurrency 1` on one device |
+| `--mtp-attention-window auto\|N` | MTP only: the draft head attends to the first 64 keys and the newest `N` before its query, verification keeps full attention; `0` reads the whole history (see [serving](serving.md#mtp-attention-window)) | `auto` (Qwen3.5-core models: 4096 from position 32768); refused with `--kvmem` |
+| `--lookup-ngram N` | context-lookup drafting alongside `--spec` (Flint, DeepSeek-V4.1 and Inkling 2 without it; DeepSeek-V4.1 refuses it beside `--spec dspark`): the last `N` tokens are matched against the sequence so far and what followed is proposed (up to `--lookup-draft-tokens`), from the occurrence the sequence was already copying while it still matches, else from the newest; exact, since verification rejects a wrong guess; off with `--kvmem`, which drafts copies with `--ngram-draft-tokens` and `--ngram-min-match` | `0` (off); without `--spec` `8` for Flint at `--max-concurrency 1` and beside Qwen4-35B-A3B's automatic MTP at `--max-concurrency 1` on one device |
 | `--lookup-draft-tokens N` | the drafts a context lookup proposes a round, apart from the drafter's `--draft-tokens`: `1..15` on Qwen3.8-Flash-Next's family, `1..7` on Gemma 4, Inkling 2, Flint, DeepSeek-V4.1 and Hy4-Flash; a round verifies the wider of the two. Needs `--lookup-ngram`; Qwen3.5-core models refuse it (their lookup stays within the drafter's round, and `--ngram-draft-tokens` copies past it) | `7`; `3` on Inkling 2, DeepSeek-V4.1 and Hy4-Flash |
 | `--ngram-draft-tokens N` | copy drafting alongside `--spec`: up to `N` tokens (1..63; with DFlash, DFlash2 or DSpine at least `--draft-tokens`) copied from earlier prompt, tool-result or output text that the last `--ngram-min-match` tokens match, verified by the target; `0` disables it; see [Ngram copy proposals](ngram.md) | `15` with `--spec`, else `0` |
 | `--ngram-min-match N` | shortest match a copy is drawn from, `4..64` | `12` |
@@ -421,10 +421,13 @@ The table lists executable defaults. The examples above select INT8 KV and MTP3.
 | `--mtp-experts-q4` | Qwen3.6-35B-A3B: store the MTP layer's routed experts in the text layers' formats | off |
 | `--gdn-state-fp16` | keep the GDN recurrent state in FP16 | FP32 |
 | `--mlp-a8-decode` | integer-activation MLP gate_up at decode and verify widths | off |
+| `--nvfp4-w4a16` | use BF16 activations for the registered NVFP4 projections instead of native W4A4 | off |
+| `--nvfp4-w4a8-int` | admit G32 INT8 activations for the registered NVFP4 projections; independent of KV storage; W4A16 wins if both flags are set | off |
 | `--no-prefill-a8` | return full prefill tiles to their A16 routes, which is how the integer routes are measured on a whole request | integer routes |
 | `--vision` | enable image/video input and load Vision GPU allocations | off |
 | `--vision-residency resident\|overlay\|cpu` | `overlay` keeps the Vision tower host-pinned and borrows device memory per image from the evictable text weight tail (no resident Vision cost; needs CUDA VMM); for Gemma 4 the tower's blocks stay pinned and stream through a two-block device window. `--vision-offload on\|off` is accepted as an alias for `overlay\|resident`. `cpu` encodes on CPU threads from host FP32 weights, with no device Vision memory and `--vision-max-merged` capped at 256 unless given. Qwen3.8-Flash-Next and Qwen4 keep it resident or, with `overlay`, in pinned memory, each item's blocks streaming through a window that starts the first device's workspace, sized at startup for `--vision-max-merged`, and refuse `cpu` ([Qwen3.8-Flash-Next](qwen3-8-flash-next.md#sequences-kv-and-the-context-cache)); DeepSeek-V4.1 keeps it resident or, with `overlay`, streams its blocks from pinned memory through a two-block device window, and refuses `cpu` ([DeepSeek-V4.1](deepseek-v41.md#images)) | `resident` |
 | `--vision-cpu` | `--vision` with `--vision-residency cpu` | off |
+| `--cpu-vision-idle-seconds N` | Qwen3.5-family CPU Vision weights load on the first uncached image encode and unload N seconds after the last encoder releases them; 0 retains them until model unload. Text-only requests never load the tower | 300 |
 | `--vision-max-merged N` | merged-token budget of one media item; larger media downscales at preprocessing. Gemma 4: the most soft tokens an image or video frame may take, rounded down to its budgets 70, 140, 280, 560, 1120 (an image takes 280, 70 with `detail: low` and this bound with `detail: high`; a video frame 70). DeepSeek-V4.1: the most prompt positions an image's span takes, at most the release's 1024 (a quarter with `detail: low`) | 16384 |
 | `--no-cuda-graph` | disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve | graphs on, except host or disk experts under WDDM |
 | `--cuda-graph` | CUDA Graph decode also where it is off by default: Qwen3.5 MoE, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 with host or disk experts on Windows and under WSL2, where such graphs hung ([Windows](build-windows.md#build)) | see `--no-cuda-graph` |
@@ -843,6 +846,10 @@ from this one-request interface; the persistent Engine and server routes own cro
 optional Host backing.
 
 All weight, sequence, workspace, and graph allocations are released when the Engine is destroyed.
+
+With DFlash2 and KVMem, the effective recent span is at least the model's draft ring
+(usually2048 tokens). Larger settings keep their existing page rounding. The selected
+budget must hold sink plus that span; see [DFlash2 conditioning](dflash-conditioning.md).
 
 ## JSON and JSON Schema output
 
