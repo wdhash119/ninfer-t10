@@ -1,4 +1,5 @@
 #include "ninfer/ops/linear.h"
+#include "core/qtype.h"
 #include "ops/linear/common/route_table.h"
 #include "ops/common/device_route.h"
 #include <cuda_runtime.h>

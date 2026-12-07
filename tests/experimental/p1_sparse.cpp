@@ -1,7 +1,8 @@
 // Reuse the maintained represented-value codecs and guarded buffers, but select
 // original logical keys independently of the production compact page table.
 #include "ops/softmax_attention/causal_cache.cpp"
-#include "ops/softmax_attention/dense/causal_cache/launch.h"
+#include "ops/softmax_attention/dense/causal_cache/prompt_launch.h"
+#include "ops/softmax_attention/dense/causal_cache/route.h"
 #include "kvmem_test_options.h"
 
 int sparse_case(KvCacheStorage storage, const std::vector<int>& prefix, int offset,

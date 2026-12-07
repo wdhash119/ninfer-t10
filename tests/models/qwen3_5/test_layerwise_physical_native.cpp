@@ -349,8 +349,8 @@ public:
         }
         const std::array<std::uint32_t,1> accepted{test=="cancel"?0u:licensed};
         const std::array<std::uint8_t,1> terminal{1},cancel{std::uint8_t(test=="cancel")};
-        const std::array<std::optional<std::uint32_t>,1> splits{};
-        (void)program.resolve_pending_raw(lanes,accepted,terminal,cancel,splits,nullptr);
+        const std::array<std::optional<std::uint32_t>,1> splits{}, stops{};
+        (void)program.resolve_pending_raw(lanes,accepted,terminal,cancel,splits,stops,nullptr);
         immutable(base);
         if (test=="cancel") {
             check(!sequence.kv && !sequence.window.layerwise_request,"keep0 cancellation retained a native owner");

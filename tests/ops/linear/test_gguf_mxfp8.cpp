@@ -1,4 +1,7 @@
 #include "core/arena.h"
+#include "core/device_buffer.h"
+#include "core/pinned_memory.h"
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"

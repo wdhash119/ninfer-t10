@@ -106,4 +106,5 @@ int main() {
         return 1;
     }
     std::puts("DFlash conditioning policy passed");
+    return 0;
 }

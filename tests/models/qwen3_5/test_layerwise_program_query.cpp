@@ -1018,11 +1018,11 @@ public:
                 program.active_continuations[0]=0;program.continuation_slots[0].role=ContinuationSlotRole::Active;
                 const std::array<std::uint32_t,1> lanes{0};
                 const std::array<runtime::RoundBudget,1> budgets{runtime::RoundBudget{64}};
-                const std::array<std::optional<std::uint32_t>,1> splits{};
+                const std::array<std::optional<std::uint32_t>,1> splits{}, stops{};
                 const auto resolve=[&](std::uint32_t keep,bool terminal,bool cancelled) {
                     const std::array<std::uint32_t,1> accepted{keep};
                     const std::array<std::uint8_t,1> terminals{std::uint8_t(terminal)},cancels{std::uint8_t(cancelled)};
-                    (void)program.resolve_pending_raw(lanes,accepted,terminals,cancels,splits,nullptr);
+                    (void)program.resolve_pending_raw(lanes,accepted,terminals,cancels,splits,stops,nullptr);
                 };
                 std::uint32_t rounds=0,valid_total=0,maximum_licensed=0;
                 bool rejected_draft=false,clipped_boundary=false;

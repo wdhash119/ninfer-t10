@@ -397,11 +397,11 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         recorder.begin(i);
         const std::string_view arg(arguments[i]);
-        auto value = [&](const char* flag) -> std::string {
+        auto value = [&](const char* flag) -> const char* {
             if (i + 1 >= arguments.size()) {
                 throw std::invalid_argument(std::string(flag) + " requires value");
             }
-            return arguments[++i];
+            return arguments[++i].c_str();
         };
         if (memory.parse(std::string(arg), value)) { continue; }
         if (arg == "--kvmem-verify-transfers") {

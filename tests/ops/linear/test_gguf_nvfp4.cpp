@@ -2,6 +2,9 @@
 // table codecs and FP64 dot products. The CPU error calculation explicitly rounds each
 // half-precision candidate-error operation, while the actual GEMM accumulates in FP32.
 #include "core/arena.h"
+#include "core/device_buffer.h"
+#include "core/pinned_memory.h"
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"

@@ -3093,7 +3093,7 @@ int test_constrained_tool_output() {
     basic.constraints = ninfer::ToolConstraintMode::Basic;
     auto session =
         frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64},
-                                     {}, {}, basic);
+                                     {}, {}, {}, basic);
 
     const std::string generated =
         "Calling.  \n<tool_call>\n<function=TaskUpdate>\n<parameter=taskId>\n1\n"
@@ -3132,7 +3132,7 @@ int test_constrained_tool_output() {
     std::string compact = generated;
     const auto empty = compact.find("<parameter=enabled>\n\n");
     compact.erase(empty + std::string_view("<parameter=enabled>\n").size(), 1);
-    auto compact_session = frontend.make_output_session(prompt, {}, {}, {}, {}, basic);
+    auto compact_session = frontend.make_output_session(prompt, {}, {}, {}, {}, {}, basic);
     tokens = fixture_tokenizer().encode(compact);
     tokens.push_back(6);
     (void)compact_session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size() + 1U),
@@ -3146,7 +3146,7 @@ int test_constrained_tool_output() {
                       "compact empty parameter consumed the next argument or lost diagnostics");
     ninfer::ToolChoice none = basic;
     none.mode = ninfer::ToolChoiceMode::None;
-    auto no_tools = frontend.make_output_session(prompt, {}, {}, {}, {}, none);
+    auto no_tools = frontend.make_output_session(prompt, {}, {}, {}, {}, {}, none);
     const auto none_grammar = no_tools.grammar_state();
     failures += check(bool(none_grammar), "explicit basic none lost its prohibition grammar");
     failures += check(!no_tools.suppressed_tool_open(),
@@ -3177,7 +3177,7 @@ int test_constrained_tool_output() {
 
     none.constraints = ninfer::ToolConstraintMode::Automatic;
     auto free_none = frontend.make_output_session(
-        prompt, {}, ninfer::OutputOptions{.preserve_special_tokens = true}, {}, {}, none);
+        prompt, {}, ninfer::OutputOptions{.preserve_special_tokens = true}, {}, {}, {}, none);
     failures += check(!free_none.grammar_state(), "default none unexpectedly enabled tool grammar");
     const auto& open_tokenizer = fixture_tokenizer();
     const auto expected_open   = ninfer::models::qwen3_5::frontend::unique_exact_token(
@@ -3198,7 +3198,7 @@ int test_constrained_tool_output() {
                       "default none decoded calls or discarded the model's plain text");
 
     const ninfer::StructuredOutputOptions json{ninfer::StructuredOutputKind::JsonObject, {}, false};
-    auto json_none = frontend.make_output_session(prompt, {}, {}, {}, json, none);
+    auto json_none = frontend.make_output_session(prompt, {}, {}, {}, json, {}, none);
     const auto json_grammar = json_none.grammar_state();
     failures += check(bool(json_grammar), "default none lost explicit JSON grammar");
     failures += check(!json_none.suppressed_tool_open(),
@@ -3560,7 +3560,7 @@ int test_unconstrained_tool_marker_after_quoted_marker() {
     ninfer::ToolChoice automatic;
     automatic.constraints = ninfer::ToolConstraintMode::Automatic;
     auto session = frontend.make_output_session(
-        prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64}, {}, {}, automatic);
+        prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64}, {}, {}, {}, automatic);
 
     const std::string quoted =
         "<tool_call>\\n<function=shell>\\n<function=command>\\nbroken\\n</parameter>\\n"
