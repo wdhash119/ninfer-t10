@@ -245,7 +245,7 @@ int run_case(Profile p, int tokens, int context_length, InputProfile profile = I
         CUDA_CHECK(cudaStreamCreate(&stream));
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
         ops::sliding_window_attention(q_tensor, query_k_tensor, query_v_tensor, positions_tensor,
-                                      valid_tensor, lane_tensor, floor_tensor, kGeometry, kWindow,
+                                      valid_tensor, lane_tensor, floor_tensor, geometry(), kWindow,
                                       p.mask, kScale, context, envelope, workspace, out_tensor, stream);
         CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
         CUDA_CHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
