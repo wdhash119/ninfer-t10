@@ -2313,7 +2313,7 @@ struct Executor::Impl {
 
     [[nodiscard]] bool supports_pipelined_decode() const noexcept {
         return model.stages().stages() == 2 && !hybrid && !misses && !cache && !stream &&
-               !mtp && !drafter && !contrasts() && stream_slots == 0 && stage1_thread.joinable();
+               !mtp && !drafter && !contrasts() && stage1_thread.joinable();
     }
 
     void decode_stage0(std::size_t slot, std::span<const std::uint32_t> batch,
