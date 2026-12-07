@@ -269,6 +269,16 @@ round accounting, and the negative results (`--prefill-cublas` inert, chunk 8192
 `--no-cuda-graph` +6.2% only at one lane) are in
 [the 2026-12-07 report](performance/tesla-t10-qwen4-vision-overlay-2026-12-07.md).
 
+Speculation is off on this box on purpose. Measured across the whole ladder the engine accepts for
+this artifact - `--spec mtp` with 1, 2 and 4 drafts, with `--adaptive-mtp`, with `--draft-min-p`, on
+creative and on boilerplate output, at one and four lanes - the best draft arm sits 26% under
+`--spec none` single-stream (61 against 82 tok/s) and 39% under at four lanes, at an accept of 0.78-0.81
+for one draft. A draft round costs 2.42 target passes (the MTP head is a separate pass over the split
+bf16 lm_head, one column per sequence, with pinned-host staging between steps), so break-even needs an
+accept above 1.42. A block drafter would change the arithmetic; no Qwen4 drafter exists for
+`--spec dflash2`, and `--spec ngram` / `--spec hybrid` are not backends in this family. See
+[the speculative-decoding report](tesla-t10-qwen4-speculative-decoding-2026-12-07.md).
+
 ## Checks on the release
 
 On one RTX A6000 (48 GB, 300 W of 300 W, driver 595.112.07, CUDA 13.4.3, the build for
