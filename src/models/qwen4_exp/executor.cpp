@@ -1188,6 +1188,7 @@ struct Executor::Impl {
     bool stage1_running = false;
     std::vector<Stage1Job::HeadEvent> stage1_current_events;
     std::exception_ptr stage1_error;
+    std::array<std::optional<Stage1Job>, 2> staged_decode_jobs;
     // The CUDA Graphs of the single-sequence passes: decode steps, verifications by width, draft
     // chains by step count, and the single steps by index of a chain a probability floor can end
     // early. The warm-up captures every shape the options allow, and the device memory they took
@@ -2310,8 +2311,122 @@ struct Executor::Impl {
         }
     }
 
+    [[nodiscard]] bool supports_pipelined_decode() const noexcept {
+        return model.stages().stages() == 2 && !hybrid && !misses && !cache && !stream &&
+               !mtp && !drafter && !contrasts() && stream_slots == 0 && stage1_thread.joinable();
+    }
+
+    void decode_stage0(std::size_t slot, std::span<const std::uint32_t> batch,
+                       std::span<const std::int32_t> tokens) {
+        if (!supports_pipelined_decode() || slot >= 2 || batch.empty() ||
+            batch.size() != tokens.size()) {
+            throw std::invalid_argument("qwen4_exp decode_stage0: invalid arguments");
+        }
+        const auto t = static_cast<std::int32_t>(tokens.size());
+        check_tokens(tokens, static_cast<std::uint32_t>(t));
+        std::vector<Part> parts;
+        parts.reserve(batch.size());
+        std::vector<std::int32_t> slots_vec(tokens.size(), 0);
+        for (std::size_t j = 0; j < batch.size(); ++j) {
+            SequenceState* sequence = &sequences.at(batch[j]);
+            for (const Part& other : parts) {
+                if (other.sequence == sequence) {
+                    throw std::invalid_argument(
+                        "qwen4_exp decode_stage0: a sequence appears twice");
+                }
+            }
+            if (sequence->position + 1 > options.max_context) {
+                throw std::invalid_argument(
+                    "qwen4_exp decode_stage0: the sequence exceeds max_context");
+            }
+            parts.push_back({.sequence = sequence, .column = std::int32_t(j), .count = 1});
+            slots_vec[j] = static_cast<std::int32_t>(sequence->slot);
+        }
+        wait_stage1_slot_free(slot);
+        staged_decode_jobs[slot].reset();
+        settle_routes();
+        forget_prefetches();
+        place_pools(false);
+        prompt_pass          = false;
+        kv_only_pass         = false;
+        verifying            = false;
+        branch_origin        = nullptr;
+        stage_pass_slots[0]  = slots_vec;
+        stage_prompt_pass[0] = false;
+        stage_kv_only[0]     = false;
+        for (RankState& rank : ranks) {
+            if (!is_pipelined_rank(rank.rank)) { rank.part_slots_staged = false; }
+        }
+        pipe_dirty = true;
+        stage_inputs(parts, tokens, true, /*pipelined=*/true, slot);
+        if (mrope) {
+            throw std::logic_error("qwen4_exp decode_stage0: mrope active during decode");
+        }
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+            const Segment& segment = segments[i];
+            if (segment.rank == 1) {
+                cross_group(segments[i - 1].rank, segment.rank, t, true, slot, false);
+                Stage1Job job;
+                job.slot            = slot;
+                job.part_slots      = std::move(slots_vec);
+                job.t               = t;
+                job.logit_rows      = static_cast<std::uint32_t>(t);
+                job.job_prompt_pass = false;
+                job.job_kv_only     = false;
+                job.parts           = parts;
+                for (Part& part : job.parts) { part.base_position = part.sequence->position; }
+                const std::size_t stage_begin = tensor() ? group_begin(1) : 1;
+                const std::size_t stage_ranks = tensor() ? model.tensor_group_size() : 1;
+                for (std::size_t j = i; j < segments.size(); ++j) {
+                    if (segments[j].rank != 1) {
+                        throw std::logic_error(
+                            "qwen4_exp decode_stage0: unexpected trailing segment");
+                    }
+                    if (segments[j].rows && table) {
+                        job.has_rows = true;
+                        for (std::size_t d = 0; d < stage_ranks; ++d) {
+                            RankBinding rows(device, stage_begin + d);
+                            stage_rows(ranks[stage_begin + d], true, slot, false);
+                        }
+                    }
+                    job.seg_indices.push_back(j);
+                }
+                staged_decode_jobs[slot] = std::move(job);
+                break;
+            }
+            const std::size_t stage_begin = tensor() ? group_begin(segment.rank) : segment.rank;
+            const std::size_t stage_ranks = tensor() ? model.tensor_group_size() : 1;
+            if (segment.rows && table) {
+                for (std::size_t d = 0; d < stage_ranks; ++d) {
+                    RankBinding rows(device, stage_begin + d);
+                    stage_rows(ranks[stage_begin + d], true, slot);
+                }
+            }
+            RankBinding bind(device, stage_begin);
+            run_segment(parts, segment, t, static_cast<std::uint32_t>(t));
+        }
+    }
+
+    void decode_stage1(std::size_t slot) {
+        if (slot >= 2 || !staged_decode_jobs[slot].has_value()) {
+            throw std::logic_error("qwen4_exp decode_stage1: no staged job in slot");
+        }
+        Stage1Job job = std::move(*staged_decode_jobs[slot]);
+        staged_decode_jobs[slot].reset();
+        for (const Part& part : job.parts) {
+            part.sequence->position += static_cast<std::uint32_t>(part.count);
+        }
+        submit_stage1(std::move(job));
+    }
+
+    void cancel_staged_decode(std::size_t slot) {
+        if (slot < 2) { staged_decode_jobs[slot].reset(); }
+    }
+
     void flush_pipe_to_slot0() {
         drain_stage1();
+        staged_decode_jobs[0].reset();
+        staged_decode_jobs[1].reset();
         if (!pipe_dirty) { return; }
         for (RankState& rank : ranks) {
             if (!is_pipelined_rank(rank.rank)) { continue; }
@@ -11134,6 +11249,23 @@ cudaStream_t Executor::head_stream() const {
 
 void Executor::record_head_event(cudaEvent_t event, std::shared_ptr<std::atomic<bool>> recorded) {
     impl_->record_head_event(event, std::move(recorded));
+}
+
+bool Executor::supports_pipelined_decode() const noexcept {
+    return impl_->supports_pipelined_decode();
+}
+
+void Executor::decode_stage0(std::size_t pipe_slot, std::span<const std::uint32_t> sequences,
+                             std::span<const std::int32_t> tokens) {
+    impl_->decode_stage0(pipe_slot, sequences, tokens);
+}
+
+void Executor::decode_stage1(std::size_t pipe_slot) {
+    impl_->decode_stage1(pipe_slot);
+}
+
+void Executor::cancel_staged_decode(std::size_t pipe_slot) {
+    impl_->cancel_staged_decode(pipe_slot);
 }
 
 std::string Executor::expert_execution_profile() const {

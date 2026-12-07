@@ -433,6 +433,11 @@ public:
     void bind_cancellation(const std::atomic<bool>* cancelled) noexcept;
     [[nodiscard]] cudaStream_t head_stream() const;
     void record_head_event(cudaEvent_t event, std::shared_ptr<std::atomic<bool>> recorded = {});
+    [[nodiscard]] bool supports_pipelined_decode() const noexcept;
+    void decode_stage0(std::size_t pipe_slot, std::span<const std::uint32_t> sequences,
+                       std::span<const std::int32_t> tokens);
+    void decode_stage1(std::size_t pipe_slot);
+    void cancel_staged_decode(std::size_t pipe_slot);
 
 private:
     struct Impl;
