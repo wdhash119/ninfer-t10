@@ -559,7 +559,10 @@ std::optional<Reference> parse_reference(std::string_view argument) {
         !id_segment(name.substr(slash + 1))) {
         return std::nullopt;
     }
-    if (colon == std::string_view::npos && name.ends_with(".ninfer")) { return std::nullopt; }
+    if (colon == std::string_view::npos &&
+        (name.ends_with(".ninfer") || name.ends_with(".ninfer-bundle"))) {
+        return std::nullopt;
+    }
     if (colon != std::string_view::npos) {
         if (file.empty() || file.front() == '/' || file.find('\\') != std::string_view::npos ||
             file.find("..") != std::string_view::npos) {

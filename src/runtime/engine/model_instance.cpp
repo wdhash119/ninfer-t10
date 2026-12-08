@@ -17,6 +17,7 @@
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/prefill_pacing.h"
 #include "runtime/speculative_limits.h"
+#include "artifact/bundle.h"
 #include "artifact/reader.h"
 #include "artifact/formats.h"
 #include "core/paged_kv_view.h"
@@ -112,8 +113,8 @@ void validate_options(const EngineOptions& options) {
     if (options.artifact_path.empty()) {
         throw std::invalid_argument("Engine artifact_path must not be empty");
     }
-    if (options.artifact_path.extension() != ".ninfer") {
-        throw std::invalid_argument("NInfer accepts only .ninfer artifacts");
+    if (!artifact::is_artifact_or_bundle_path(options.artifact_path)) {
+        throw std::invalid_argument("NInfer accepts only .ninfer or .ninfer-bundle artifacts");
     }
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");

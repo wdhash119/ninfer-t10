@@ -6,6 +6,7 @@
 #include "ops/linear/gguf/gguf_prefill_route.h"
 #include "ops/linear/gguf/gguf_nvfp4.h"
 
+#include "artifact/bundle.h"
 #include "artifact/reader.h"
 #include "models/qwen3_5/load/vision_cpu_cache.h"
 #include "core/device.h"
@@ -1190,6 +1191,22 @@ private:
 };
 
 Engine::Engine(EngineOptions options) {
+    if (artifact::is_bundle_path(options.artifact_path)) {
+        const char* verify_env  = std::getenv("NINFER_VERIFY_CHECKSUMS");
+        const bool verify_bundle = verify_env != nullptr && verify_env[0] == '1';
+        const auto resolved      = artifact::resolve_bundle(options.artifact_path, verify_bundle);
+        options.artifact_path    = resolved.base_artifact;
+        if (!resolved.ngram_table.empty() && options.ngram_table.path.empty() &&
+            !options.ngram_table.disabled) {
+            options.ngram_table.path = resolved.ngram_table;
+        }
+        if (!resolved.overlays.empty()) {
+            std::vector<std::filesystem::path> merged = resolved.overlays;
+            merged.insert(merged.end(), options.component_overlays.begin(),
+                          options.component_overlays.end());
+            options.component_overlays = std::move(merged);
+        }
+    }
     // Opt out of Windows EcoQoS CPU/timer throttling before loading or spawning worker threads.
     (void)disable_power_throttling();
     // Before the artifact is read: Windows throttles the reads of a process that inherited a low

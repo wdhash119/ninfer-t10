@@ -23,7 +23,6 @@
 #    include <linux/io_uring.h>
 #    include <sys/mman.h>
 #    include <sys/syscall.h>
-#    include <sys/uio.h>
 #    include <unistd.h>
 #endif
 
@@ -44,6 +43,7 @@ struct ReadSlot {
     std::uint64_t offset = 0;
     std::size_t requested = 0, needed = 0, have = 0, prefix = 0;
     int error = 0;
+    bool use_bounce = false;
     bool done = false;
 };
 
@@ -66,7 +66,6 @@ struct FileReadQueue::Impl {
 #elif defined(__linux__)
     int ring = -1;
     std::vector<int> files;
-    std::vector<iovec> vectors;
     void* sq_map = MAP_FAILED;
     void* cq_map = MAP_FAILED;
     void* entries_map = MAP_FAILED;
@@ -97,10 +96,6 @@ struct FileReadQueue::Impl {
 #ifdef _WIN32
         positions.resize(slots.size());
         files.reserve(paths.size());
-        // No concurrency limit: the owner serializes batches, but a batch may run on another thread
-        // than the one before it (startup priming, then the service worker). A thread that took a
-        // completion stays associated with the port while it runs, a spin on a handshake included,
-        // and with a limit of one it would keep the port from releasing the new caller's reads.
         port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0,
                                       static_cast<DWORD>(std::numeric_limits<LONG>::max()));
         if (port == nullptr) { throw std::runtime_error("file read queue: cannot create IOCP"); }
@@ -155,7 +150,6 @@ struct FileReadQueue::Impl {
         cq_mask = field(cq_map, params.cq_off.ring_mask);
         entries = static_cast<io_uring_sqe*>(entries_map);
         completions = reinterpret_cast<io_uring_cqe*>(static_cast<std::uint8_t*>(cq_map) + params.cq_off.cqes);
-        vectors.resize(slots.size());
         files.reserve(paths.size());
         for (const auto& path : paths) {
             const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (direct ? O_DIRECT : 0));
@@ -181,12 +175,16 @@ struct FileReadQueue::Impl {
             slot.offset = read.offset - slot.prefix;
             slot.needed = slot.prefix + read.destination.size();
             slot.requested = direct ? (slot.needed + kAlignment - 1) & ~(kAlignment - 1) : slot.needed;
-            if (direct && slot.requested > slot.capacity) {
+            const bool aligned_dest =
+                direct && slot.prefix == 0 && (read.destination.size() % kAlignment == 0) &&
+                (reinterpret_cast<std::uintptr_t>(read.destination.data()) % kAlignment == 0);
+            slot.use_bounce = direct && !aligned_dest;
+            if (slot.use_bounce && slot.requested > slot.capacity) {
                 slot.bounce.reset(static_cast<std::uint8_t*>(
                     ::operator new(slot.requested, std::align_val_t{kAlignment})));
                 slot.capacity = slot.requested;
             }
-            slot.data = direct ? slot.bounce.get() : read.destination.data();
+            slot.data = slot.use_bounce ? slot.bounce.get() : read.destination.data();
             slot.have = 0;
             slot.error = 0;
             slot.done = read.destination.empty();
@@ -210,14 +208,14 @@ struct FileReadQueue::Impl {
 #elif defined(__linux__)
         const unsigned tail = acquire(sq_tail);
         const unsigned entry = tail & *sq_mask;
-        vectors[index] = {slot.data + slot.have, slot.requested - slot.have};
         auto& sqe = entries[entry];
         sqe = {};
-        sqe.opcode = IORING_OP_READV;
+        // Direct IORING_OP_READ avoids per-SQE userspace iovec copy overhead.
+        sqe.opcode = IORING_OP_READ;
         sqe.fd = files[file];
         sqe.off = offset;
-        sqe.addr = reinterpret_cast<std::uintptr_t>(&vectors[index]);
-        sqe.len = 1;
+        sqe.addr = reinterpret_cast<std::uintptr_t>(slot.data + slot.have);
+        sqe.len = static_cast<std::uint32_t>(slot.requested - slot.have);
         sqe.user_data = index;
         sq_array[entry] = entry;
         release(sq_tail, tail + 1);
@@ -227,16 +225,27 @@ struct FileReadQueue::Impl {
 #endif
     }
 
-    void flush() noexcept {
+    // Submits all queued SQEs and (when min_complete > 0) waits for completions in a single
+    // io_uring_enter syscall.
+    void submit_and_wait(unsigned min_complete) noexcept {
 #if defined(__linux__)
         for (;;) {
             const unsigned head = acquire(sq_head), tail = acquire(sq_tail);
-            if (head == tail) { return; }
-            const long result = ::syscall(__NR_io_uring_enter, ring, tail - head, 0, 0, nullptr, 0);
-            if (result >= 0 || errno == EINTR) { continue; }
+            const unsigned to_submit = tail - head;
+            if (to_submit == 0 && (min_complete == 0 || acquire(cq_head) != acquire(cq_tail))) {
+                return;
+            }
+            const unsigned flags = min_complete > 0 ? IORING_ENTER_GETEVENTS : 0;
+            const long result = ::syscall(__NR_io_uring_enter, ring, to_submit, min_complete,
+                                          flags, nullptr, 0);
+            if (result >= 0) {
+                if (acquire(sq_head) == tail) { return; }
+                // Kernel consumed part of SQ; loop to submit the rest without re-waiting yet.
+                min_complete = 0;
+                continue;
+            }
+            if (errno == EINTR) { continue; }
             const int error = errno;
-            // No SQPOLL: after enter returns, only another enter can consume pending SQEs.
-            // Withdraw unsubmitted reads; completions of consumed ones are still drained.
             const unsigned consumed = acquire(sq_head);
             for (unsigned item = consumed; item != tail; ++item) {
                 auto& slot = slots[entries[sq_array[item & *sq_mask]].user_data];
@@ -246,6 +255,8 @@ struct FileReadQueue::Impl {
             release(sq_tail, consumed);
             return;
         }
+#else
+        (void)min_complete;
 #endif
     }
 
@@ -260,8 +271,6 @@ struct FileReadQueue::Impl {
                 return {static_cast<std::size_t>(position - positions.data()),
                         ok ? std::int64_t(bytes) : -std::int64_t(GetLastError())};
             }
-            // A port-level error must not free buffers with outstanding reads. Request
-            // cancellation and drain each corresponding completion before returning failure.
             for (const auto file : files) { CancelIoEx(file, nullptr); }
             std::this_thread::yield();
         }
@@ -294,30 +303,93 @@ struct FileReadQueue::Impl {
         for (std::size_t first = 0; first < reads.size(); first += slots.size()) {
             const auto group = reads.subspan(first, std::min(slots.size(), reads.size() - first));
             prepare(group);
+            unsigned pending = 0;
             for (std::size_t i = 0; i < group.size(); ++i) {
-                if (!slots[i].done) { enqueue(i, group[i].file); }
+                if (!slots[i].done) {
+                    enqueue(i, group[i].file);
+                    ++pending;
+                }
             }
-            for (;;) {
-                flush();
-                if (std::all_of(slots.begin(), slots.begin() + group.size(),
-                                [](const auto& slot) { return slot.done; })) { break; }
+            while (pending > 0) {
+                // Single syscall submits all pending SQEs and waits for all completions.
+                submit_and_wait(pending);
+#if defined(__linux__)
+                // Check if submit_and_wait marked any failed slots done on error.
+                pending = 0;
+                for (std::size_t i = 0; i < group.size(); ++i) {
+                    if (!slots[i].done) { ++pending; }
+                }
+                if (pending == 0) { break; }
+                // Drain every available CQE without additional syscalls.
+                unsigned cq_h = acquire(cq_head);
+                const unsigned cq_t = acquire(cq_tail);
+                if (cq_h == cq_t) {
+                    const auto [index, result] = complete();
+                    auto& slot = slots[index];
+                    if (result <= 0) {
+                        slot.error = result < 0 ? static_cast<int>(-result) : -1;
+                        slot.done = true;
+                        --pending;
+                    } else {
+                        slot.have += static_cast<std::size_t>(result);
+                        if (slot.have >= slot.needed) {
+                            slot.done = true;
+                            --pending;
+                        } else if (direct && slot.have % kAlignment != 0) {
+                            slot.error = -1;
+                            slot.done = true;
+                            --pending;
+                        } else {
+                            enqueue(index, group[index].file);
+                        }
+                    }
+                    continue;
+                }
+                while (cq_h != cq_t) {
+                    const auto cqe = completions[cq_h & *cq_mask];
+                    ++cq_h;
+                    const auto index = static_cast<std::size_t>(cqe.user_data);
+                    auto& slot = slots[index];
+                    if (cqe.res <= 0) {
+                        slot.error = cqe.res < 0 ? static_cast<int>(-cqe.res) : -1;
+                        slot.done = true;
+                        --pending;
+                    } else {
+                        slot.have += static_cast<std::size_t>(cqe.res);
+                        if (slot.have >= slot.needed) {
+                            slot.done = true;
+                            --pending;
+                        } else if (direct && slot.have % kAlignment != 0) {
+                            slot.error = -1;
+                            slot.done = true;
+                            --pending;
+                        } else {
+                            enqueue(index, group[index].file);
+                        }
+                    }
+                }
+                release(cq_head, cq_h);
+#else
                 const auto [index, result] = complete();
                 auto& slot = slots[index];
                 if (result <= 0) {
-                    // Zero means EOF. Use a platform-independent sentinel for a short range.
                     slot.error = result < 0 ? static_cast<int>(-result) : -1;
                     slot.done = true;
+                    --pending;
                 } else {
                     slot.have += static_cast<std::size_t>(result);
                     if (slot.have >= slot.needed) {
                         slot.done = true;
+                        --pending;
                     } else if (direct && slot.have % kAlignment != 0) {
                         slot.error = -1;
                         slot.done = true;
+                        --pending;
                     } else {
                         enqueue(index, group[index].file);
                     }
                 }
+#endif
             }
             for (std::size_t i = 0; i < group.size(); ++i) {
                 const auto& slot = slots[i];
@@ -330,7 +402,7 @@ struct FileReadQueue::Impl {
             }
             if (direct) {
                 for (std::size_t i = 0; i < group.size(); ++i) {
-                    if (!group[i].destination.empty()) {
+                    if (slots[i].use_bounce && !group[i].destination.empty()) {
                         std::memcpy(group[i].destination.data(), slots[i].data + slots[i].prefix,
                                     group[i].destination.size());
                     }

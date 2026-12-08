@@ -57,9 +57,8 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::GgufBlocks, std::string_view{"gguf_blocks_v1"}},
 };
 
-// Layouts a device may hold but an artifact may never declare. They are produced by a load-time
-// permute, so `parse_layout` deliberately does not see them: a `.ninfer` claiming one would be
-// describing bytes the writer could not have produced.
+// Pre-packed device layouts. Disallowed in v3 artifacts; permitted in v4 artifacts and derived views
+// so hardware-packed layouts can be pread straight to GPU with zero load-time permute.
 constexpr std::array kDeviceLayouts = {
     std::pair{QuantLayout::RowSplitPanel, std::string_view{"row_split_panel4_v1"}},
 };
@@ -73,9 +72,14 @@ QType parse_format(std::string_view name) {
     throw ArtifactError("unknown tensor format: " + std::string(name));
 }
 
-QuantLayout parse_layout(std::string_view name) {
+QuantLayout parse_layout(std::string_view name, bool allow_prepacked) {
     for (const auto& [layout, spelling] : kLayouts) {
         if (spelling == name) { return layout; }
+    }
+    if (allow_prepacked) {
+        for (const auto& [layout, spelling] : kDeviceLayouts) {
+            if (spelling == name) { return layout; }
+        }
     }
     throw ArtifactError("unknown tensor layout: " + std::string(name));
 }

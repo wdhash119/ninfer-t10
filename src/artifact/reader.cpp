@@ -1,11 +1,14 @@
 #include "artifact/reader.h"
 
+#include "artifact/compression.h"
 #include "artifact/file_io.h"
 #include "artifact/formats.h"
 #include "artifact/layouts.h"
+#include "artifact/xxh3.h"
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -20,36 +23,117 @@ struct EntryFile {
     std::unique_ptr<InputFile> file;
     Directory directory;
     ArtifactId id{};
-    std::uint64_t payload_start = 0;
+    std::uint64_t payload_start     = 0;
+    std::uint64_t payload_alignment = kPayloadAlignment;
+    std::uint32_t format_version    = 3;
 };
 
 EntryFile open_entry(const std::filesystem::path& path, DirectoryRole role) {
     EntryFile out;
     out.file = std::make_unique<InputFile>(path);
-    std::array<std::byte, kHeaderBytes> header{};
-    out.file->read_exact(0, header);
-    if (!std::equal(kEntryMagic.begin(), kEntryMagic.end(), header.begin())) {
-        if (std::equal(kEntryMagic.begin(), kEntryMagic.end() - 1, header.begin()) &&
-            header[kEntryMagic.size() - 1] == std::byte{2}) {
+    if (out.file->bytes() < kHeaderBytes) {
+        throw ArtifactError(path.string() + ": file is smaller than an artifact header");
+    }
+    std::array<std::byte, kHeaderBytes> prefix{};
+    out.file->read_exact(0, prefix);
+
+    const bool is_v3 = std::equal(kEntryMagic.begin(), kEntryMagic.end(), prefix.begin());
+    const bool is_v4 = std::equal(kEntryMagicV4.begin(), kEntryMagicV4.end(), prefix.begin());
+    if (!is_v3 && !is_v4) {
+        if (std::equal(kEntryMagic.begin(), kEntryMagic.end() - 1, prefix.begin()) &&
+            prefix[kEntryMagic.size() - 1] == std::byte{2}) {
             throw ArtifactError(
                 path.string() +
                 ": NInfer v2 artifact is not supported. Upgrade to v3 with: "
                 "python3 tools/upgrade_ninfer_v2_to_v3.py INPUT.ninfer OUTPUT.ninfer");
         }
-        throw ArtifactError(path.string() + ": expected NInfer v3 entry magic");
+        throw ArtifactError(path.string() + ": expected NInfer v3/v4 entry magic");
     }
-    const auto json_bytes = read_u64_le(header.data() + 8);
-    if (!json_bytes || json_bytes > out.file->bytes() - kHeaderBytes ||
-        json_bytes > std::numeric_limits<std::size_t>::max()) {
-        throw ArtifactError(path.string() + ": invalid directory length");
+
+    std::string text;
+    if (is_v3) {
+        out.format_version    = 3;
+        out.payload_alignment = kPayloadAlignment;
+        const auto json_bytes = read_u64_le(prefix.data() + 8);
+        if (!json_bytes || json_bytes > out.file->bytes() - kHeaderBytes ||
+            json_bytes > std::numeric_limits<std::size_t>::max()) {
+            throw ArtifactError(path.string() + ": invalid directory length");
+        }
+        std::copy_n(prefix.begin() + 16, out.id.size(), out.id.begin());
+        text.resize(static_cast<std::size_t>(json_bytes));
+        out.file->read_exact(kHeaderBytes,
+                             std::as_writable_bytes(std::span(text.data(), text.size())));
+        out.directory =
+            parse_directory(parse_json(text, "artifact directory"), path.filename().string(), role);
+        out.directory.format_version               = 3;
+        out.directory.payload_alignment            = kPayloadAlignment;
+        out.directory.directory_stored_bytes       = json_bytes;
+        out.directory.directory_uncompressed_bytes = json_bytes;
+        out.payload_start = align_up(checked_add(kHeaderBytes, json_bytes, "metadata end"),
+                                     kPayloadAlignment, "entry payload start");
+    } else {
+        out.format_version = 4;
+        if (out.file->bytes() < kV4HeaderBytes) {
+            throw ArtifactError(path.string() + ": truncated v4 header");
+        }
+        std::array<std::byte, kV4HeaderBytes> raw{};
+        out.file->read_exact(0, raw);
+        const V4Header h = decode_v4_header(raw.data());
+        if (h.header_bytes != kV4HeaderBytes || (h.flags & ~kV4KnownFlags) != 0 ||
+            h.reserved != 0) {
+            throw ArtifactError(path.string() + ": unsupported or malformed v4 header");
+        }
+        if (h.payload_alignment < kPayloadAlignment ||
+            (h.payload_alignment & (h.payload_alignment - 1)) != 0) {
+            throw ArtifactError(path.string() + ": invalid v4 payload_alignment");
+        }
+        if (!h.directory_stored_bytes || !h.directory_uncompressed_bytes ||
+            h.directory_stored_bytes > out.file->bytes() - kV4HeaderBytes ||
+            h.directory_uncompressed_bytes > std::numeric_limits<std::size_t>::max()) {
+            throw ArtifactError(path.string() + ": invalid v4 directory length");
+        }
+        out.id                = h.id;
+        out.payload_alignment = h.payload_alignment;
+        const auto min_payload =
+            align_up(checked_add(kV4HeaderBytes, h.directory_stored_bytes, "v4 metadata end"),
+                     h.payload_alignment, "v4 entry payload start");
+        if (h.payload_offset < min_payload || (h.payload_offset % h.payload_alignment) != 0 ||
+            h.payload_offset > out.file->bytes()) {
+            throw ArtifactError(path.string() + ": invalid v4 payload_offset");
+        }
+        out.payload_start = h.payload_offset;
+
+        if ((h.flags & kV4FlagDirectoryZstd) != 0) {
+            std::vector<std::byte> compressed(static_cast<std::size_t>(h.directory_stored_bytes));
+            out.file->read_exact(kV4HeaderBytes, compressed);
+            text.resize(static_cast<std::size_t>(h.directory_uncompressed_bytes));
+            decompress_block(CompressionCodec::Zstd, compressed,
+                             std::as_writable_bytes(std::span(text.data(), text.size())));
+        } else {
+            if (h.directory_stored_bytes != h.directory_uncompressed_bytes) {
+                throw ArtifactError(path.string() +
+                                    ": uncompressed v4 directory length mismatch");
+            }
+            text.resize(static_cast<std::size_t>(h.directory_uncompressed_bytes));
+            out.file->read_exact(kV4HeaderBytes,
+                                 std::as_writable_bytes(std::span(text.data(), text.size())));
+        }
+        if (h.directory_xxh3 != 0) {
+            const std::uint64_t actual = xxh3_64bits(text);
+            if (actual != h.directory_xxh3) {
+                throw ArtifactError(path.string() + ": v4 directory XXH3 mismatch (got " +
+                                    format_xxh3_hex(actual) + ", expected " +
+                                    format_xxh3_hex(h.directory_xxh3) + ")");
+            }
+        }
+        out.directory =
+            parse_directory(parse_json(text, "artifact directory"), path.filename().string(), role);
+        out.directory.format_version               = 4;
+        out.directory.payload_alignment            = h.payload_alignment;
+        out.directory.directory_stored_bytes       = h.directory_stored_bytes;
+        out.directory.directory_uncompressed_bytes = h.directory_uncompressed_bytes;
     }
-    std::copy_n(header.begin() + 16, out.id.size(), out.id.begin());
-    std::string text(static_cast<std::size_t>(json_bytes), '\0');
-    out.file->read_exact(kHeaderBytes, std::as_writable_bytes(std::span(text.data(), text.size())));
-    out.directory =
-        parse_directory(parse_json(text, "artifact directory"), path.filename().string(), role);
-    out.payload_start = align_up(checked_add(kHeaderBytes, json_bytes, "metadata end"),
-                                 kPayloadAlignment, "entry payload start");
+
     const auto expected =
         checked_add(out.payload_start, out.directory.files[0].payload_bytes, "entry length");
     if (expected != out.file->bytes()) {
@@ -58,9 +142,6 @@ EntryFile open_entry(const std::filesystem::path& path, DirectoryRole role) {
     return out;
 }
 
-// The identity of a base artifact with overlays: two FNV-1a words over the base's id and every
-// overlay's, in order. Caches keyed by artifact identity keep a base's state apart from the same
-// base's with an overlay.
 ArtifactId combined_id(const ArtifactId& base, std::span<const ArtifactId> overlays) {
     std::uint64_t low  = 0xcbf29ce484222325ULL;
     std::uint64_t high = 0x6c62272e07bb0142ULL;
@@ -84,7 +165,6 @@ void shift_handles(Binding& binding, std::size_t first) {
     for (Part& part : binding.parts) { part.object.index += first; }
 }
 
-// Joins `overlay` (the file at `path`, the `ordinal`th overlay) to `base`: see Reader.
 void merge_overlay(Directory& base, Directory overlay, const std::filesystem::path& path,
                    std::size_t ordinal) {
     const std::string file = path.filename().string();
@@ -106,8 +186,10 @@ void merge_overlay(Directory& base, Directory overlay, const std::filesystem::pa
                           [&](const auto& entry) { return entry.first.first.starts_with(prefix); });
         }
     }
-    const std::size_t first      = base.objects.size();
-    const std::uint64_t logical  = align_up(base.payload_bytes, kPayloadAlignment, "overlay start");
+    const std::size_t first = base.objects.size();
+    const std::uint64_t align =
+        std::max(base.payload_alignment, overlay.payload_alignment);
+    const std::uint64_t logical  = align_up(base.payload_bytes, align, "overlay start");
     const std::string namespace_ = "overlay" + std::to_string(ordinal) + ":";
     for (Object& object : overlay.objects) {
         std::visit(
@@ -118,6 +200,11 @@ void merge_overlay(Directory& base, Directory overlay, const std::filesystem::pa
             object);
         base.object_index.emplace(object_id(object), ObjectHandle{base.objects.size()});
         base.objects.push_back(std::move(object));
+    }
+    for (auto& dv : overlay.derived_views) {
+        dv.source_object.index += first;
+        dv.object.index += first;
+        base.derived_views.push_back(std::move(dv));
     }
     for (auto& [name, binding] : overlay.bindings) {
         if (!owned(name)) {
@@ -143,6 +230,9 @@ void merge_overlay(Directory& base, Directory overlay, const std::filesystem::pa
                                     .logical_begin = logical});
     base.payload_bytes =
         checked_add(logical, overlay.files[0].payload_bytes, "total payload bytes");
+    if (overlay.format_version > base.format_version) {
+        base.format_version = overlay.format_version;
+    }
 }
 
 } // namespace
@@ -150,40 +240,52 @@ void merge_overlay(Directory& base, Directory overlay, const std::filesystem::pa
 struct Reader::Impl {
     std::filesystem::path entry;
     Directory directory;
-    // The artifact's identity: the entry's own, or with overlays their combination.
     ArtifactId id{};
-    // The entry's id, which its continuation parts repeat in their headers.
     ArtifactId entry_id{};
-    // Where each file's payload begins in that file.
+    std::uint32_t entry_format_version = 3;
+    std::uint64_t part_payload_start   = kPayloadAlignment;
     std::vector<std::uint64_t> payload_starts;
     std::uint64_t file_bytes = 0;
-    // Continuation files open on first use, which may come from several reading threads at once.
     mutable std::mutex files_mutex;
     mutable std::vector<std::unique_ptr<InputFile>> files;
     mutable std::vector<std::optional<WeightGeometry>> geometries;
+    // Objects belonging to v4 entries/overlays or referenced as derived views allow pre-packed layouts.
+    std::vector<bool> allow_prepacked;
 
     Impl(const std::filesystem::path& path, std::span<const std::filesystem::path> overlays)
         : entry(path) {
-        EntryFile base = open_entry(entry, DirectoryRole::Artifact);
-        directory      = std::move(base.directory);
-        entry_id       = base.id;
-        file_bytes     = checked_add(base.payload_start, directory.payload_bytes, "file bytes");
-        file_bytes     = checked_add(
+        EntryFile base       = open_entry(entry, DirectoryRole::Artifact);
+        directory            = std::move(base.directory);
+        entry_id             = base.id;
+        entry_format_version = base.format_version;
+        part_payload_start   = base.payload_alignment;
+        file_bytes           = checked_add(base.payload_start, directory.payload_bytes, "file bytes");
+        file_bytes           = checked_add(
             file_bytes,
-            checked_mul(directory.files.size() - 1, kPayloadAlignment, "continuation headers"),
+            checked_mul(directory.files.size() - 1, part_payload_start, "continuation headers"),
             "file bytes");
         files.resize(directory.files.size());
         files[0] = std::move(base.file);
-        payload_starts.assign(directory.files.size(), kPayloadAlignment);
+        payload_starts.assign(directory.files.size(), part_payload_start);
         payload_starts[0] = base.payload_start;
+        allow_prepacked.assign(directory.objects.size(), base.format_version >= 4);
+
         std::vector<ArtifactId> overlay_ids;
         for (std::size_t i = 0; i < overlays.size(); ++i) {
-            EntryFile layer = open_entry(overlays[i], DirectoryRole::Overlay);
-            file_bytes      = checked_add(file_bytes, layer.file->bytes(), "file bytes");
+            EntryFile layer             = open_entry(overlays[i], DirectoryRole::Overlay);
+            const std::size_t added_cnt = layer.directory.objects.size();
+            const bool layer_prepacked  = layer.format_version >= 4;
+            file_bytes                  = checked_add(file_bytes, layer.file->bytes(), "file bytes");
             merge_overlay(directory, std::move(layer.directory), overlays[i], i);
             files.push_back(std::move(layer.file));
             payload_starts.push_back(layer.payload_start);
             overlay_ids.push_back(layer.id);
+            allow_prepacked.insert(allow_prepacked.end(), added_cnt, layer_prepacked);
+        }
+        for (const auto& dv : directory.derived_views) {
+            if (dv.object.index < allow_prepacked.size()) {
+                allow_prepacked[dv.object.index] = true;
+            }
         }
         id = overlays.empty() ? entry_id : combined_id(entry_id, overlay_ids);
         geometries.resize(directory.objects.size());
@@ -195,17 +297,36 @@ struct Reader::Impl {
         if (!files[index]) {
             const auto& record = directory.files[index];
             auto input         = std::make_unique<InputFile>(entry.parent_path() / *record.path);
-            std::array<std::byte, kHeaderBytes> header{};
-            input->read_exact(0, header);
-            if (!std::equal(kPartMagic.begin(), kPartMagic.end(), header.begin()) ||
-                read_u64_le(header.data() + 8) != index ||
-                !std::equal(entry_id.begin(), entry_id.end(), header.begin() + 16)) {
-                throw ArtifactError(*record.path +
-                                    ": continuation header does not belong to this entry");
-            }
-            if (input->bytes() !=
-                checked_add(kPayloadAlignment, record.payload_bytes, "part length")) {
-                throw ArtifactError(*record.path + ": continuation length differs from directory");
+            if (entry_format_version == 3) {
+                std::array<std::byte, kHeaderBytes> header{};
+                input->read_exact(0, header);
+                if (!std::equal(kPartMagic.begin(), kPartMagic.end(), header.begin()) ||
+                    read_u64_le(header.data() + 8) != index ||
+                    !std::equal(entry_id.begin(), entry_id.end(), header.begin() + 16)) {
+                    throw ArtifactError(*record.path +
+                                        ": continuation header does not belong to this entry");
+                }
+                if (input->bytes() !=
+                    checked_add(kPayloadAlignment, record.payload_bytes, "part length")) {
+                    throw ArtifactError(*record.path +
+                                        ": continuation length differs from directory");
+                }
+            } else {
+                std::array<std::byte, kV4HeaderBytes> raw{};
+                input->read_exact(0, raw);
+                const V4Header h = decode_v4_header(raw.data());
+                if (!std::equal(kPartMagicV4.begin(), kPartMagicV4.end(), raw.begin()) ||
+                    h.header_bytes != kV4HeaderBytes || h.directory_stored_bytes != index ||
+                    !std::equal(entry_id.begin(), entry_id.end(), h.id.begin()) ||
+                    h.payload_offset != part_payload_start) {
+                    throw ArtifactError(*record.path +
+                                        ": v4 continuation header does not belong to this entry");
+                }
+                if (input->bytes() !=
+                    checked_add(part_payload_start, record.payload_bytes, "v4 part length")) {
+                    throw ArtifactError(*record.path +
+                                        ": v4 continuation length differs from directory");
+                }
             }
             files[index] = std::move(input);
         }
@@ -237,7 +358,7 @@ ObjectHandle Reader::find(std::string_view id) const {
 const WeightGeometry& Reader::geometry(ObjectHandle handle) const {
     const auto& tensor = directory().tensor(handle);
     auto& result       = impl_->geometries[handle.index];
-    if (!result) { result = describe_tensor(tensor); }
+    if (!result) { result = describe_tensor(tensor, impl_->allow_prepacked[handle.index]); }
     return *result;
 }
 
@@ -248,6 +369,29 @@ void Reader::validate_object(ObjectHandle handle) const {
     } else if (std::get<ResourceObject>(object).encoding != kRawBytesEncoding) {
         throw ArtifactError(object_id(object) + ": unsupported resource encoding");
     }
+}
+
+std::optional<ObjectHandle> Reader::find_derived_view(ObjectHandle source,
+                                                      std::string_view target_arch,
+                                                      std::string_view usage,
+                                                      std::optional<QType> format,
+                                                      std::optional<QuantLayout> layout) const {
+    std::optional<ObjectHandle> fallback_any;
+    for (const auto& dv : directory().derived_views) {
+        if (dv.source_object != source) { continue; }
+        if (!usage.empty() && dv.usage != usage) { continue; }
+        const bool exact_arch = !target_arch.empty() && dv.target_arch == target_arch;
+        const bool any_arch   = dv.target_arch == "any";
+        if (!exact_arch && !any_arch) { continue; }
+        if (format || layout) {
+            const auto& g = geometry(dv.object);
+            if (format && g.format != *format) { continue; }
+            if (layout && g.layout != *layout) { continue; }
+        }
+        if (exact_arch) { return dv.object; }
+        if (!fallback_any) { fallback_any = dv.object; }
+    }
+    return fallback_any;
 }
 
 std::vector<ReadSegment> Reader::segments(std::uint64_t offset, std::uint64_t bytes) const {
@@ -294,15 +438,133 @@ std::vector<std::byte> Reader::read_range(std::uint64_t offset, std::uint64_t by
     return result;
 }
 
+void Reader::read_object_range(ObjectHandle handle, std::uint64_t logical_offset,
+                               std::span<std::byte> destination) const {
+    validate_object(handle);
+    const auto& obj            = directory().object(handle);
+    const std::uint64_t total  = object_bytes(obj);
+    if (logical_offset > total || destination.size() > total - logical_offset) {
+        throw ArtifactError(object_id(obj) + ": read range exceeds logical object length");
+    }
+    if (destination.empty()) { return; }
+    const auto& comp = object_compression(obj);
+    if (!comp) {
+        read_into(checked_add(object_offset(obj), logical_offset, "object offset"), destination);
+        return;
+    }
+    const std::uint64_t base_offset = object_offset(obj);
+    const std::uint64_t chunk_bytes = comp->chunk_bytes;
+    const std::size_t first_chunk   = static_cast<std::size_t>(logical_offset / chunk_bytes);
+    const std::size_t last_chunk =
+        static_cast<std::size_t>((logical_offset + destination.size() - 1) / chunk_bytes);
+
+    std::vector<std::byte> compressed_buf;
+    std::vector<std::byte> decompressed_buf;
+    std::size_t out_pos = 0;
+
+    for (std::size_t c = first_chunk; c <= last_chunk; ++c) {
+        const std::uint64_t chunk_logical_start = static_cast<std::uint64_t>(c) * chunk_bytes;
+        const std::uint64_t chunk_logical_len =
+            std::min<std::uint64_t>(chunk_bytes, total - chunk_logical_start);
+        const std::uint64_t stored_off = comp->chunk_stored_offsets[c];
+        const std::uint64_t stored_len = comp->chunk_stored_bytes[c];
+
+        compressed_buf.resize(static_cast<std::size_t>(stored_len));
+        read_into(checked_add(base_offset, stored_off, "compressed chunk offset"), compressed_buf);
+
+        const std::uint64_t copy_begin =
+            (logical_offset > chunk_logical_start) ? (logical_offset - chunk_logical_start) : 0;
+        const std::uint64_t copy_len =
+            std::min<std::uint64_t>(chunk_logical_len - copy_begin, destination.size() - out_pos);
+
+        if (copy_begin == 0 && copy_len == chunk_logical_len) {
+            auto target = destination.subspan(out_pos, static_cast<std::size_t>(chunk_logical_len));
+            decompress_block(comp->codec, compressed_buf, target);
+            if (!comp->chunk_xxh3.empty()) {
+                const std::uint64_t actual = xxh3_64bits(target);
+                if (actual != comp->chunk_xxh3[c]) {
+                    throw ArtifactError(object_id(obj) + ": chunk " + std::to_string(c) +
+                                        " XXH3 mismatch");
+                }
+            }
+        } else {
+            decompressed_buf.resize(static_cast<std::size_t>(chunk_logical_len));
+            decompress_block(comp->codec, compressed_buf, decompressed_buf);
+            if (!comp->chunk_xxh3.empty()) {
+                const std::uint64_t actual = xxh3_64bits(decompressed_buf);
+                if (actual != comp->chunk_xxh3[c]) {
+                    throw ArtifactError(object_id(obj) + ": chunk " + std::to_string(c) +
+                                        " XXH3 mismatch");
+                }
+            }
+            std::memcpy(destination.data() + out_pos, decompressed_buf.data() + copy_begin,
+                        static_cast<std::size_t>(copy_len));
+        }
+        out_pos += static_cast<std::size_t>(copy_len);
+    }
+}
+
 std::vector<std::byte> Reader::read_object(ObjectHandle handle) const {
     validate_object(handle);
-    const auto& object = directory().object(handle);
-    return read_range(object_offset(object), object_bytes(object));
+    const auto& obj          = directory().object(handle);
+    const std::uint64_t size = object_bytes(obj);
+    if (size > std::numeric_limits<std::size_t>::max()) {
+        throw ArtifactError("Host read size exceeds size_t");
+    }
+    std::vector<std::byte> result(static_cast<std::size_t>(size));
+    read_object_range(handle, 0, result);
+    return result;
+}
+
+bool Reader::verify_object(ObjectHandle handle) const {
+    const auto& obj      = directory().object(handle);
+    const auto& expected = object_xxh3(obj);
+    const auto& comp     = object_compression(obj);
+    if (!expected && (!comp || comp->chunk_xxh3.empty())) { return false; }
+
+    const std::uint64_t total = object_bytes(obj);
+    Xxh3Stream hasher;
+    constexpr std::uint64_t kWindow = 16ULL << 20;
+    std::vector<std::byte> buf(static_cast<std::size_t>(std::min(total, kWindow)));
+    for (std::uint64_t pos = 0; pos < total; pos += buf.size()) {
+        const std::size_t step = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), total - pos));
+        read_object_range(handle, pos, std::span(buf.data(), step));
+        hasher.update(buf.data(), step);
+    }
+    if (expected) {
+        const std::uint64_t actual = hasher.digest();
+        if (actual != *expected) {
+            throw ArtifactError(object_id(obj) + ": XXH3 mismatch (got " + format_xxh3_hex(actual) +
+                                ", expected " + format_xxh3_hex(*expected) + ")");
+        }
+    }
+    return true;
+}
+
+std::size_t Reader::verify_all() const {
+    std::size_t verified = 0;
+    for (std::size_t i = 0; i < directory().objects.size(); ++i) {
+        if (verify_object(ObjectHandle{i})) { ++verified; }
+    }
+    return verified;
 }
 
 std::size_t Reader::read_direct(std::size_t file_index, std::uint64_t file_offset,
                                 std::span<std::byte> destination) const {
     return impl_->file(file_index).read_direct(file_offset, destination);
 }
+
+std::vector<std::size_t> Reader::read_direct_batch(std::size_t file_index,
+                                                   std::span<const DirectReadOp> ops) const {
+    return impl_->file(file_index).read_direct_batch(ops);
+}
+
+#ifndef _WIN32
+int Reader::direct_fd(std::size_t file_index) const { return impl_->file(file_index).direct_fd(); }
+bool Reader::is_o_direct(std::size_t file_index) const {
+    (void)impl_->file(file_index).direct_fd();
+    return impl_->file(file_index).is_o_direct();
+}
+#endif
 
 } // namespace ninfer::artifact

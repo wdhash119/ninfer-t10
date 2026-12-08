@@ -7,7 +7,7 @@
 namespace ninfer::artifact {
 
 [[nodiscard]] QType parse_format(std::string_view name);
-[[nodiscard]] QuantLayout parse_layout(std::string_view name);
+[[nodiscard]] QuantLayout parse_layout(std::string_view name, bool allow_prepacked = false);
 [[nodiscard]] std::string_view format_name(QType format) noexcept;
 [[nodiscard]] std::string_view layout_name(QuantLayout layout) noexcept;
 

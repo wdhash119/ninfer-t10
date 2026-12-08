@@ -26,7 +26,8 @@ std::string lower(std::string text) {
 }
 
 bool is_artifact(const std::filesystem::path& path) {
-    return path.extension() == ".ninfer" && std::filesystem::is_regular_file(path);
+    const auto ext = path.extension();
+    return (ext == ".ninfer" || ext == ".ninfer-bundle") && std::filesystem::is_regular_file(path);
 }
 
 std::vector<std::string> split_aliases(const std::string& value) {

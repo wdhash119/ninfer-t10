@@ -7,6 +7,7 @@ namespace ninfer::artifact {
 struct TensorObject;
 
 // Interpret and validate a requested tensor's complete encoded parent.
-[[nodiscard]] WeightGeometry describe_tensor(const TensorObject& object);
+[[nodiscard]] WeightGeometry describe_tensor(const TensorObject& object,
+                                             bool allow_prepacked = false);
 
 } // namespace ninfer::artifact

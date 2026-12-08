@@ -37,9 +37,6 @@ std::size_t page_bytes() noexcept {
 #endif
 }
 
-// Rewrites a byte of every page in [first, last) on several threads, which faults in the pages
-// nobody wrote; a page a writer filled keeps its bytes. Registration would fault them in on its
-// one thread.
 void touch_pages(std::byte* data, std::size_t first, std::size_t last) {
     const std::size_t page  = page_bytes();
     const std::size_t begin = first / page, pages = (last + page - 1) / page - begin;
@@ -57,7 +54,6 @@ void touch_pages(std::byte* data, std::size_t first, std::size_t last) {
             threads.emplace_back(touch, pages * i / count, pages * (i + 1) / count);
         }
     } catch (...) {
-        // Fewer threads only slow the touch; this thread finishes the share it could not hand out.
         touch(pages * (threads.size() + 1) / count, pages);
     }
     touch(0, pages / count);
@@ -80,6 +76,11 @@ HostPages::HostPages(std::size_t bytes) {
     void* mapping =
         mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapping == MAP_FAILED) { throw std::bad_alloc(); }
+#    if defined(MADV_HUGEPAGE)
+    // Back large pinned/mapped weight arenas with 2 MiB transparent huge pages to minimize TLB
+    // misses during host/DMA streaming.
+    if (bytes >= (2ULL << 20)) { (void)madvise(mapping, bytes, MADV_HUGEPAGE); }
+#    endif
 #endif
     data_          = static_cast<std::byte*>(mapping);
     bytes_         = bytes;
@@ -114,10 +115,9 @@ std::size_t HostPages::pin_prefix(std::span<const std::size_t> ends, std::size_t
                                   bool device_mapped, std::size_t refusal_headroom,
                                   std::size_t floor) {
     if (!registrations_.empty()) { throw std::logic_error("HostPages: the block is pinned"); }
-    // Two registrations may not share a page, so each part but the block's last ends on one.
     const std::size_t page = page_bytes();
     ranges_.reserve(ends.size());
-    std::vector<std::size_t> pinned_before; // `pinned` before each registration
+    std::vector<std::size_t> pinned_before;
     pinned_before.reserve(ends.size());
     std::size_t pinned = 0, registered = 0;
     bool refused = false;
@@ -153,7 +153,6 @@ std::size_t HostPages::pin_prefix(std::span<const std::size_t> ends, std::size_t
             pinned_before.pop_back();
         }
     }
-    // The pages past the pinned bytes go back; one a pinned part shares stays.
     const std::size_t kept = (pinned + page - 1) / page * page;
     if (kept < mapping_bytes_) {
 #ifdef _WIN32
