@@ -346,6 +346,26 @@ check. With 131K/4-way Vision/rk4v4 serving, the mesh measured 84.9/134.3/189.5 
 1/2/4 clients. The comparable TP4 no-MTP arm measured 167.5 at four clients. See
 [the T10 mesh report](performance/tesla-t10-qwen4-tp2pp2-2026-12-06.md).
 
+On four T10s the mesh's long-context arm keeps the Vision tower in host memory
+(`--vision-residency overlay`): on this model that frees 1.62 GiB on the constrained card (weights
+6.82 to 5.99 GiB, workspace 3.72 to 2.92 GiB) and costs a measured nothing on the image path - one
+image still answers in 1.5 s with the same bytes as the resident tower. The same shape therefore
+starts at 512K per request and four lanes with 2.24 GiB free instead of 619.6 MiB, and 576K over four
+lanes starts (1.45 GiB) and runs, at a 112 MiB steady floor. Measurements, the prefill and decode
+round accounting, and the negative results (`--prefill-cublas` inert, chunk 8192 clamped to 4096,
+`--no-cuda-graph` +6.2% only at one lane) are in
+[the 2026-12-07 report](performance/tesla-t10-qwen4-vision-overlay-2026-12-07.md).
+
+Speculation is off on this box on purpose. Measured across the whole ladder the engine accepts for
+this artifact - `--spec mtp` with 1, 2 and 4 drafts, with `--adaptive-mtp`, with `--draft-min-p`, on
+creative and on boilerplate output, at one and four lanes - the best draft arm sits 26% under
+`--spec none` single-stream (61 against 82 tok/s) and 39% under at four lanes, at an accept of 0.78-0.81
+for one draft. A draft round costs 2.42 target passes (the MTP head is a separate pass over the split
+bf16 lm_head, one column per sequence, with pinned-host staging between steps), so break-even needs an
+accept above 1.42. A block drafter would change the arithmetic; no Qwen4 drafter exists for
+`--spec dflash2`, and `--spec ngram` / `--spec hybrid` are not backends in this family. See
+[the speculative-decoding report](tesla-t10-qwen4-speculative-decoding-2026-12-07.md).
+
 ## Checks on the release
 
 On one RTX A6000 (48 GB, 300 W of 300 W, driver 595.112.07, CUDA 13.4.3, the build for
