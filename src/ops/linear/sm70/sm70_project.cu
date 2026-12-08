@@ -111,8 +111,33 @@ void project(const Activation& x, const Weight& w, std::span<const Destination> 
                     epilogue.set[epilogue.count++] = d;
                 }
                 epilogue.factor = row_factor(w);
-                product(x16, saturation, columns, w.n, w.k, dequantize, epilogue, x.scratch,
-                        stream);
+                if (w.qtype == QType::FP16) {
+                    // Pre-packed FP16 derived view: feed cuBLAS FP16 Tensor Cores directly with
+                    // zero BF16->FP16 conversion and zero weight-slab copy!
+                    const std::int32_t slab = slab_rows(w.n, w.k);
+                    auto* plane             = reinterpret_cast<float*>(
+                        static_cast<std::byte*>(x.scratch) +
+                        (static_cast<std::size_t>(slab) * static_cast<std::size_t>(w.k) *
+                             sizeof(__half) +
+                         255) /
+                            256 * 256);
+                    constexpr int kThreads = 256;
+                    const auto* f16_w      = static_cast<const __half*>(w.qdata);
+                    for (std::int32_t row0 = 0; row0 < w.n; row0 += slab) {
+                        const std::int32_t count = std::min(slab, w.n - row0);
+                        const __half* slice      = f16_w + static_cast<std::size_t>(row0) * w.k;
+                        gemm(slice, count, w.k, x16, columns, plane, count, stream);
+                        const dim3 grid(
+                            static_cast<unsigned>((count + kThreads - 1) / kThreads),
+                            static_cast<unsigned>(std::min<std::int32_t>(columns, 65535)));
+                        epilogue_kernel<DestinationEpilogue><<<grid, kThreads, 0, stream>>>(
+                            plane, slice, saturation, count, columns, row0, epilogue);
+                        CUDA_CHECK(cudaGetLastError());
+                    }
+                } else {
+                    product(x16, saturation, columns, w.n, w.k, dequantize, epilogue, x.scratch,
+                            stream);
+                }
             });
 }
 

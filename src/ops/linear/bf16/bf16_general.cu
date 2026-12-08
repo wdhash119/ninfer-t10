@@ -168,6 +168,53 @@ void bf16_general_vector_together(const Tensor& x, std::span<const Bf16VectorPro
     }
 }
 
+namespace {
+
+template <int T, class Out>
+void launch_fp16_gemv(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    const std::int32_t N = weight.n;
+    fp16_general_gemv_kernel<T, Out>
+        <<<static_cast<unsigned>((N + kGemvWarps - 1) / kGemvWarps), kGemvWarps * 32, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), static_cast<const __half*>(weight.qdata),
+            static_cast<Out*>(out.data), N, weight.k);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class Out, int T = 1>
+void launch_fp16_gemv_width(std::int32_t tokens, const Tensor& x, const Weight& weight,
+                            Tensor& out, cudaStream_t stream) {
+    if constexpr (T < kGemvMaxTokens) {
+        if (tokens != T) {
+            return launch_fp16_gemv_width<Out, T + 1>(tokens, x, weight, out, stream);
+        }
+    }
+    launch_fp16_gemv<T, Out>(x, weight, out, stream);
+}
+
+template <class Out>
+void fp16_general_gemm_as(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    const std::int32_t N = weight.n;
+    const std::int32_t K = weight.k;
+    const std::int32_t T = x.ne[1];
+    if (T <= kGemvMaxTokens && K % 8 == 0 && aligned16(x.data) && aligned16(weight.qdata)) {
+        return launch_fp16_gemv_width<Out>(T, x, weight, out, stream);
+    }
+    const dim3 grid(static_cast<unsigned>((N + kTileN - 1) / kTileN),
+                    static_cast<unsigned>((T + kTileT - 1) / kTileT));
+    fp16_general_gemm_kernel<Out><<<grid, kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const __half*>(weight.qdata),
+        static_cast<Out*>(out.data), N, K, T);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+void fp16_general_dispatch(const Tensor& x, const Weight& weight, Tensor& out,
+                           cudaStream_t stream) {
+    if (out.dtype == DType::FP32) { return fp16_general_gemm_as<float>(x, weight, out, stream); }
+    fp16_general_gemm_as<__nv_bfloat16>(x, weight, out, stream);
+}
+
 [[nodiscard]] Bf16Launch select_bf16_general_launch(std::int32_t tokens) {
     (void)tokens;
     return &bf16_general_gemm;

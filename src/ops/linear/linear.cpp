@@ -103,7 +103,7 @@ bool sm70_route(const Tensor& x, const Weight& w, LinearPolicy policy,
 }
 
 bool turing_bf16_route(const Weight& w, std::int32_t tokens, const WorkspaceArena* workspace) {
-    return current_device_turing() && w.qtype == QType::BF16 &&
+    return current_device_turing() && (w.qtype == QType::BF16 || w.qtype == QType::FP16) &&
            w.layout == QuantLayout::Contiguous && w.qdata != nullptr && w.k % 2 == 0 &&
            tokens >= 32 && workspace != nullptr;
 }
@@ -211,6 +211,9 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
     case QType::BF16:
         detail::bf16_dispatch(x, w, out, policy, stream);
         return;
+    case QType::FP16:
+        detail::fp16_general_dispatch(x, w, out, stream);
+        return;
     case QType::NVFP4:
         detail::nvfp4_dispatch(x, w, out, policy, workspace, stream);
         return;
@@ -267,6 +270,8 @@ std::size_t linear_route_workspace_bytes(QType qtype, std::int32_t output_rows,
         (void)detail::select_bf16_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_bf16_launch(output_rows, input_rows, max_tokens, policy);
         return 0;
+    case QType::FP16:
+        return 0;
     case QType::NVFP4:
         return detail::nvfp4_linear_workspace_capacity_bytes(output_rows, input_rows, policy,
                                                              min_tokens, max_tokens);
@@ -299,8 +304,8 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     const auto routes = [&](std::int32_t lo, std::int32_t hi) {
         return linear_route_workspace_bytes(qtype, output_rows, input_rows, policy, lo, hi);
     };
-    if (qtype == QType::BF16 && current_device_turing() && input_rows % 2 == 0 &&
-        max_tokens >= 32) {
+    if ((qtype == QType::BF16 || qtype == QType::FP16) && current_device_turing() &&
+        input_rows % 2 == 0 && max_tokens >= 32) {
         return std::max(routes(min_tokens, max_tokens),
                         detail::sm70::workspace_bytes(output_rows, input_rows, max_tokens));
     }
@@ -420,6 +425,7 @@ bool linear_columns_together(const Weight& w, std::int32_t columns) {
 bool linear_writes_fp32(QType format) noexcept {
     switch (format) {
     case QType::BF16:
+    case QType::FP16:
     case QType::Q4_G64_FP16:
     case QType::Q5_G64_FP16:
     case QType::Q6_G64_FP16:

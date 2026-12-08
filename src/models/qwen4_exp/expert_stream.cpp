@@ -5,6 +5,7 @@
 #include "core/expert_direct.h"
 #include "core/expert_mirror.h"
 #include "core/file_read_error.h"
+#include "core/file_read_queue.h"
 #include "core/pinned_memory.h"
 #include "models/qwen4_exp/read_pool.h"
 
@@ -117,6 +118,7 @@ private:
 // One read of a staged batch.
 struct Read {
     const File* file       = nullptr;
+    std::size_t file_index = 0;
     std::uint64_t offset   = 0;
     std::byte* destination = nullptr;
     std::size_t bytes      = 0;
@@ -184,7 +186,9 @@ struct ExpertStream::Impl {
     };
 
     std::vector<Read> batch_reads;
+    std::vector<QueuedFileRead> queued_reads;
     std::vector<Copy> batch_copies;
+    std::unique_ptr<FileReadQueue> io_queue;
     // Direct reads (core/expert_direct.h): a window per rank that serves layers, by rank, in place
     // of the host staging (its halves at the same offsets); the batch's reads, by window file (the
     // artifact's files, then a drive mirror's).
@@ -271,7 +275,15 @@ struct ExpertStream::Impl {
                 }
             }
         }
-        if (windows.empty()) { staging = std::make_unique<PinnedHostBuffer>(2 * kStagingHalf); }
+        if (windows.empty()) {
+            staging = std::make_unique<PinnedHostBuffer>(2 * kStagingHalf);
+            std::vector<std::filesystem::path> all = paths;
+            const auto mirror                      = expert_mirror_files(paths, disk.mirror);
+            all.insert(all.end(), mirror.begin(), mirror.end());
+            if (!all.empty()) {
+                io_queue = FileReadQueue::open(all, /*direct=*/false, 64);
+            }
+        }
         half_done.resize(device.size());
         if (!on_rank.empty()) { half_rank.fill(on_rank.begin()->first); }
         for (const auto& [rank, members] : on_rank) {
@@ -401,6 +413,15 @@ struct ExpertStream::Impl {
         try {
             if (!windows.empty()) {
                 if (!direct_batch.empty()) { windows.at(half_rank[half])->read(direct_batch); }
+            } else if (io_queue && batch_reads.size() > 1) {
+                queued_reads.clear();
+                queued_reads.reserve(batch_reads.size());
+                for (const Read& read : batch_reads) {
+                    queued_reads.push_back(
+                        {read.file_index, read.offset,
+                         {reinterpret_cast<std::uint8_t*>(read.destination), read.bytes}});
+                }
+                io_queue->read(queued_reads);
             } else {
                 reads.run(batch_reads.size(), [&](std::size_t i) {
                     const Read& read = batch_reads[i];
@@ -564,12 +585,12 @@ struct ExpertStream::Impl {
                     std::uint64_t at  = 0;
                     for (const auto& run : location.runs) {
                         if (run.bytes == 0) { continue; }
-                        const auto& copies =
-                            mirror_files.empty() || expert_mirror_copy(run.offset) == 0
-                                ? files
-                                : mirror_files;
-                        batch_reads.push_back({copies.at(run.file).get(), run.offset, buffer + at,
-                                               static_cast<std::size_t>(run.bytes)});
+                        const bool mirrored =
+                            !mirror_files.empty() && expert_mirror_copy(run.offset) == 1;
+                        const auto& copies = mirrored ? mirror_files : files;
+                        batch_reads.push_back({copies.at(run.file).get(),
+                                               run.file + (mirrored ? files.size() : 0), run.offset,
+                                               buffer + at, static_cast<std::size_t>(run.bytes)});
                         at += run.bytes;
                     }
                     batch_copies.push_back(

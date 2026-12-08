@@ -291,6 +291,7 @@ bool dequantizable_format(QType format) {
     case QType::Q8_G32_FP16:
     case QType::T2_G128_FP16:
     case QType::BF16:
+    case QType::FP16:
     case QType::FP8_E4M3FN_ROW_BF16:
     case QType::NVFP4:
         return true;
@@ -311,6 +312,7 @@ bool dequantizable(const Weight& w) {
     case QType::Q6_G64_FP16:
         return row_split(w) && w.qhigh != nullptr;
     case QType::BF16:
+    case QType::FP16:
         return w.layout == QuantLayout::Contiguous && w.qdata != nullptr;
     case QType::FP8_E4M3FN_ROW_BF16:
         return w.layout == QuantLayout::RowScale && w.qdata != nullptr && w.scales != nullptr;
@@ -346,6 +348,14 @@ void dequantize_rows(const Weight& w, std::int32_t row0, std::int32_t rows, __ha
         bf16_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(w.qdata), row0, w.k, count, out);
         CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    case QType::FP16: {
+        const std::size_t bytes = static_cast<std::size_t>(rows) * static_cast<std::size_t>(w.k) *
+                                  sizeof(__half);
+        const auto* src = static_cast<const __half*>(w.qdata) +
+                          static_cast<std::size_t>(row0) * static_cast<std::size_t>(w.k);
+        CUDA_CHECK(cudaMemcpyAsync(out, src, bytes, cudaMemcpyDeviceToDevice, stream));
         return;
     }
     case QType::FP8_E4M3FN_ROW_BF16: {

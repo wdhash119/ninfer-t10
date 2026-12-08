@@ -5382,7 +5382,12 @@ struct Executor::Impl {
         const auto row_b = static_cast<std::int32_t>(options.ngram->layout.row_bytes);
         const Tensor rows(columns(rank.rows, row_b * heads, part.column, 1), DType::U8,
                           {row_b, heads * part.count});
-        ops::ngram_embed_rows(rows, options.ngram->format, heads, in.embedding, s);
+        if (options.ngram->tiered) {
+            ops::ngram_embed_tiered_rows(rows, options.ngram->hot_format,
+                                         options.ngram->cold_format, heads, in.embedding, s);
+        } else {
+            ops::ngram_embed_rows(rows, options.ngram->format, heads, in.embedding, s);
+        }
         const ProjectionInto both[] = {{&p.key, &in.key}, {&p.value, &in.value}};
         project_together(both, in.embedding, workspace, s);
     }

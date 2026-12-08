@@ -1,6 +1,7 @@
 #include "runtime/engine/qwen4_exp_core.h"
 
 #include "artifact/formats.h"
+#include "artifact/bundle.h"
 #include "artifact/reader.h"
 #include "core/arena.h"
 #include "core/device_buffer.h"
@@ -156,12 +157,18 @@ std::uint64_t unit_key(const models::qwen3_5::VisionItem& item, std::size_t unit
 } // namespace
 
 bool is_qwen4_exp_artifact(const std::filesystem::path& path) {
-    if (path.extension() != ".ninfer") { return false; }
+    std::filesystem::path effective = path;
+    if (artifact::is_bundle_path(effective)) {
+        try {
+            effective = artifact::resolve_bundle(effective).base_artifact;
+        } catch (const std::exception&) { return false; }
+    }
+    if (effective.extension() != ".ninfer") { return false; }
     std::error_code error;
-    if (!std::filesystem::is_regular_file(path, error)) { return false; }
+    if (!std::filesystem::is_regular_file(effective, error)) { return false; }
     std::optional<artifact::Reader> reader;
     try {
-        reader.emplace(path);
+        reader.emplace(effective);
     } catch (const std::exception&) { return false; }
     if (models::qwen4_exp::is_ngram_table_artifact(*reader)) {
         throw std::invalid_argument(path.string() +
@@ -357,6 +364,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             } else if (ngram->hot_profile) {
                 ngram_read.hot_rows = std::move(ngram->hot_profile->rows);
                 ngram->hot_profile.reset();
+            } else if (ngram->tiered) {
+                // Tiered PLE artifacts store their hot bitmap on disk; ram-hot streams table_hot
+                // sequentially without needing an external profile.
             } else {
                 throw std::invalid_argument("--ngram-residency ram-hot needs a profile in the "
                     "table artifact or --ngram-hot-profile PATH (ninfer-ngram-profile makes one)");

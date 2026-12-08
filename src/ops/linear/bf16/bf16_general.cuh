@@ -8,6 +8,7 @@
 // 16-byte rows take the GEMV form instead: one warp per output row streams the row once.
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -232,6 +233,143 @@ __global__ void __launch_bounds__(kGemvWarps * 32)
     const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x & 31);
     if (row >= n) { return; }
     bf16_general_gemv_row<T, Out>(x, weight, out, n, K, row, lane);
+}
+
+// Native FP16-weight GEMV / GEMM for SM75 pre-packed FP16 derived views (BF16 activations,
+// FP32 accumulation, BF16 or FP32 output).
+__device__ __forceinline__ void unpack_fp16x8(uint4 v, float out[8]) {
+    const __half2 h0 = *reinterpret_cast<const __half2*>(&v.x);
+    const __half2 h1 = *reinterpret_cast<const __half2*>(&v.y);
+    const __half2 h2 = *reinterpret_cast<const __half2*>(&v.z);
+    const __half2 h3 = *reinterpret_cast<const __half2*>(&v.w);
+    const float2 f0  = __half22float2(h0);
+    const float2 f1  = __half22float2(h1);
+    const float2 f2  = __half22float2(h2);
+    const float2 f3  = __half22float2(h3);
+    out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+    out[4] = f2.x; out[5] = f2.y; out[6] = f3.x; out[7] = f3.y;
+}
+
+template <class Out>
+__global__ void fp16_general_gemm_kernel(const __nv_bfloat16* __restrict__ x,
+                                         const __half* __restrict__ weight, Out* __restrict__ out,
+                                         std::int32_t N, std::int32_t K, std::int32_t T) {
+    __shared__ __half ws[kTileN][kTileK + 1];
+    __shared__ __nv_bfloat16 wx[kTileT][kTileK + 1];
+
+    const std::int32_t out_row0 = static_cast<std::int32_t>(blockIdx.x) * kTileN;
+    const std::int32_t token0   = static_cast<std::int32_t>(blockIdx.y) * kTileT;
+    const std::int32_t tid      = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t ty       = tid / kThreadCols;
+    const std::int32_t tx       = tid % kThreadCols;
+
+    float acc[kRowsPerThread][kColsPerThread] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+    for (std::int32_t k0 = 0; k0 < K; k0 += kTileK) {
+        for (std::int32_t idx = tid; idx < kTileN * kTileK; idx += kThreads) {
+            const std::int32_t rn = idx / kTileK;
+            const std::int32_t rk = idx % kTileK;
+            const std::int32_t gn = out_row0 + rn;
+            const std::int32_t gk = k0 + rk;
+            ws[rn][rk] = (gn < N && gk < K) ? weight[static_cast<std::int64_t>(gn) * K + gk]
+                                            : __float2half(0.0f);
+        }
+        for (std::int32_t idx = tid; idx < kTileT * kTileK; idx += kThreads) {
+            const std::int32_t rt = idx / kTileK;
+            const std::int32_t rk = idx % kTileK;
+            const std::int32_t gt = token0 + rt;
+            const std::int32_t gk = k0 + rk;
+            wx[rt][rk] = (gt < T && gk < K) ? x[static_cast<std::int64_t>(gt) * K + gk]
+                                            : __float2bfloat16(0.0f);
+        }
+        __syncthreads();
+#pragma unroll
+        for (std::int32_t kk = 0; kk < kTileK; ++kk) {
+            float wv[kRowsPerThread];
+#pragma unroll
+            for (int r = 0; r < kRowsPerThread; ++r) {
+                wv[r] = __half2float(ws[ty * kRowsPerThread + r][kk]);
+            }
+            float xv[kColsPerThread];
+#pragma unroll
+            for (int c = 0; c < kColsPerThread; ++c) {
+                xv[c] = __bfloat162float(wx[tx * kColsPerThread + c][kk]);
+            }
+#pragma unroll
+            for (int r = 0; r < kRowsPerThread; ++r) {
+#pragma unroll
+                for (int c = 0; c < kColsPerThread; ++c) {
+                    acc[r][c] = fmaf(wv[r], xv[c], acc[r][c]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    for (int r = 0; r < kRowsPerThread; ++r) {
+        const std::int32_t gn = out_row0 + ty * kRowsPerThread + r;
+        if (gn >= N) { continue; }
+        for (int c = 0; c < kColsPerThread; ++c) {
+            const std::int32_t gt = token0 + tx * kColsPerThread + c;
+            if (gt >= T) { continue; }
+            store_result(out + static_cast<std::int64_t>(gt) * N + gn, acc[r][c]);
+        }
+    }
+}
+
+template <int T, class Out>
+__global__ void __launch_bounds__(kGemvWarps * 32)
+    fp16_general_gemv_kernel(const __nv_bfloat16* __restrict__ x,
+                             const __half* __restrict__ weight, Out* __restrict__ out,
+                             std::int32_t N, std::int32_t K) {
+    const std::int32_t row  = static_cast<std::int32_t>(blockIdx.x) * kGemvWarps +
+                              static_cast<std::int32_t>(threadIdx.x >> 5);
+    const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x & 31);
+    if (row >= N) { return; }
+    const std::int32_t vectors = K >> 3;
+    const auto* wrow = reinterpret_cast<const uint4*>(weight + static_cast<std::int64_t>(row) * K);
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) { acc[t] = 0.0f; }
+    for (std::int32_t first = lane; first < vectors; first += 32 * kGemvFlight) {
+        uint4 wv[kGemvFlight];
+#pragma unroll
+        for (int i = 0; i < kGemvFlight; ++i) {
+            wv[i] = first + 32 * i < vectors ? wrow[first + 32 * i] : uint4{};
+        }
+        float wf[kGemvFlight][8];
+#pragma unroll
+        for (int i = 0; i < kGemvFlight; ++i) { unpack_fp16x8(wv[i], wf[i]); }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const auto* xt =
+                reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * K) + first;
+            uint4 xv[kGemvFlight];
+#pragma unroll
+            for (int i = 0; i < kGemvFlight; ++i) {
+                xv[i] = first + 32 * i < vectors ? xt[32 * i] : uint4{};
+            }
+#pragma unroll
+            for (int i = 0; i < kGemvFlight; ++i) {
+                if (first + 32 * i >= vectors) { break; }
+                float xf[8];
+                unpack_bf16x8(xv[i], xf);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) { acc[t] = fmaf(wf[i][e], xf[e], acc[t]); }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], offset);
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            store_result(out + static_cast<std::int64_t>(t) * N + row, acc[t]);
+        }
+    }
 }
 
 } // namespace ninfer::ops::detail

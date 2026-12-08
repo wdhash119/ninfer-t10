@@ -3,6 +3,7 @@
 // depend on the token and its predecessors only, so no model runs), and the share of a held-out
 // corpus's row reads a profile's leading rows serve at a range of RAM budgets.
 
+#include "artifact/bundle.h"
 #include "artifact/reader.h"
 #include "core/io_priority.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
@@ -155,7 +156,9 @@ struct Hash {
     std::uint64_t iq4_row_bytes = 0; // the family's gguf_iq4_nl row
 
     explicit Hash(const std::filesystem::path& model) {
-        const artifact::Reader reader(model);
+        const auto effective_model =
+            artifact::is_bundle_path(model) ? artifact::resolve_bundle(model).base_artifact : model;
+        const artifact::Reader reader(effective_model);
         const auto& text    = reader.directory().component("text");
         const bool deepseek = reader.directory().components.contains("engram");
         const auto object   = [&](const char* role) {
