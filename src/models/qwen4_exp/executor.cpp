@@ -1250,8 +1250,6 @@ struct Executor::Impl {
     std::vector<RankState> ranks;
     std::vector<SequenceState> sequences;
     ImageFloors image_floors;
-    // A layer's index in its rank's Gated DeltaNet pool, and in its rank's indexer records.
-    std::vector<std::uint32_t> gdn_local, qsa_local;
     // MTP speculative decoding (options.draft_tokens > 0). The MTP layer's index in the per-layer
     // route records, expert cache and expert stream is num_hidden_layers.
     std::optional<MtpPlan> mtp;
@@ -4025,7 +4023,6 @@ struct Executor::Impl {
     // Each rank's Gated DeltaNet layers keep their state in one pool with a slot per sequence,
     // the layout the replay fold of a speculative commit reads.
     void allocate_gdn_pools() {
-        gdn_local.assign(layers.size(), 0);
         std::vector<std::uint32_t> count(ranks.size(), 0);
         std::vector<const GdnPlan*> geometry(ranks.size(), nullptr);
         for (RankState& rank : ranks) {
@@ -4122,7 +4119,6 @@ struct Executor::Impl {
         const std::uint64_t index_rows =
             std::uint64_t(config.indexer_n_heads + 1) * config.indexer_head_dim;
         const std::uint64_t stack_width = std::uint64_t(config.hc_count) * config.hidden_size;
-        qsa_local.assign(layers.size(), 0);
         std::vector<std::uint32_t> attention(ranks.size(), 0);
         for (RankState& rank : ranks) {
             rank.qsa_local.assign(layers.size(), 0);
@@ -5796,7 +5792,7 @@ struct Executor::Impl {
             if (part.column != record_row(part) * width) { return nullptr; }
         }
         return rank.records
-            ->layer(static_cast<std::int32_t>(gdn_local[index]),
+            ->layer(static_cast<std::int32_t>(rank.gdn_local[index]),
                     static_cast<std::int32_t>(verified.size()), width)
             .conv.data;
     }
@@ -5929,7 +5925,7 @@ struct Executor::Impl {
             parts.size() < 2 || parts.size() > 64 || slots.size() < parts.size()) {
             return false;
         }
-        const Tensor pool = rank.gdn->layer_view(gdn_local[index]).recurrent;
+        const Tensor pool = rank.gdn->layer_view(rank.gdn_local[index]).recurrent;
         if (pool.dtype != DType::FP32) { return false; }
         const std::size_t stride = pool.bytes() / std::size_t(pool.ne[3]);
         for (std::size_t k = 0; k < parts.size(); ++k) {
@@ -5950,7 +5946,7 @@ struct Executor::Impl {
                                              RankState& rank, std::span<const Part> parts,
                                              const StateOf& state_of) const {
         if (plan.gdn->convolution.dtype != DType::BF16) { return false; }
-        const Tensor pool = rank.gdn->layer_view(gdn_local[index]).conv;
+        const Tensor pool = rank.gdn->layer_view(rank.gdn_local[index]).conv;
         if (pool.dtype != DType::BF16 || pool.ne[0] != plan.gdn->qkv.rows ||
             pool.ne[1] != static_cast<std::int32_t>(config.linear_conv_kernel_dim - 1)) {
             return false;
@@ -5989,7 +5985,7 @@ struct Executor::Impl {
         Tensor q(columns(p.q, kd, column, 2), DType::BF16, {kd, b});
         Tensor k(columns(p.k, kd, column, 2), DType::BF16, {kd, b});
         Tensor v(columns(p.v, vd, column, 2), DType::BF16, {vd, b});
-        Tensor states = rank.gdn->layer_view(gdn_local[index]).conv;
+        Tensor states = rank.gdn->layer_view(rank.gdn_local[index]).conv;
         const Tensor slots(static_cast<std::int32_t*>(rank.part_slots.p) + column, DType::I32, {b});
         if (!gates_in_convolution(plan.loop ? &*plan.loop : nullptr)) {
             ops::causal_conv1d_silu_split_slots(qkv, g.convolution, states, slots, q, k, v, s);
@@ -6030,7 +6026,7 @@ struct Executor::Impl {
         const Tensor gate(p.gate + std::size_t(nv) * std::size_t(column), DType::FP32, {nv, 1, b});
         const Tensor beta(p.beta + std::size_t(nv) * std::size_t(column), DType::FP32, {nv, 1, b});
         Tensor o(columns(p.o, vd, column, 2), DType::BF16, {dh, nv, 1, b});
-        Tensor states = rank.gdn->layer_view(gdn_local[index]).recurrent;
+        Tensor states = rank.gdn->layer_view(rank.gdn_local[index]).recurrent;
         const Tensor slots(static_cast<std::int32_t*>(rank.part_slots.p) + column, DType::I32, {b});
         ops::gated_delta_net_batch_update(q, k, v, gate, beta, 1.0F / std::sqrt(float(dh)), true,
                                           states, slots, slots, o, s);
@@ -8272,7 +8268,7 @@ struct Executor::Impl {
         });
         const bool pipelined = model.stages().stages() >= 2 && t > kVectorTokens && !verifying &&
                                branch_origin == nullptr && !decode_graph && !verify_graph &&
-                               !hybrid;
+                               !hybrid && !mtp && !drafter;
         const bool async_stage1 =
             pipelined && model.stages().stages() == 2 && !has_mrope && !misses && !cache &&
             stage1_thread.joinable();

@@ -19,7 +19,8 @@ namespace ninfer::product {
 
 // The help lines of the options, in the 32-column layout of ninfer's and ninfer-serve's help.
 inline constexpr const char* kNgramTableHelp =
-    "  --ngram-table PATH            Qwen3.8-Flash-Next's n-gram table or DeepSeek-V4.1's\n"
+    "  --ngram-table PATH | --ple-table PATH\n"
+    "                                Qwen3.8-Flash-Next's n-gram / PLE table or DeepSeek-V4.1's\n"
     "                                Engram table artifact, for a model published\n"
     "                                without its table; for Flash-Next any table of\n"
     "                                the model's shape, in any row format\n"
@@ -66,7 +67,7 @@ inline std::uint64_t parse_ngram_count(std::string_view text, std::string_view o
 // `value()`; false leaves it to the caller.
 template <class Value>
 bool parse_ngram_table_option(std::string_view option, NgramTableOptions& out, Value&& value) {
-    if (option == "--ngram-table") {
+    if (option == "--ngram-table" || option == "--ple-table") {
         out.path     = std::string(value());
         out.disabled = false;
     } else if (option == "--no-ngram-table") {

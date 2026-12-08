@@ -378,6 +378,10 @@ int main(int argc, char** argv) {
         // OWNER/REPO[:FILE] names an artifact on the Hugging Face Hub, fetched into its cache.
         cli.artifact_path = ninfer::product::hub::resolve_artifact(
             cli.artifact_path.string(), [&](const std::string& line) { logger->info("{}", line); });
+        for (auto& overlay : cli.component_overlays) {
+            overlay = ninfer::product::hub::resolve_artifact(
+                overlay.string(), [&](const std::string& line) { logger->info("{}", line); });
+        }
         if (!cli.loop_depth.adapter.empty()) {
             cli.loop_depth.adapter = ninfer::product::hub::resolve_artifact(
                 cli.loop_depth.adapter.string(),
@@ -429,6 +433,7 @@ int main(int argc, char** argv) {
         engine_options.kv_cache                 = cli.kv_cache;
         engine_options.kv_cache_automatic       = cli.kv_cache_automatic;
         engine_options.loop_kv                  = cli.loop_kv;
+        engine_options.component_overlays       = cli.component_overlays;
         engine_options.loop_depth               = cli.loop_depth;
         engine_options.kvmem                    = cli.kvmem;
         engine_options.speculative              = cli.speculative;

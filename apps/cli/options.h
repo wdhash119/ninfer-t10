@@ -62,6 +62,7 @@ struct Options {
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     bool kv_cache_automatic = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
     LoopKvCache loop_kv     = LoopKvCache::PerPass; // Inkling 2: --loop-kv
+    std::vector<std::filesystem::path> component_overlays;
     LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-omega, --loop-cd-ref
     KvmemOptions kvmem;
     std::optional<KvmemRequestPolicy> layerwise_request;

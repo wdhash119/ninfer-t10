@@ -192,7 +192,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                                     "several with --tensor-parallel");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path);
+    const artifact::Reader reader(options.artifact_path, all_artifact_overlays(options));
     if (options.enable_vision && !models::inkling2::has_vision(reader)) {
         throw std::invalid_argument("--vision: the artifact holds no Inkling 2 vision tower "
                                     "(convert with --components text,vision)");

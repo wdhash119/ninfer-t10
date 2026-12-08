@@ -10,6 +10,7 @@
 #include "product/logging/startup_log.h"
 #include "product/hub/hub.h"
 #include "product/kv_resident_options.h"
+#include "product/component_overlay_options.h"
 #include "product/loop_depth_options.h"
 #include "product/loop_kv_options.h"
 #include "product/launch_config/launch_config.h"
@@ -82,6 +83,7 @@ struct Options {
     ninfer::NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident;
     ninfer::LoopKvCache loop_kv = ninfer::LoopKvCache::PerPass; // Inkling 2: --loop-kv
+    std::vector<std::filesystem::path> component_overlays;
     ninfer::LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-*
 #if defined(NINFER_SM8X_COMPAT)
     // FP8 E4M3 KV attention has no SM86 implementation, so the upstream default would fail at
@@ -135,12 +137,13 @@ std::string usage_text() {
            "       [--expert-dma-share F] [--expert-cpu-threads N] [--expert-cache-adaptive]\n"
            "       [--expert-misses staged|mapped] [--expert-tail-skip N]\n"
            "       [--expert-prefill-buffers 1|2] [--expert-host-mib N] [--expert-route-bias B]\n"
-           "       [--ngram-table PATH] [--ngram-residency disk|ram|ram-hot] [--ngram-lock]\n"
+           "       [--ngram-table PATH|--ple-table PATH] [--ngram-residency disk|ram|ram-hot] [--ngram-lock]\n"
            "       [--ngram-io buffered|direct|mmap] [--ngram-io-depth N] [--ngram-ram-mib N]\n"
            "       [--ngram-hot-profile PATH] [--no-ngram-table] [--ngram-dedupe on|off]\n"
            "       [--iq1m-experts matrix|vector]\n"
            "       [--kv-resident N|all|auto]   (Qwen3.8-Flash-Next)\n"
            "       [--loop-kv per-pass|last-full|last-all]   (Inkling 2; lossy past per-pass)\n"
+           "       [--overlay PATH] [--vision-model PATH] [--draft-overlay PATH]\n"
            "       [--loop-adapter PATH] [--loop-passes N] [--loop-cd-omega X|auto]\n"
            "       [--loop-cd-ref prev|first] [--loop-cd-mode hidden|logits|adaptive]\n"
            "                                    (LoopCD scores every token)\n"
@@ -339,6 +342,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                        option, out.kv_resident, [&] { return value(option.data()); })) {
         } else if (ninfer::product::parse_loop_kv_option(
                        option, out.loop_kv, [&] { return value(option.data()); })) {
+        } else if (ninfer::product::parse_component_overlay_option(
+                       option, out.component_overlays, [&] { return value(option.data()); })) {
         } else if (ninfer::product::parse_loop_depth_option(
                        option, out.loop_depth, [&] { return value(option.data()); })) {
         } else if (ninfer::product::switch_option(option, "rope-yarn",
@@ -532,7 +537,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.kv_cache         = options.kv;
     engine_options.kv_cache_automatic = !options.kv_explicit;
     engine_options.loop_kv          = options.loop_kv;
-    engine_options.loop_depth       = options.loop_depth;
+    engine_options.component_overlays = options.component_overlays;
+    engine_options.loop_depth         = options.loop_depth;
     engine_options.lm_head_q4       = options.lm_head_q4;
     engine_options.lm_head_q6       = options.lm_head_q6;
     engine_options.embedding_q4     = options.embedding_q4;
@@ -822,6 +828,10 @@ int main(int argc, char** argv) {
         // OWNER/REPO[:FILE] names an artifact on the Hugging Face Hub, fetched into its cache.
         options.artifact = ninfer::product::hub::resolve_artifact(
             options.artifact.string(), [&](const std::string& line) { logger->info("{}", line); });
+        for (auto& overlay : options.component_overlays) {
+            overlay = ninfer::product::hub::resolve_artifact(
+                overlay.string(), [&](const std::string& line) { logger->info("{}", line); });
+        }
         if (!options.loop_depth.adapter.empty()) {
             options.loop_depth.adapter = ninfer::product::hub::resolve_artifact(
                 options.loop_depth.adapter.string(),

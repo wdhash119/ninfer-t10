@@ -297,6 +297,14 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
            std::to_string(options.rope_scaling_original_context);
     out += ";build=" + options.context_cache.hybrid.persistent_identity;
     if (!control_vectors.empty()) { out += ";control=" + control_vectors; }
+    for (const auto& overlay : options.component_overlays) {
+        const auto overlay_size = std::filesystem::file_size(overlay, error);
+        const auto overlay_time = std::filesystem::last_write_time(overlay, error);
+        out += ";overlay=" + std::filesystem::absolute(overlay).string() + "," +
+               std::to_string(error ? 0U : overlay_size) + "," +
+               std::to_string(
+                   error ? 0LL : static_cast<long long>(overlay_time.time_since_epoch().count()));
+    }
     if (!options.loop_depth.adapter.empty()) {
         const auto& adapter     = options.loop_depth.adapter;
         const auto adapter_size = std::filesystem::file_size(adapter, error);
@@ -1115,10 +1123,8 @@ static ConstructedModel construct_model_impl(const EngineOptions& requested, Dev
     // Shared so a suspendable model can keep its files open and upload the weights again on resume.
     // A loop adapter overlay joins the artifact's directory: its components replace the
     // artifact's of the same names (artifact::Reader).
-    std::vector<std::filesystem::path> overlays;
-    if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
     const auto retained_reader =
-        std::make_shared<artifact::Reader>(options.artifact_path, overlays);
+        std::make_shared<artifact::Reader>(options.artifact_path, all_artifact_overlays(options));
     const artifact::Reader& reader = *retained_reader;
     inspect.complete();
     // An automatic draft head is the artifact's optimized proposal head when it stores one: it

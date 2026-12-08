@@ -3211,6 +3211,27 @@ int run_serve_option_tests() {
         failures += check(resolve_prompt_semantics(request, defaults).lora->empty(),
                           "an empty lora list was refused on a server without adapters");
     }
+    {
+        std::vector<std::string> args = {
+            "ninfer-serve", "model-text.ninfer",
+            "--vision-model", "vision.ninfer",
+            "--draft-overlay", "draft.ninfer",
+            "--overlay", "loop.ninfer",
+            "--ple-table", "ple.ninfer"};
+        std::vector<char*> argv;
+        for (auto& s : args) { argv.push_back(s.data()); }
+        const ServeOptions parsed = parse_serve_options(static_cast<int>(argv.size()), argv.data());
+        const ninfer::EngineOptions eng   = make_engine_options(parsed);
+        const auto all_ov         = ninfer::all_artifact_overlays(eng);
+        failures += check(parsed.component_overlays.size() == 3 &&
+                              parsed.component_overlays[0] == "vision.ninfer" &&
+                              parsed.component_overlays[1] == "draft.ninfer" &&
+                              parsed.component_overlays[2] == "loop.ninfer" &&
+                              parsed.ngram_table.path == "ple.ninfer" &&
+                              !parsed.ngram_table.disabled &&
+                              all_ov.size() == 3,
+                          "component overlay and --ple-table CLI options did not parse or forward");
+    }
     failures += launch_configuration_tests();
 
     return failures == 0 ? 0 : 1;

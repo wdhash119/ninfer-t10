@@ -286,8 +286,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // Inkling 2 drafts with the DSpark drafter its artifact carries while it serves one request
         // at a time, on one device or over its expert parallelism, a lone round's width adapting
         // to how far the drafts survive.
+        const auto overlays = all_artifact_overlays(options);
         if (options.max_concurrency != 1 ||
-            !artifact::Reader(options.artifact_path).directory().components.contains("dspark")) {
+            !artifact::Reader(options.artifact_path, overlays).directory().components.contains("dspark")) {
             return options;
         }
         speculative.backend      = SpeculativeBackend::DSpark;
@@ -300,7 +301,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     const bool flash_next = runtime::is_qwen4_exp_artifact(options.artifact_path);
     if (!flash_next && !runtime::is_gemma4_artifact(options.artifact_path)) { return options; }
-    const artifact::Reader reader(options.artifact_path);
+    const artifact::Reader reader(options.artifact_path, all_artifact_overlays(options));
     const auto& components = reader.directory().components;
     const auto& text  = components.at("text").config;
     const bool latent = flash_next && text.contains("latent_moe");

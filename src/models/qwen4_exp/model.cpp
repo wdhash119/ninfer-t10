@@ -1390,8 +1390,13 @@ ops::WeightInput Model::input(WeightId id) const {
 
 ops::WeightInput Model::input(WeightId id, std::string_view use_name) const {
     const auto& parameter = weight(id);
-    const auto use        = std::find_if(parameter.uses.begin(), parameter.uses.end(),
+    auto use              = std::find_if(parameter.uses.begin(), parameter.uses.end(),
                                          [&](const auto& u) { return u.input == use_name; });
+    if (use == parameter.uses.end() && parameter.name == "text/output_head" &&
+        (use_name == "mtp/final_hidden" || use_name == "dflash2/final_hidden")) {
+        use = std::find_if(parameter.uses.begin(), parameter.uses.end(),
+                           [](const auto& u) { return u.input == "text/final_hidden"; });
+    }
     if (use == parameter.uses.end()) {
         throw std::invalid_argument(parameter.name + ": no use " + std::string(use_name));
     }
@@ -1536,7 +1541,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         const auto& components = reader.directory().components;
         if (!components.contains("vision")) {
             throw std::invalid_argument("Vision needs an artifact converted with its tower "
-                                        "(--components text,vision)");
+                                        "(--components text,vision) or attached via --vision-model / --overlay");
         }
         vision_config = qwen3_5::parse_vision_config(reader.directory());
     }
@@ -1549,7 +1554,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         const auto& components = reader.directory().components;
         if (!components.contains("mtp")) {
             throw std::invalid_argument("MTP needs an artifact converted with its MTP block "
-                                        "(--components text,mtp)");
+                                        "(--components text,mtp) or attached via --draft-overlay / --overlay");
         }
         mtp_config = parse_mtp_config(reader.directory().component("mtp").config, config);
     }
@@ -1558,7 +1563,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         const auto& components = reader.directory().components;
         if (!components.contains("dflash2")) {
             throw std::invalid_argument("DFlash2 needs an artifact converted with its drafter "
-                                        "(--components text,dflash2)");
+                                        "(--components text,dflash2) or attached via --draft-overlay / --overlay");
         }
         dflash2_config = parse_dflash2_config(reader.directory().component("dflash2").config,
                                               config);
@@ -1586,8 +1591,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     weights.token_embedding = b.parameter(
         "text/token_embedding", {config.vocab_size, config.hidden_size}, {}, {},
         options.host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
+    const auto& dir_uses = reader.directory().uses;
     std::vector<std::string> head_uses{"text/final_hidden"};
-    if (mtp_config) { head_uses.emplace_back("mtp/final_hidden"); }
+    if (mtp_config && dir_uses.contains({"text/output_head", "mtp/final_hidden"})) {
+        head_uses.emplace_back("mtp/final_hidden");
+    }
     if (tensor_parallel) {
         // Every rank projects its rows of the head, for the text and for the MTP block's drafts,
         // in proportion to the split and ending on the head's stored row bounds and on whole
@@ -1617,7 +1625,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         head_uses = {"text/final_hidden"};
     }
     // DFlash2 drafts project through the whole head, on the first device under tensor parallelism.
-    if (dflash2_config) { head_uses.emplace_back("dflash2/final_hidden"); }
+    if (dflash2_config && dir_uses.contains({"text/output_head", "dflash2/final_hidden"})) {
+        head_uses.emplace_back("dflash2/final_hidden");
+    }
     if (tensor_parallel && stage_count > 1 && !dflash2_config) {
         const std::size_t head = (stage_count - 1) * group_size;
         weights.pipeline_head = replica(b, "text/output_head",

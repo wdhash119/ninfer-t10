@@ -1217,6 +1217,18 @@ int run_tests() {
                                "--bad-word", " <think"});
     failures += check(banned.bad_words == std::vector<std::string>{"<message", " <think"},
                       "CLI --bad-word collects its words in order");
+    const auto modular = parse({"ninfer", "model-text.ninfer", "--prompt", "x",
+                                "--vision-model", "vision.ninfer",
+                                "--draft-overlay", "draft.ninfer",
+                                "--overlay", "loop.ninfer",
+                                "--ple-table", "ple.ninfer"});
+    failures += check(modular.component_overlays.size() == 3 &&
+                          modular.component_overlays[0] == "vision.ninfer" &&
+                          modular.component_overlays[1] == "draft.ninfer" &&
+                          modular.component_overlays[2] == "loop.ninfer" &&
+                          modular.ngram_table.path == "ple.ninfer" &&
+                          !modular.ngram_table.disabled,
+                      "CLI component overlay and --ple-table options did not parse");
     failures += launch_configuration_tests();
     return failures == 0 ? 0 : 1;
 }

@@ -1,6 +1,7 @@
 #include "serve/serve_options.h"
 #include "product/hub/hub.h"
 #include "product/kv_resident_options.h"
+#include "product/component_overlay_options.h"
 #include "product/loop_depth_options.h"
 #include "product/loop_kv_options.h"
 #include "product/option_layers.h"
@@ -471,8 +472,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4 or bf16p;\n"
            "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
            "                                Inkling 2 (its default)\n" +
-           std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
-           std::string(product::kLoopDepthHelp) +
+           std::string(product::kKvResidentHelp) + std::string(product::kComponentOverlayHelp) +
+           std::string(product::kLoopKvHelp) + std::string(product::kLoopDepthHelp) +
            "\n"
            "CONTEXT CACHE\n"
            "  The hybrid prefix cache is the default. Pipeline --devices, --no-prefix-reuse,\n"
@@ -1514,6 +1515,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::parse_loop_kv_option(arg, options.loop_kv,
                                           [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
+        if (product::parse_component_overlay_option(arg, options.component_overlays,
+                                                    [&] { return require_value(arg.c_str()); })) {
             continue;
         }
         if (product::parse_loop_depth_option(arg, options.loop_depth,
@@ -2695,6 +2700,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.fast_prefill_kernel      = options.fast_prefill_kernel;
     engine_options.kv_cache                 = options.kv_cache;
     engine_options.loop_kv                  = options.loop_kv;
+    engine_options.component_overlays       = options.component_overlays;
     engine_options.loop_depth               = options.loop_depth;
     engine_options.enable_vision            = options.enable_vision;
     engine_options.grafts                   = options.grafts;

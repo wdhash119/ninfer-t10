@@ -820,6 +820,7 @@ struct EngineOptions {
     // Qwen3.5-core, Qwen3.8-Flash-Next and DeepSeek-V4.1 models with a loop adapter (an artifact's
     // `loop` component): its passes and LoopCD-Hidden. Refused for any other artifact unless
     // defaulted.
+    std::vector<std::filesystem::path> component_overlays;
     LoopDepthOptions loop_depth;
     SpeculativeOptions speculative;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
@@ -920,5 +921,13 @@ struct EngineOptions {
     DiagnosticObserver diagnostic_observer;
     SlotAutoSaveOptions slot_auto_save;
 };
+
+// Returns component overlays followed by any --loop-adapter overlay, preserving load order.
+[[nodiscard]] inline std::vector<std::filesystem::path>
+all_artifact_overlays(const EngineOptions& options) {
+    std::vector<std::filesystem::path> overlays = options.component_overlays;
+    if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
+    return overlays;
+}
 
 } // namespace ninfer

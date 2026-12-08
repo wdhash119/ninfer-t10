@@ -175,7 +175,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         throw std::invalid_argument("--ngram-io-depth takes 1..1024 reads");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path);
+    const artifact::Reader reader(options.artifact_path, all_artifact_overlays(options));
     const auto text_cfg =
         models::hy4_flash::parse_text_config(reader.directory().component("text").config);
     std::optional<models::hy4_flash::EngramTableSource> engram_src;

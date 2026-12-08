@@ -373,7 +373,7 @@ Directory parse_directory(const Json& root, std::string_view entry_name, Directo
         throw ArtifactError(
             std::string(entry_name) +
             (overlay
-                 ? ": a component overlay, which runs attached to a base artifact (--loop-adapter)"
+                 ? ": a component overlay, which runs attached to a base artifact (--overlay / --vision-model / --draft-overlay / --loop-adapter)"
                  : ": not a component overlay"));
     }
     Directory out;
