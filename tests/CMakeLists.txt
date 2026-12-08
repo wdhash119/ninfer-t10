@@ -310,3 +310,9 @@ ninfer_add_test(ninfer_kvmem_snapshot_test STANDALONE
   LIBRARIES Threads::Threads)
 target_include_directories(ninfer_kvmem_snapshot_test PRIVATE ${NINFER_KVMEM_SOURCE_DIR}/include)
 target_compile_features(ninfer_kvmem_snapshot_test PRIVATE cxx_std_17)
+
+ninfer_add_test(ninfer_artifact_v4_interop_test STANDALONE
+  SOURCES artifact/test_v4_cpp_interop.cpp
+  LIBRARIES ninfer::engine ninfer_artifact ninfer_ops ${CMAKE_DL_LIBS})
+ninfer_stage_runtime_dlls(ninfer_artifact_v4_interop_test)
+
