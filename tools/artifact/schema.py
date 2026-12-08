@@ -1,10 +1,11 @@
-"""V3 directory records and structural validation, using only the standard library."""
+"""V3 and V4 directory records and structural validation, using only the standard library."""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
 from math import prod
+import re
 from typing import ClassVar, Mapping, Sequence, TypeAlias
 
 from .layouts import align_up, encoded_size, get_layout
@@ -12,10 +13,12 @@ from .layouts import align_up, encoded_size, get_layout
 U64_MAX = (1 << 64) - 1
 RAW_BYTES_V1 = "raw_bytes_v1"
 ACTIVATION_POLICIES = frozenset(("A16Only", "AllowA8", "AllowA4"))
+COMPRESSION_CODECS = frozenset(("zstd", "lz4"))
+IO_ACCESS_PATTERNS = frozenset(("sequential_load", "random_row", "expert_block", "cold_resource"))
 
 
 class ArtifactError(ValueError):
-    """A directory or file does not satisfy the NInfer v3 contract."""
+    """A directory or file does not satisfy the NInfer v3/v4 contract."""
 
 
 def integer(value: object, label: str, *, positive: bool = False) -> int:
@@ -32,6 +35,12 @@ def identifier(value: object, label: str) -> str:
         value.encode("utf-8")
     except UnicodeEncodeError as error:
         raise ArtifactError(f"{label}: invalid UTF-8 string") from error
+    return value
+
+
+def _string_no_nul(value: object, label: str) -> str:
+    if not isinstance(value, str) or "\0" in value:
+        raise ArtifactError(f"{label}: expected string without NUL")
     return value
 
 
@@ -60,14 +69,87 @@ def members(
     return value
 
 
+def _validate_xxh3(value: object, label: str) -> str:
+    s = identifier(value, label)
+    if len(s) != 16 or any(c not in "0123456789abcdef" for c in s):
+        raise ArtifactError(f"{label}: expected 16 lowercase hex digits")
+    return s
+
+
+def _validate_compression(value: object, logical_bytes: int, label: str) -> dict:
+    c = members(
+        value,
+        {"codec", "stored_bytes", "chunk_bytes", "chunk_stored_bytes"},
+        {"chunk_xxh3"},
+        label,
+    )
+    codec = identifier(c["codec"], f"{label}.codec")
+    if codec not in COMPRESSION_CODECS:
+        raise ArtifactError(f"{label}: unsupported compression codec {codec!r}")
+    stored_bytes = integer(c["stored_bytes"], f"{label}.stored_bytes", positive=True)
+    chunk_bytes = integer(c["chunk_bytes"], f"{label}.chunk_bytes", positive=True)
+    chunks = c["chunk_stored_bytes"]
+    if not isinstance(chunks, list) or not chunks:
+        raise ArtifactError(f"{label}: chunk_stored_bytes must be nonempty list")
+    expected_chunks = (logical_bytes + chunk_bytes - 1) // chunk_bytes
+    if len(chunks) != expected_chunks:
+        raise ArtifactError(f"{label}: chunk count {len(chunks)} != {expected_chunks}")
+    if sum(integer(x, label, positive=True) for x in chunks) != stored_bytes:
+        raise ArtifactError(f"{label}: chunk_stored_bytes sum != stored_bytes")
+    if "chunk_xxh3" in c:
+        hashes = c["chunk_xxh3"]
+        if not isinstance(hashes, list) or len(hashes) != len(chunks):
+            raise ArtifactError(f"{label}: chunk_xxh3 length mismatch")
+        for h in hashes:
+            _validate_xxh3(h, f"{label}.chunk_xxh3")
+    return c
+
+
+def _validate_io_hint(value: object, label: str) -> dict:
+    h = members(
+        value,
+        set(),
+        {
+            "access_pattern",
+            "sector_alignment",
+            "read_unit_bytes",
+            "recommended_queue_depth",
+            "gds_eligible",
+            "prefer_direct",
+            "stage",
+            "tp_rank",
+        },
+        label,
+    )
+    if "access_pattern" in h:
+        pat = identifier(h["access_pattern"], f"{label}.access_pattern")
+        if pat not in IO_ACCESS_PATTERNS:
+            raise ArtifactError(f"{label}: unknown access_pattern {pat!r}")
+    if "sector_alignment" in h:
+        sa = integer(h["sector_alignment"], f"{label}.sector_alignment", positive=True)
+        if sa & (sa - 1):
+            raise ArtifactError(f"{label}: sector_alignment must be power of two")
+    if "read_unit_bytes" in h:
+        integer(h["read_unit_bytes"], f"{label}.read_unit_bytes")
+    if "recommended_queue_depth" in h:
+        qd = integer(h["recommended_queue_depth"], f"{label}.recommended_queue_depth", positive=True)
+        if qd > 1024:
+            raise ArtifactError(f"{label}: recommended_queue_depth > 1024")
+    for flag in ("gds_eligible", "prefer_direct"):
+        if flag in h and type(h[flag]) is not bool:
+            raise ArtifactError(f"{label}.{flag} must be boolean")
+    for opt_u in ("stage", "tp_rank"):
+        if opt_u in h:
+            integer(h[opt_u], f"{label}.{opt_u}")
+    return h
+
+
 @dataclass(frozen=True, slots=True)
 class TensorSpec:
     id: str
     shape: tuple[int, ...]
     format: str
     layout: str
-    # Source matrices stacked into this parent, each with its own NVFP4 divisor. One means the
-    # parent has a single divisor, which is every parent that is not such a stack.
     divisors: int = 1
 
 
@@ -87,14 +169,33 @@ class TensorObject:
     offset: int
     bytes: int
     divisors: int = 1
+    xxh3: str | None = None
+    compression: dict | None = None
+    io_hint: dict | None = None
     kind: ClassVar[str] = "tensor"
 
+    @property
+    def stored_bytes(self) -> int:
+        return self.compression["stored_bytes"] if self.compression else self.bytes
+
     def to_json(self) -> dict:
-        out = {**asdict(self), "shape": list(self.shape), "kind": self.kind}
-        # The common parent has one divisor; saying so on every one of a hundred thousand
-        # objects would be a megabyte of directory that means nothing.
-        if self.divisors == 1:
-            del out["divisors"]
+        out: dict = {
+            "id": self.id,
+            "kind": self.kind,
+            "shape": list(self.shape),
+            "format": self.format,
+            "layout": self.layout,
+            "offset": self.offset,
+            "bytes": self.bytes,
+        }
+        if self.divisors != 1:
+            out["divisors"] = self.divisors
+        if self.xxh3 is not None:
+            out["xxh3"] = self.xxh3
+        if self.compression is not None:
+            out["compression"] = self.compression
+        if self.io_hint is not None:
+            out["io_hint"] = self.io_hint
         return out
 
 
@@ -104,10 +205,30 @@ class ResourceObject:
     encoding: str
     offset: int
     bytes: int
+    xxh3: str | None = None
+    compression: dict | None = None
+    io_hint: dict | None = None
     kind: ClassVar[str] = "resource"
 
+    @property
+    def stored_bytes(self) -> int:
+        return self.compression["stored_bytes"] if self.compression else self.bytes
+
     def to_json(self) -> dict:
-        return {**asdict(self), "kind": self.kind}
+        out: dict = {
+            "id": self.id,
+            "kind": self.kind,
+            "encoding": self.encoding,
+            "offset": self.offset,
+            "bytes": self.bytes,
+        }
+        if self.xxh3 is not None:
+            out["xxh3"] = self.xxh3
+        if self.compression is not None:
+            out["compression"] = self.compression
+        if self.io_hint is not None:
+            out["io_hint"] = self.io_hint
+        return out
 
 
 ObjectSpec: TypeAlias = TensorSpec | ResourceSpec
@@ -129,13 +250,16 @@ class Directory:
     files: tuple[FileRecord, ...]
     metadata: dict
     provenance: dict
+    derived_views: tuple[dict, ...] = ()
+    binding_bank_count: int = 0
+    use_bank_count: int = 0
 
     @property
     def payload_bytes(self) -> int:
         return sum(file.payload_bytes for file in self.files)
 
     def to_json(self) -> dict:
-        return {
+        out: dict = {
             "components": self.components,
             "objects": [obj.to_json() for obj in self.objects],
             "bindings": self.bindings,
@@ -144,9 +268,12 @@ class Directory:
             "metadata": self.metadata,
             "provenance": self.provenance,
         }
+        if self.derived_views:
+            out["derived_views"] = list(self.derived_views)
+        return out
 
 
-def validate_encoding(obj: ArtifactObject) -> None:
+def validate_encoding(obj: ArtifactObject, *, allow_prepacked: bool = False) -> None:
     """Interpret an object only when a consumer requests its encoding."""
     if isinstance(obj, ResourceObject):
         if obj.encoding != RAW_BYTES_V1:
@@ -155,8 +282,11 @@ def validate_encoding(obj: ArtifactObject) -> None:
             )
         return
     try:
-        size = encoded_size(obj.layout, obj.format, obj.shape, obj.divisors)
-        alignment = get_layout(obj.layout).alignment
+        layout_name = obj.layout
+        if allow_prepacked and layout_name == "row_split_panel4_v1":
+            layout_name = "row_split_k128_v1"
+        size = encoded_size(layout_name, obj.format, obj.shape, obj.divisors)
+        alignment = get_layout(layout_name).alignment
     except (TypeError, ValueError) as error:
         raise ArtifactError(f"{obj.id}: {error}") from error
     integer(size, f"{obj.id} encoded size", positive=True)
@@ -205,19 +335,34 @@ def _parse_object(value: object) -> ArtifactObject:
     if not isinstance(value, dict):
         raise ArtifactError("object descriptor must be an object")
     common = {"id", "kind", "offset", "bytes"}
+    opt = {"xxh3", "compression", "io_hint"}
     kind = value.get("kind")
     if kind == "tensor":
-        members(value, common | {"shape", "format", "layout"}, {"divisors"}, "tensor")
+        members(value, common | {"shape", "format", "layout"}, {"divisors"} | opt, "tensor")
     elif kind == "resource":
-        members(value, common | {"encoding"}, set(), "resource")
+        members(value, common | {"encoding"}, opt, "resource")
     else:
         raise ArtifactError(f"unsupported object kind {kind!r}")
     name = identifier(value["id"], "object id")
     offset = integer(value["offset"], f"{name} offset")
     size = integer(value["bytes"], f"{name} bytes", positive=True)
-    integer(offset + size, f"{name} end")
+    xxh3 = _validate_xxh3(value["xxh3"], f"{name}.xxh3") if "xxh3" in value else None
+    compression = (
+        _validate_compression(value["compression"], size, f"{name}.compression")
+        if "compression" in value
+        else None
+    )
+    io_hint = (
+        _validate_io_hint(value["io_hint"], f"{name}.io_hint")
+        if "io_hint" in value
+        else None
+    )
+    stored = compression["stored_bytes"] if compression else size
+    integer(offset + stored, f"{name} end")
     if kind == "resource":
-        return ResourceObject(name, identifier(value["encoding"], name), offset, size)
+        return ResourceObject(
+            name, identifier(value["encoding"], name), offset, size, xxh3, compression, io_hint
+        )
     return TensorObject(
         name,
         shape(value["shape"], name),
@@ -226,6 +371,9 @@ def _parse_object(value: object) -> ArtifactObject:
         offset,
         size,
         integer(value.get("divisors", 1), f"{name} divisors", positive=True),
+        xxh3,
+        compression,
+        io_hint,
     )
 
 
@@ -234,7 +382,6 @@ def binding_parts(
     objects: Mapping[str, ArtifactObject],
     label: str = "binding",
 ) -> tuple[tuple[str, int, int], ...]:
-    """Resolve flat logical element ranges without interpreting tensor codecs."""
     if not isinstance(binding, dict):
         raise ArtifactError(f"{label}: expected Binding object")
 
@@ -297,16 +444,124 @@ def _files(values: object, entry_name: str | None) -> tuple[FileRecord, ...]:
     return tuple(result)
 
 
+def _expand_binding_banks(
+    banks: object,
+    bindings: dict,
+    index: Mapping[str, ArtifactObject],
+    outside,
+) -> int:
+    if not isinstance(banks, list):
+        raise ArtifactError("binding_banks must be an array")
+    for bank in banks:
+        b = members(
+            bank,
+            {"name_prefix", "name_suffix", "index_begin", "count", "elements", "begin", "stride"},
+            {"object", "objects", "index_step", "whole_object"},
+            "binding_bank",
+        )
+        prefix = _string_no_nul(b["name_prefix"], "binding_bank.name_prefix")
+        suffix = _string_no_nul(b["name_suffix"], "binding_bank.name_suffix")
+        idx0 = integer(b["index_begin"], "binding_bank.index_begin")
+        step = integer(b.get("index_step", 1), "binding_bank.index_step", positive=True)
+        count = integer(b["count"], "binding_bank.count", positive=True)
+        elems = integer(b["elements"], "binding_bank.elements", positive=True)
+        begin = integer(b["begin"], "binding_bank.begin")
+        stride = integer(b["stride"], "binding_bank.stride", positive=True)
+        whole = b.get("whole_object", False)
+        if type(whole) is not bool:
+            raise ArtifactError("binding_bank.whole_object must be boolean")
+        has_one = "object" in b
+        has_many = "objects" in b
+        if has_one == has_many:
+            raise ArtifactError("binding_bank requires exactly one of object or objects")
+        if has_one:
+            targets = [identifier(b["object"], "binding_bank.object")]
+        else:
+            raw_t = b["objects"]
+            if not isinstance(raw_t, list) or not raw_t:
+                raise ArtifactError("binding_bank.objects must be nonempty list")
+            targets = [identifier(x, "binding_bank.objects") for x in raw_t]
+        if count % len(targets) != 0:
+            raise ArtifactError("binding_bank: count not divisible by objects")
+        per = count // len(targets)
+        for tname in targets:
+            obj = index.get(tname)
+            if not isinstance(obj, TensorObject):
+                raise ArtifactError(f"binding_bank: {tname!r} is not a tensor")
+            last_end = begin + (per - 1) * stride + elems
+            if last_end > prod(obj.shape):
+                raise ArtifactError(f"binding_bank: range exceeds {tname} elements")
+        for k in range(count):
+            name = f"{prefix}{idx0 + k * step}{suffix}"
+            if not name or name in bindings:
+                raise ArtifactError(f"binding_bank: duplicate or empty binding {name!r}")
+            if outside(name):
+                raise ArtifactError(f"{name}: lies outside overlay components")
+            tname = targets[k // per]
+            p_begin = begin + (k % per) * stride
+            if whole:
+                bindings[name] = {"object": tname}
+            else:
+                bindings[name] = {"parts": [{"object": tname, "range": [p_begin, p_begin + elems]}]}
+    return len(banks)
+
+
+def _expand_use_banks(
+    banks: object,
+    bindings: Mapping[str, object],
+    uses: list[dict],
+    seen_uses: set[tuple[str, str]],
+) -> int:
+    if not isinstance(banks, list):
+        raise ArtifactError("use_banks must be an array")
+    for bank in banks:
+        b = members(
+            bank,
+            {"parameter_prefix", "parameter_suffix", "index_begin", "count"},
+            {"index_step", "input", "input_prefix", "input_suffix", "activation_policy"},
+            "use_bank",
+        )
+        p_pre = _string_no_nul(b["parameter_prefix"], "use_bank.parameter_prefix")
+        p_suf = _string_no_nul(b["parameter_suffix"], "use_bank.parameter_suffix")
+        idx0 = integer(b["index_begin"], "use_bank.index_begin")
+        step = integer(b.get("index_step", 1), "use_bank.index_step", positive=True)
+        count = integer(b["count"], "use_bank.count", positive=True)
+        fixed = "input" in b
+        templ = "input_prefix" in b or "input_suffix" in b
+        if fixed == templ:
+            raise ArtifactError("use_bank requires input or input_prefix+input_suffix")
+        policy = None
+        if "activation_policy" in b:
+            policy = identifier(b["activation_policy"], "use_bank.activation_policy")
+            if policy not in ACTIVATION_POLICIES:
+                raise ArtifactError(f"use_bank: unknown activation_policy {policy!r}")
+        for k in range(count):
+            idx = idx0 + k * step
+            param = f"{p_pre}{idx}{p_suf}"
+            inp = (
+                identifier(b["input"], "use_bank.input")
+                if fixed
+                else f"{_string_no_nul(b['input_prefix'], 'use_bank.input_prefix')}{idx}"
+                f"{_string_no_nul(b['input_suffix'], 'use_bank.input_suffix')}"
+            )
+            if param not in bindings or (param, inp) in seen_uses:
+                raise ArtifactError(f"{param}@{inp}: missing parameter or duplicate Use")
+            seen_uses.add((param, inp))
+            rec = {"parameter": param, "input": inp}
+            if policy is not None:
+                rec["activation_policy"] = policy
+            uses.append(rec)
+    return len(banks)
+
+
 def parse_directory(value: object, *, entry_name: str | None = None) -> Directory:
     root = members(
         value,
         {"components", "objects", "bindings", "uses", "files"},
-        {"metadata", "provenance"},
+        {"metadata", "provenance", "binding_banks", "use_banks", "derived_views"},
         "directory",
     )
     files = _files(root["files"], entry_name)
-    # A component overlay (a loop adapter's) is one file whose components target components of
-    # the base artifact the engine attaches it to, and replace that artifact's of the same names.
     raw_metadata = root.get("metadata", {})
     overlay = raw_metadata.get("overlay", False) if isinstance(raw_metadata, dict) else False
     if type(overlay) is not bool:
@@ -323,11 +578,12 @@ def parse_directory(value: object, *, entry_name: str | None = None) -> Director
     for obj in objects:
         if obj.id in index:
             raise ArtifactError(f"duplicate object id {obj.id!r}")
-        if obj.offset < previous_end or obj.offset + obj.bytes > payload_bytes:
+        stored = obj.stored_bytes
+        if obj.offset < previous_end or obj.offset + stored > payload_bytes:
             raise ArtifactError(
                 f"{obj.id}: object ranges overlap, are out of order, or exceed payload"
             )
-        previous_end = obj.offset + obj.bytes
+        previous_end = obj.offset + stored
         index[obj.id] = obj
 
     components = root["components"]
@@ -368,9 +624,11 @@ def parse_directory(value: object, *, entry_name: str | None = None) -> Director
             else:
                 raise ArtifactError("proposal domain must be full or indexed")
 
-    bindings = root["bindings"]
-    if not isinstance(bindings, dict):
+    raw_bindings = root["bindings"]
+    if not isinstance(raw_bindings, dict):
         raise ArtifactError("bindings must be an object")
+    bindings = dict(raw_bindings)
+
     def outside(parameter: str) -> bool:
         return overlay and not any(parameter.startswith(c + "/") for c in components)
 
@@ -379,10 +637,16 @@ def parse_directory(value: object, *, entry_name: str | None = None) -> Director
         if outside(name):
             raise ArtifactError(f"{name}: lies outside the overlay's components")
         binding_parts(binding, index, name)
-    uses = root["uses"]
-    if not isinstance(uses, list):
+
+    binding_bank_count = 0
+    if "binding_banks" in root:
+        binding_bank_count = _expand_binding_banks(root["binding_banks"], bindings, index, outside)
+
+    raw_uses = root["uses"]
+    if not isinstance(raw_uses, list):
         raise ArtifactError("uses must be an array")
-    seen_uses = set()
+    uses = list(raw_uses)
+    seen_uses: set[tuple[str, str]] = set()
     for use in uses:
         members(
             use, {"parameter", "input"}, {"activation_policy", "auxiliaries"}, "Use"
@@ -402,6 +666,28 @@ def parse_directory(value: object, *, entry_name: str | None = None) -> Director
         for role, binding in auxiliaries.items():
             identifier(role, f"{name} auxiliary role")
             binding_parts(binding, index, f"{name}@{source}/{role}")
+
+    use_bank_count = 0
+    if "use_banks" in root:
+        use_bank_count = _expand_use_banks(root["use_banks"], bindings, uses, seen_uses)
+
+    derived_views: list[dict] = []
+    if "derived_views" in root:
+        raw_dv = root["derived_views"]
+        if not isinstance(raw_dv, list):
+            raise ArtifactError("derived_views must be an array")
+        for entry in raw_dv:
+            dv = members(entry, {"source_object", "target_arch", "usage", "object"}, set(), "derived_view")
+            src = identifier(dv["source_object"], "derived_view.source_object")
+            obj = identifier(dv["object"], "derived_view.object")
+            identifier(dv["target_arch"], "derived_view.target_arch")
+            identifier(dv["usage"], "derived_view.usage")
+            if not isinstance(index.get(src), TensorObject) or not isinstance(index.get(obj), TensorObject):
+                raise ArtifactError("derived_view must reference tensor objects")
+            if src == obj:
+                raise ArtifactError("derived_view cannot self-reference")
+            derived_views.append(dv)
+
     metadata = root.get("metadata", {})
     provenance = root.get("provenance", {})
     if not isinstance(metadata, dict) or not isinstance(provenance, dict):
@@ -409,8 +695,154 @@ def parse_directory(value: object, *, entry_name: str | None = None) -> Director
     if "name" in metadata:
         identifier(metadata["name"], "metadata.name")
     return Directory(
-        components, objects, bindings, tuple(uses), files, metadata, provenance
+        components,
+        objects,
+        bindings,
+        tuple(uses),
+        files,
+        metadata,
+        provenance,
+        tuple(derived_views),
+        binding_bank_count,
+        use_bank_count,
     )
+
+
+_INDEXED_RE = re.compile(r"^(.+/)(\d+)(/[^/]+)$")
+
+
+def compact_bindings_and_uses(
+    bindings: Mapping[str, dict],
+    uses: Sequence[dict],
+) -> tuple[dict, list[dict], list[dict], list[dict]]:
+    """Auto-compact repetitive indexed bindings/uses (e.g., 40*256*3 MoE experts) into
+    structured `binding_banks` and `use_banks`. Returns (remaining_bindings, binding_banks,
+    remaining_uses, use_banks)."""
+    remaining_bindings = dict(bindings)
+    binding_banks: list[dict] = []
+
+    groups: dict[tuple[str, str], list[tuple[int, str, str, int, int]]] = {}
+    for name, b in bindings.items():
+        if "parts" not in b or len(b["parts"]) != 1:
+            continue
+        m = _INDEXED_RE.match(name)
+        if not m:
+            continue
+        pre, idx_s, suf = m.group(1), m.group(2), m.group(3)
+        if idx_s != str(int(idx_s)):
+            continue
+        part = b["parts"][0]
+        begin, end = part["range"]
+        groups.setdefault((pre, suf), []).append((int(idx_s), name, part["object"], begin, end))
+
+    for (pre, suf), items in sorted(groups.items()):
+        if len(items) < 4:
+            continue
+        items.sort(key=lambda x: x[0])
+        idx0 = items[0][0]
+        step = items[1][0] - idx0
+        if step <= 0 or any(items[k][0] != idx0 + k * step for k in range(len(items))):
+            continue
+        elems = items[0][4] - items[0][3]
+        if any((e - b) != elems for _, _, _, b, e in items):
+            continue
+        # Partition into contiguous stripes by object id.
+        stripes: list[tuple[str, list[tuple[int, int]]]] = []
+        for _, _, obj_id, b, e in items:
+            if not stripes or stripes[-1][0] != obj_id:
+                stripes.append((obj_id, [(b, e)]))
+            else:
+                stripes[-1][1].append((b, e))
+        per = len(stripes[0][1])
+        if per < 2 or any(len(s[1]) != per for s in stripes):
+            continue
+        begin0 = stripes[0][1][0][0]
+        stride = stripes[0][1][1][0] - begin0
+        if stride <= 0:
+            continue
+        valid = True
+        for _, ranges in stripes:
+            for j, (b, _) in enumerate(ranges):
+                if b != begin0 + j * stride:
+                    valid = False
+                    break
+            if not valid:
+                break
+        if not valid:
+            continue
+        bank: dict = {
+            "name_prefix": pre,
+            "name_suffix": suf,
+            "index_begin": idx0,
+            "count": len(items),
+            "elements": elems,
+            "begin": begin0,
+            "stride": stride,
+        }
+        if step != 1:
+            bank["index_step"] = step
+        if len(stripes) == 1:
+            bank["object"] = stripes[0][0]
+        else:
+            bank["objects"] = [s[0] for s in stripes]
+        binding_banks.append(bank)
+        for _, name, _, _, _ in items:
+            del remaining_bindings[name]
+
+    remaining_uses: list[dict] = []
+    use_banks: list[dict] = []
+    ugroups: dict[tuple, list[tuple[int, dict]]] = {}
+    for u in uses:
+        if u.get("auxiliaries"):
+            remaining_uses.append(u)
+            continue
+        m = _INDEXED_RE.match(u["parameter"])
+        if not m:
+            remaining_uses.append(u)
+            continue
+        pre, idx_s, suf = m.group(1), m.group(2), m.group(3)
+        if idx_s != str(int(idx_s)):
+            remaining_uses.append(u)
+            continue
+        idx = int(idx_s)
+        inp = u["input"]
+        policy = u.get("activation_policy")
+        mi = _INDEXED_RE.match(inp)
+        if mi and mi.group(2) == idx_s:
+            key = (pre, suf, policy, "templ", mi.group(1), mi.group(3))
+        else:
+            key = (pre, suf, policy, "fixed", inp, "")
+        ugroups.setdefault(key, []).append((idx, u))
+
+    for key, items in sorted(ugroups.items(), key=lambda kv: str(kv[0])):
+        if len(items) < 4:
+            remaining_uses.extend(u for _, u in items)
+            continue
+        items.sort(key=lambda x: x[0])
+        idx0 = items[0][0]
+        step = items[1][0] - idx0
+        if step <= 0 or any(items[k][0] != idx0 + k * step for k in range(len(items))):
+            remaining_uses.extend(u for _, u in items)
+            continue
+        pre, suf, policy, kind, a, b_suf = key
+        ub: dict = {
+            "parameter_prefix": pre,
+            "parameter_suffix": suf,
+            "index_begin": idx0,
+            "count": len(items),
+        }
+        if step != 1:
+            ub["index_step"] = step
+        if kind == "fixed":
+            ub["input"] = a
+        else:
+            ub["input_prefix"] = a
+            ub["input_suffix"] = b_suf
+        if policy is not None:
+            ub["activation_policy"] = policy
+        use_banks.append(ub)
+
+    return remaining_bindings, binding_banks, remaining_uses, use_banks
 
 
 def _unique_members(pairs: list[tuple[str, object]]) -> dict:
