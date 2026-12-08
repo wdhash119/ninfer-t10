@@ -1,9 +1,11 @@
 # NInfer-t10
 
 C++/CUDA inference work aimed at the **NVIDIA Tesla T10 (SM75)**. The machine is a workstation with
-4× Tesla T10 16 GB and nothing but PCIe between the cards. Current effort goes into Qwen3.8-27B:
-prefill, plain decode, MTP speculative decoding, and how four cards split one model. Every number
-here comes from a run whose report and raw logs are in this tree.
+4× Tesla T10 16 GB and nothing but PCIe between the cards. Current effort covers **Qwen4-35B-A3B**
+(MoE + PLE n-gram table + Vision + MTP, with the NInfer v4 artifact/bundle format) alongside
+**Qwen3.8-27B**: prefill, plain decode, MTP speculative decoding, 2TP+2PP mesh execution, and
+storage/loading optimization across four cards. Every number here comes from a run measured on this
+machine.
 
 This is a **fork of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all)**. 
 
@@ -33,8 +35,8 @@ T10.
 | GPU | 4× Tesla T10 16 GB, TU102GL, SM75, 56 SM per card |
 | Interconnect | PCIe Gen3, P2P available, no NVLink; bandwidth inside one bridge differs from bandwidth across bridges |
 | Host | Debian 13, Xeon E5-2698 v3, 48 GB RAM |
-| Build | CUDA 13.4 / NVCC 13.4.92, CMake, Ninja, GCC 14 |
-| Main model | Qwen3.8-27B Coder390 q4lynn; QUASAR NVFP4 as the experimental comparison |
+| Build | CUDA 13.4 / NVCC 13.4.92, CMake, Ninja, GCC 14, `libzstd` (optional `liblz4`, `libxxhash`, `libcufile`) |
+| Main models | Qwen4-35B-A3B (`jumping-omni-qwen4-35b-a3b-uncensored` v4 bundle); Qwen3.8-27B Coder390 q4lynn (and QUASAR NVFP4 comparison) |
 | Main runtime | `build/apps/ninfer-serve`, with no NCCL dependency |
 
 SM75 has none of the SM80 machinery: no `cp.async`, no `m16n8k16` or `m16n8k32`, no TF32 MMA, no
@@ -43,7 +45,68 @@ DP4A and hand-built pipelines. An SM80+ kernel does not move over as it is.
 
 ## What runs today
 
-### The production route
+### Qwen4-35B-A3B & NInfer v4 format (4× Tesla T10)
+
+Merged on `master` (100% backward compatible with `.ninfer` v3), the **NInfer v4** container,
+runtime, and Python toolchain implement six format and I/O optimizations targeting multi-GPU Turing
+serving:
+
+1. **Directory metadata compaction**: `binding_banks` / `use_banks` collapse 30,720 repeated MoE
+   expert JSON entries into structured bank templates, wrapped in a Zstd-compressed v4 directory
+   (`NINFER\0\4` 80-byte header). On Qwen4-35B-A3B `text`, directory storage shrinks from
+   **7,182,803 B → 66,040 B (-99.1%)** and C++ `Reader` startup parse speeds up **3.18×**
+   (`250.2 ms → 85.6 ms`).
+2. **TP/PP topology physical reordering + 2 MiB hugepage alignment**: weights are laid out in
+   load-stage order (`bootstrap → dense layers → TP4 rank-striped experts`), putting each GPU's
+   64 experts per layer in one contiguous 4.22 GiB 2 MiB-aligned LBA block with `MADV_HUGEPAGE` and
+   multi-object `Bindings::joint_piece()` (works across both `4TP` and `2TP+2PP`). Mid-load
+   bandwidth rises from `1.66 GiB/s` (v3) to **`2.15–2.45 GiB/s`** (`2.24 GiB/s` measured on a
+   512 MiB `io_uring O_DIRECT` contiguous TP0 expert read).
+3. **Hot-clustered tiered mixed-precision PLE (`storage_mode: "tiered_v1"`)**: `ninfer-ngram-profile`
+   clusters the top 8,000,000 hot n-gram rows (5.0% of 160M rows) at payload offset 0 in `gguf_q8_0`
+   (`1.017 GiB`, 30 rows per 4 KiB page, zero page splits) followed by 152M cold rows in
+   `gguf_iq4_nl` (`10.354 GiB`, 56 rows per 4 KiB page), decoded in one CUDA launch
+   (`ops::ngram_embed_tiered_rows`). Total PLE storage drops from **20.27 GiB → 11.40 GiB
+   (-43.7%)**; Disk `io_uring` 16-head lookup drops from `78.0 µs` avg / `415.3 µs` p95 to
+   **`12.2 µs` avg / `19.5 µs` p95** (47.2% held-out hot-tier hit rate); `--ngram-residency ram-hot`
+   sequentially streams the 1.14 GiB hot tier without an external profile, reducing live generation
+   PLE stalls from **`30.41 ms → 0.34 ms` (89× lower)**.
+4. **Hardware pre-packed layout & SM75 `fp16_mma` derived views**: `derived_views` attach
+   architecture-tagged pre-packed weights (`row_split_panel4_v1` zero-permute and SM75 `fp16_mma`
+   zero-conversion linear/cuBLAS FP16 Tensor Core path). The converted Qwen4-35B-A3B bundle carries
+   **123 SM75 FP16 derived views** (11 text indexer/PLE, 111 Vision linear projections, 1 MTP
+   indexer).
+5. **Content-addressed `.ninfer-bundle` + XXH3-64 + seekable Zstd/LZ4**: `ninfer-bundle-v1`
+   manifests deduplicate shared `text` / `ple` / `vision` / `draft` components under
+   `blobs/sha256/`, every object carries an XXH3-64 checksum, and cold resources / Vision BF16
+   weights use seekable 256 KiB Zstd chunks (`851.8 MiB → 665.8 MiB`, -21.8%). Total bundle size
+   drops from **44.42 GiB → 33.775 GiB (-24.0%)** while reducing 4-GPU weight VRAM by **1.85–2.35 GiB**.
+6. **Native `io_uring` & GPUDirect Storage (`cuFile`)**: `FileReadQueue` uses zero-bounce
+   `IORING_OP_READ` with single-syscall submit+wait; `file_io` adds multi-chunk `read_direct` and
+   `read_direct_batch`; `ExpertStream` batches async reads via `io_uring`; dynamic `libcufile.so.0`
+   GDS (`NINFER_GDS=auto|on|compat|off`) falls back cleanly when `nvidia_fs` is absent.
+
+#### Measured Qwen4-35B-A3B v4 vs v3 on 4× Tesla T10 (`build/apps/ninfer`, greedy, 256 tok)
+
+| Workload | v3 Split (Disk PLE) | v4 Bundle (Tiered PLE) | Delta |
+|---|---|---|---|
+| TP=4 + MTP3 + Vision overlay (ZH) | `128.8 tok/s` decode, `569.7 tok/s` prefill, `25.1 s` startup, `30.41 ms` PLE stalls | **`136.3 tok/s`** decode, **`673.3 tok/s`** prefill, **`23.3 s`** startup, **`0.34 ms`** PLE stalls | +5.8% decode, +18.2% prefill, 89× less PLE stall |
+| TP=4 + MTP3 (EN + Python) | `140.9 tok/s` decode, `24.4 s` startup, `11.99 ms` PLE stalls | **`149.8 tok/s`** decode (`RamHot`), **`22.9 s`** startup, **`0.28 ms`** PLE stalls | +6.3% decode, 43× less PLE stall |
+| 2TP+2PP (`21,19`), `--spec none` (ZH) | `87.7 tok/s` decode, `25.78 GiB` GPU weights, `22.86 ms` PLE stalls | **`89.9 tok/s`** decode (`RamHot`), **`23.43 GiB`** GPU weights, **`0.31 ms`** PLE stalls | -2.35 GiB VRAM, 74× less PLE stall |
+| Multimodal Vision (`hero_banner.jpg`) | — | Vision encode `1.2 s` (`1,073` tok), text prefill **`2.07k tok/s`**, decode **`134.8 tok/s`** (`52.2%` MTP3 acc) | 111 SM75 FP16 views + Zstd overlay verified |
+
+#### Three production serving tiers for Qwen4-35B-A3B (4× Tesla T10, `ninfer-serve`)
+
+All three tiers launch the single `.ninfer-bundle` with `--ngram-residency ram-hot --ngram-ram-mib 2048`
+and `--vision --vision-residency overlay` (measured live via `/v1/chat/completions`, wall HTTP tok/s):
+
+| Tier (`PROFILE`) | Goal | Lanes | Context / lane (total KV) | Topology & precision | Spec | Startup | Measured C1 / C*n* wall | Min free VRAM |
+|---|---|---:|---|---|---|---|---|---|
+| `fast` | 2-lane speed & precision | 2 | **256K** (`262,144` / 512K GPU) | `4TP`, `int8` KV, `fp32` partials | `MTP3` adaptive | `24.2 s` | **`114.5`** / **`190.9 tok/s`** (`102.4`/lane) | `2,332 MiB` |
+| `balanced` *(default)* | 4-lane speed, precision & context | 4 | **512K** (`524,288` / 2M GPU) | `2TP+2PP (21,19)`, `rk8v4` KV, `bf16` partials | `none` | `24.7 s` | `80.6` / **`232.2 tok/s`** (`59.3`/lane) | `2,070 MiB` |
+| `long` | 4-lane max context | 4 | **1M** (`1,048,576` / 4M, `--kv-resident 32768`) | `2TP+2PP (21,19)`, `rk4v4` KV, `int8` partials | `none` | `33.6 s` | `79.7` / **`192.8 tok/s`** (`49.2`/lane) | `4,348 MiB` |
+
+### Qwen3.8-27B production route
 
 We recommend **q4lynn NInfer + TP4 + INT8 KV + MTP3**.
 
@@ -98,13 +161,23 @@ cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES=75 \
   -DCMAKE_CUDA_FLAGS_RELEASE="-O3 -DNDEBUG"
-cmake --build build --target ninfer-serve -j8
+cmake --build build --target ninfer ninfer-serve ninfer-ngram-profile ninfer-calibrate -j16
 ```
 
-Configure refuses to run without the pinned media archives (`third_party/media-sources/`:
-FFmpeg 9.0.2, dav1d 1.5.4 and, since the 2026-11-27 upstream merge, Mbed TLS 4.3.0). Fetch them once
-per checkout with `scripts/fetch-media-sources.sh` ([upstream's build guide](docs/build-linux.md));
-the build itself never downloads anything.
+Configure requires `libzstd-dev` (for v4 directory & seekable chunk compression) and refuses to run
+without the pinned media archives (`third_party/media-sources/`: FFmpeg 9.0.2, dav1d 1.5.4 and,
+since the 2026-11-27 upstream merge, Mbed TLS 4.3.0). Fetch them once per checkout with
+`scripts/fetch-media-sources.sh` ([upstream's build guide](docs/build-linux.md)); the build itself
+never downloads anything.
+
+Run the C++/Python v4 verification suite (including XXH3 parity against `libxxhash.so.0`, SM75
+native `QType::FP16` linear, tiered PLE CUDA kernel, seekable Zstd/LZ4, and `.ninfer-bundle`
+interop):
+
+```bash
+cmake --build build --target ninfer_artifact_v4_interop_test -j16
+PYTHONPATH=. pytest tests/artifact/
+```
 
 After an upstream merge, run `build/apps/ninfer-calibrate --device 0` once. The calibrated
 `nvidia-tesla-t10-sm75` entry is keyed to the build's route-catalog digest, and an entry measured
@@ -118,7 +191,40 @@ route catalog …, this build's is …; it is ignored` (refused). Read it before
 and build `ninfer-calibrate` in the same pass: a target list that stops at
 `ninfer-serve` leaves the calibration app on the previous build's version header.
 
-### Start the C1 optimized configuration
+### Convert & inspect a Qwen4-35B-A3B v4 bundle
+
+```bash
+# GPU-accelerated conversion to content-addressed .ninfer-bundle (TP4 stripes, tiered PLE, SM75 FP16 views)
+PYTHONPATH=. python3 tools/convert_jumping_omni_v4.py \
+  --hf-dir /path/to/jumping-omni-qwen4-35b-a3b-uncensored \
+  --out-dir /path/to/output-dir \
+  --bundle-name jumping-omni-qwen4-35b-a3b-uncensored \
+  --hot-rows 8000000 --tp-ranks 4
+
+# Verify every blob SHA-256, object XXH3-64, and compressed chunk checksum
+PYTHONPATH=. python3 -m tools.artifact.inspect --verify \
+  /path/to/output-dir/jumping-omni-qwen4-35b-a3b-uncensored.ninfer-bundle
+```
+
+### Start Qwen4-35B-A3B v4 bundle (default `balanced` 4-lane 512K tier)
+
+```bash
+BUNDLE=/path/to/jumping-omni-qwen4-35b-a3b-uncensored.ninfer-bundle
+
+build/apps/ninfer-serve "$BUNDLE" \
+  --model-id Qwen4-35B-A3B --host 0.0.0.0 --port 8123 \
+  --devices 0,1,2,3 --tensor-parallel --tensor-split 1,1,1,1 \
+  --expert-residency device --ngram-residency ram-hot --ngram-ram-mib 2048 \
+  --vision --vision-residency overlay \
+  --tensor-parallel-prompt-partials bf16 --tensor-parallel-decode-partials bf16 \
+  --prefill-cublas --prefill-chunk 2048 \
+  --max-context 524288 --kv-capacity auto --kv-headroom-mib 1024 --kv-dtype rk8v4 \
+  --max-concurrency 4 --device-state-slots 1 \
+  --concurrent-prefill --decode-rounds-per-prefill 8 \
+  --stage-layers 21,19 --spec none
+```
+
+### Start the Qwen3.8-27B C1 optimized configuration
 
 ```bash
 MODEL=/path/to/qwen3.8-27b-coder390-q4lynnstyle-q8mtp.ninfer   # from the nerkyor release, see Weights
@@ -230,6 +336,12 @@ thresholds and SM80's async pipeline all stop being true on T10.
 
 Recent T10 reports live in `docs/performance/`:
 
+- `tesla-t10-qwen4-opt-2026-12-08.md`: 4× T10 Qwen4-35B-A3B 2TP+2PP (`21,19`) 2-wave decode & 1M streamed KV optimization
+- `tesla-t10-qwen4-speculative-decoding-2026-12-07.md`: Qwen4-35B-A3B speculative decoding ladder on T10
+- `tesla-t10-qwen4-vision-overlay-2026-12-07.md`: Qwen4-35B-A3B Vision overlay streaming on 4× T10
+- `tesla-t10-qwen4-tp2pp2-2026-12-06.md`: Qwen4-35B-A3B 2TP+2PP mesh evaluation
+- `tesla-t10-qwen4-concurrency-2026-12-05.md` / `tesla-t10-qwen4-2026-12-04.md`: initial Qwen4-35B-A3B bring-up & concurrency curves
+- `tesla-t10-upstream-merge-2026-12-07.md`: 2026-12-07 upstream merge and T10 profile recalibration (132 routed keys on current master)
 - `tesla-t10-2026-11-14.md`: the first pass at SM75 TP prefill optimization
 - `tesla-t10-part-projections-2026-11-14.md`: part projections and the cuBLAS paths
 - `tesla-t10-mtp-concurrency-2026-11-15.md`: MTP against a concurrency matrix
