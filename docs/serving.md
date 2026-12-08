@@ -2828,7 +2828,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--kv-headroom-mib N` | device memory in MiB that `--kv-capacity auto` leaves free after sizing the KV pool; requires `auto`. `--vram-headroom-mib` is accepted as an alias | `1024` |
 | `--kv-host-mib N\|auto` | Qwen3.5 family on one device under Linux: continue the KV pool into N MiB of pinned host memory that the GPU reads in place, exact but slower for the part of a context there ([KV host tier](cli.md#kv-host-tier)); `auto` sizes it for every request to reach `--max-context` | `0` (off) |
 | `--max-concurrency N\|auto` | maximum admitted requests, `1..64`; `auto` admits as many as fit once the weights are loaded, each with its recurrent state and one `--max-context` KV window (with an explicit `--kv-capacity`, as many as its pages hold whole windows), and logs the count with each request's state and KV. With `--spec mtp` up to 64: a round of more than 8 requests decodes without drafts (a Qwen3.5-core model runs MTP over each request's new token, so it keeps pace) and drafting resumes once 8 or fewer remain; with a block drafter (`dflash`, `dflash2`, `dspark`, `dspine`), at most 8 (`auto` stops there); Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next refuse `auto` | `1` |
-| `--max-pending-requests N` | additional requests allowed to wait for admission | `max(16, --max-concurrency)` |
+| `--max-pending-requests N` | additional requests allowed to wait for admission; `0` refuses a request past `--max-concurrency` at once ([no waiting requests](#no-waiting-requests)) | `max(16, --max-concurrency)` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `600000` |
 | `--recover-invariant-failures` | a broken internal invariant in the Engine worker fails the active and materializing requests and leaves the waiting ones queued, as recovery from out of memory does, instead of failing the Engine; eight consecutive recoveries without a completed unit still fail it | off |
 | `--prefill-chunk N` | text-prefill chunk; with an `int8` or `rk*` KV cache a Qwen3.5-core model runs the nearby multiple of 128 that best fills the GPU's prompt-attention waves, up to 256 tokens more (see [device profiles](device-profiles.md)) | `1024`; `4096` for native MoE experts in host memory or files; `2048` for Qwen3.8-Flash-Next with `--tensor-parallel` when every device has room ([prompt pieces](maintainer/pipeline-stages.md#tensor-parallelism-of-qwen38-flash-next)); `2048` for DeepSeek-V4.1, which takes at most `4096` and a narrower chunk where the card lacks room ([its prompt chunks](deepseek-v41.md#prompt-spans)) |
@@ -2867,8 +2867,8 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--expert-profile-out PATH` | host or disk experts: record expert counts for this artifact after requests | none |
 | `--expert-mirror DIR` | disk experts: `DIR` on a second drive holds copies of the artifact's files under the same names; reads alternate between the two drives by 1 MiB stripe of the file offset, and results do not change ([disk expert reads](expert-disk-reads.md)) | none |
 | `--expert-direct auto\|on\|off` | disk experts on Linux: the NVMe drive writes the experts straight into device memory through NInfer's kernel modules (`kernel/ninfer-direct`); `auto` uses that when the modules are loaded and a self-test read passes, `on` fails startup otherwise; results do not change. Not yet run on hardware ([disk expert reads](expert-disk-reads.md)) | `auto` |
-| `--ngram-table PATH` | Qwen3.8-Flash-Next: the n-gram table artifact of a model published without its table, or any table of the model's shape in any row format in place of its own ([another table of the same shape](qwen3-8-flash-next.md#another-table-of-the-same-shape)); DeepSeek-V4.1: its Engram table artifact | the model's own table |
-| `--ngram-residency disk\|ram\|ram-hot` | Qwen3.8-Flash-Next: where the n-gram rows come from: the table's file, 16 rows per token; all of the table in RAM; or the rows a hot-row profile ranks first in RAM and the rest from the file (see [the n-gram rows](qwen3-8-flash-next.md#the-n-gram-rows)); DeepSeek-V4.1 reads its Engram rows the same three ways (24 per token in each of its two Engram blocks; [the Engram table](deepseek-v41.md#the-engram-table)) | `disk` |
+| `--ngram-table PATH` | Qwen3.8-Flash-Next: the n-gram table artifact of a model published without its table, or any table of the model's shape in any row format in place of its own ([another table of the same shape](qwen3-8-flash-next.md#another-table-of-the-same-shape)); the smaller tables only when disk space is short ([which table to use](qwen3-8-flash-next.md#which-table-to-use)); DeepSeek-V4.1: its Engram table artifact | the model's own table |
+| `--ngram-residency disk\|ram\|ram-hot` | Qwen3.8-Flash-Next: where the n-gram rows come from: the table's file, 16 rows per token, which Linux hosts with the memory to spare read into the page cache after the start; all of the table in RAM; or the rows a hot-row profile ranks first in RAM and the rest from the file (see [the n-gram rows](qwen3-8-flash-next.md#the-n-gram-rows)); DeepSeek-V4.1 reads its Engram rows the same three ways (24 per token in each of its two Engram blocks; [the Engram table](deepseek-v41.md#the-engram-table)) | `disk` |
 | `--ngram-io buffered\|direct\|mmap` | Qwen3.8-Flash-Next: how rows are read from the file: through the OS page cache, past it, or out of a mapping | `buffered` |
 | `--ngram-io-depth N` | Qwen3.8-Flash-Next: row reads in flight, `1..1024` | `64` |
 | `--ngram-dedupe on\|off` | Qwen3.8-Flash-Next and DeepSeek-V4.1, rows read from the file: a pass that addresses one row several times (a repeated n-gram) reads it once and copies it to the others; the rows are the same either way | `on` |
@@ -3634,6 +3634,22 @@ the remaining output (4096 tokens, or `--prefill-chunk` when larger) and extends
 decode-round boundary, so a client that asks for far more output than it generates does not hold
 the prefix cache out of the pool. When the pool cannot extend the window, idle retained cache
 owners are released least recently used first; if that is not enough, a request is parked.
+
+### No waiting requests
+
+`--max-pending-requests 0` makes the capacity for generation requests, and the separate one for token
+counts, `--max-concurrency`. While that many requests hold capacity, the next one gets
+`server_overloaded` at once (HTTP 429, or 529 on Anthropic endpoints), so a router in front of
+several servers can send it to another one.
+
+- An accepted request can still wait in the Engine, up to `--pending-timeout-ms`: behind another
+  request's prefill, or until the KV pool has room for it beside the running ones.
+- A request holds its capacity during CPU and media preparation and until its response is sent. A
+  client that opens its next connection as soon as it reads `[DONE]` can, rarely, be refused.
+- Some requests take capacity for up to `--max-concurrency` Engine requests at a time: decisions with
+  media or with `reasoning_margin`, and a rerank or decision that does not run as one branched read,
+  as on a Qwen3.5-core model split into pipeline stages. Beside other traffic they can be refused
+  after part of their work has run. Send them to a server that has a waiting queue.
 
 ### Parking
 
