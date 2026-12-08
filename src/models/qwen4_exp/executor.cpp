@@ -64,10 +64,15 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <future>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
+#include <thread>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -894,6 +899,7 @@ struct Part {
     std::int32_t count      = 0;
     // Its first position past the sequence's: a branch after the prompt part of its pass.
     std::uint32_t offset = 0;
+    std::uint32_t base_position = std::numeric_limits<std::uint32_t>::max();
 };
 
 // Columns [column, column + count) of a pass, which one or more parts hold.
@@ -931,10 +937,21 @@ struct RankState {
     std::unique_ptr<DeviceArena> workspace;
     DeviceBuffer block_table;
     std::unique_ptr<PinnedHostBuffer> staging;
+    std::unique_ptr<PinnedHostBuffer> staging_alt;
+    cudaStream_t cross_stream = nullptr;
     cudaEvent_t staged = nullptr;
     cudaEvent_t done   = nullptr;
     cudaEvent_t copied = nullptr; // its stack has been copied in from the previous rank
     cudaEvent_t routes = nullptr; // the last pass's routes reached the host
+    std::array<cudaEvent_t, 2> staged_ring{};
+    std::array<cudaEvent_t, 2> copied_ring{};
+    std::array<cudaEvent_t, 2> rows_ready{};
+    std::array<cudaEvent_t, 2> stack_consumed{};
+    DeviceBuffer pipe_alt_planes;
+    std::array<float*, 2> stack_in{};
+    std::array<std::int32_t*, 2> ids_ring{}, positions_ring{}, rope_ring{}, mrope_ring{},
+        scatter_ring{}, lanes_ring{};
+    std::array<void*, 2> rows_ring{};
     // Tensor parallelism: rank 0's work so far, which every other rank's stream waits for at a
     // segment's start (and so joins its capture), and the rank's work, which rank 0's stream waits
     // for at the segment's end.
@@ -1009,6 +1026,10 @@ struct RankState {
     std::array<DeviceBuffer, 4> kv_staging;
     const LayerState* kv_staged = nullptr;
     std::uint32_t kv_staged_end = 0;
+    cudaStream_t kv_copy_stream = nullptr;
+    cudaEvent_t kv_copy_done    = nullptr;
+    cudaEvent_t kv_stage_free   = nullptr;
+    bool kv_copy_pending        = false;
     // A looping loop adapter's pass states of a chunk's columns, on a rank that runs its core, and
     // LoopCD's weight of each sequence (FP32 [sequences]; zero turns it off).
     DeviceBuffer loop_backing, loop_omega;
@@ -1137,7 +1158,37 @@ struct Executor::Impl {
     // pass's stage_rows() has waited for them; the waits the stall counters have yet to measure.
     std::size_t rows_rank = 0;
     bool rows_waited      = true;
+    std::size_t pipe_slot = 0;
+    bool pipe_dirty       = false;
+    std::array<bool, 2> stage_prompt_pass{false, false};
+    std::array<bool, 2> stage_kv_only{false, false};
     bool warming          = false; // warm_up() runs: the expert cache counts no routes
+    struct Stage1Job {
+        std::size_t slot = 0;
+        std::vector<Part> parts;
+        std::vector<std::int32_t> part_slots;
+        std::int32_t t           = 0;
+        std::uint32_t logit_rows = 0;
+        bool has_rows            = false;
+        bool job_prompt_pass     = false;
+        bool job_kv_only         = false;
+        struct HeadEvent {
+            cudaEvent_t event = nullptr;
+            std::shared_ptr<std::atomic<bool>> recorded;
+        };
+        std::vector<std::size_t> seg_indices;
+        std::vector<HeadEvent> post_head_events;
+    };
+    std::thread stage1_thread;
+    std::mutex stage1_mu;
+    std::condition_variable stage1_cv;
+    bool stage1_stop = false;
+    std::array<bool, 2> stage1_slot_busy{false, false};
+    std::deque<Stage1Job> stage1_queue;
+    bool stage1_running = false;
+    std::vector<Stage1Job::HeadEvent> stage1_current_events;
+    std::exception_ptr stage1_error;
+    std::array<std::optional<Stage1Job>, 2> staged_decode_jobs;
     // The CUDA Graphs of the single-sequence passes: decode steps, verifications by width, draft
     // chains by step count, and the single steps by index of a chain a probability floor can end
     // early. The warm-up captures every shape the options allow, and the device memory they took
@@ -1185,7 +1236,7 @@ struct Executor::Impl {
     std::int32_t domain        = 0;
     bool verifying             = false;
     // The pool slot of each column of the pass under way (gdn_recurrences).
-    std::vector<std::int32_t> pass_slots;
+    std::array<std::vector<std::int32_t>, 2> stage_pass_slots;
     // A pass of `forward`: a prompt chunk, whose tensor-parallel exchanges take the prompt
     // partials (ExecutorOptions::tensor_parallel_prompt_partials).
     bool prompt_pass = false;
@@ -1194,7 +1245,9 @@ struct Executor::Impl {
         return config.fp32_direct ? DType::FP32 : DType::BF16;
     }
 
-    [[nodiscard]] bool prompt_weights() const { return prompt_pass || branch_origin != nullptr; }
+    [[nodiscard]] bool prompt_weights(std::size_t stage = 0) const {
+        return stage_prompt_pass[stage] || prompt_pass || branch_origin != nullptr;
+    }
     // A prompt pass that leaves no logits and whose final stacks nothing reads (kv_only_allowed):
     // its last layer, a sparse-attention one, runs only what the sequence keeps -- the KV append
     // and the indexer's append -- and neither its attention, its experts nor the head run.
@@ -1570,10 +1623,7 @@ struct Executor::Impl {
         kv_layout =
             paged_kv_storage_layout(options.kv_cache, static_cast<std::int32_t>(config.head_dim));
         if (options.kv_resident != 0) { stream_kv(options.kv_resident); }
-        if (model.tensor_parallel() && stream_slots != 0) {
-            throw std::invalid_argument("qwen4_exp: tensor parallelism keeps every KV position on "
-                                        "the devices (no --kv-resident)");
-        }
+
         memory.ranks.resize(device.size());
         plan_span_chunks();
         plan_weights();
@@ -1671,6 +1721,23 @@ struct Executor::Impl {
             }
             if (short_of_memory) { select_key_bytes = std::size_t(1024) * (262144 / 4 + 1) * 4; }
         }
+        {
+            const std::size_t select_cap_mib = []() -> std::size_t {
+                if (const char* env = std::getenv("NINFER_QSA_SELECT_KEY_MIB")) {
+                    return static_cast<std::size_t>(std::max(0, std::atoi(env)));
+                }
+                return 256;
+            }();
+            if (select_cap_mib > 0) {
+                const std::size_t cap_bytes = select_cap_mib << 20;
+                const std::size_t raw_bytes =
+                    std::size_t(options.prefill_chunk) * pooled_slots * 4;
+                if (raw_bytes > cap_bytes &&
+                    (select_key_bytes == 0 || select_key_bytes > cap_bytes)) {
+                    select_key_bytes = cap_bytes;
+                }
+            }
+        }
         plan_vision();
         allocate_ranks();
         allocate_loop();
@@ -1690,9 +1757,11 @@ struct Executor::Impl {
             memory.workspace_bytes += rank.workspace_bytes;
             memory.expert_cache_bytes += rank.expert_cache_bytes;
         }
+        start_stage1_worker();
     }
 
     ~Impl() {
+        stop_stage1_worker();
         draft_prefetch.reset();
         // The copier's queued copies finish before the events and buffers they use go.
         for (auto& prefetch : prefetches) {
@@ -1749,6 +1818,22 @@ struct Executor::Impl {
             if (rank.ahead_join != nullptr) { cudaEventDestroy(rank.ahead_join); }
             for (const cudaStream_t lane : rank.ahead) {
                 if (lane != nullptr) { cudaStreamDestroy(lane); }
+            }
+            if (rank.kv_copy_stream != nullptr) {
+                (void)ninfer::wait_for_stream(rank.kv_copy_stream);
+                cudaStreamDestroy(rank.kv_copy_stream);
+            }
+            if (rank.kv_copy_done != nullptr) { cudaEventDestroy(rank.kv_copy_done); }
+            if (rank.kv_stage_free != nullptr) { cudaEventDestroy(rank.kv_stage_free); }
+            if (rank.cross_stream != nullptr) {
+                (void)ninfer::wait_for_stream(rank.cross_stream);
+                cudaStreamDestroy(rank.cross_stream);
+            }
+            for (const auto& arr :
+                 {rank.staged_ring, rank.copied_ring, rank.rows_ready, rank.stack_consumed}) {
+                for (const cudaEvent_t ev : arr) {
+                    if (ev != nullptr) { cudaEventDestroy(ev); }
+                }
             }
         }
         if (mtp_staged != nullptr) {
@@ -2038,6 +2123,324 @@ struct Executor::Impl {
     // Snapshots stay in physical-rank order even when a pipeline stage uses a smaller TP group.
     [[nodiscard]] std::size_t state_slot(std::size_t i, std::size_t rank) const noexcept {
         return i * (rank_layers.size() + 1) + (tensor() ? rank : 0);
+    }
+
+    [[nodiscard]] std::size_t stage_of_rank(std::size_t rank) const noexcept {
+        return tensor() ? (rank / model.tensor_group_size()) : rank;
+    }
+
+    [[nodiscard]] bool is_pipelined_stage(std::size_t stage) const noexcept {
+        return model.stages().stages() >= 2 && stage >= 1;
+    }
+
+    [[nodiscard]] bool is_pipelined_rank(std::size_t rank) const noexcept {
+        return is_pipelined_stage(stage_of_rank(rank));
+    }
+
+    [[nodiscard]] bool stage_has_ple(std::size_t stage) const {
+        return std::any_of(layers.begin(), layers.end(),
+                           [stage](const LayerPlan& p) { return p.ple && p.rank == stage; });
+    }
+
+    [[nodiscard]] static PinnedHostBuffer& staging_of(RankState& rank, std::size_t slot) {
+        return (slot == 1 && rank.staging_alt) ? *rank.staging_alt : *rank.staging;
+    }
+
+    static void bind_pipe_slot(RankState& rank, std::size_t slot) noexcept {
+        rank.stack     = rank.stack_in[slot];
+        rank.ids       = rank.ids_ring[slot];
+        rank.positions = rank.positions_ring[slot];
+        rank.rope      = rank.rope_ring[slot];
+        rank.mrope     = rank.mrope_ring[slot];
+        rank.scatter   = rank.scatter_ring[slot];
+        rank.lanes     = rank.lanes_ring[slot];
+        rank.rows      = rank.rows_ring[slot];
+    }
+
+    [[nodiscard]] static std::uint32_t part_position(const Part& part) noexcept {
+        return part.base_position != std::numeric_limits<std::uint32_t>::max()
+                   ? part.base_position
+                   : part.sequence->position;
+    }
+
+    void start_stage1_worker() {
+        if (model.stages().stages() != 2 || stage1_thread.joinable()) { return; }
+        stage1_thread = std::thread([this] { stage1_loop(); });
+    }
+
+    void stop_stage1_worker() noexcept {
+        if (!stage1_thread.joinable()) { return; }
+        {
+            std::lock_guard lock(stage1_mu);
+            stage1_stop = true;
+        }
+        stage1_cv.notify_all();
+        stage1_thread.join();
+    }
+
+    void wait_stage1_slot_free(std::size_t slot) {
+        if (!stage1_thread.joinable()) { return; }
+        std::unique_lock lock(stage1_mu);
+        stage1_cv.wait(lock, [&] { return !stage1_slot_busy[slot] || stage1_error != nullptr; });
+        if (stage1_error) {
+            const auto err = stage1_error;
+            stage1_error   = nullptr;
+            std::rethrow_exception(err);
+        }
+    }
+
+    void drain_stage1() {
+        if (!stage1_thread.joinable()) { return; }
+        std::unique_lock lock(stage1_mu);
+        stage1_cv.wait(lock, [&] { return stage1_queue.empty() && !stage1_running; });
+        if (stage1_error) {
+            const auto err = stage1_error;
+            stage1_error   = nullptr;
+            std::rethrow_exception(err);
+        }
+    }
+
+    void submit_stage1(Stage1Job job) {
+        {
+            std::lock_guard lock(stage1_mu);
+            if (stage1_error) {
+                const auto err = stage1_error;
+                stage1_error   = nullptr;
+                std::rethrow_exception(err);
+            }
+            stage1_slot_busy[job.slot] = true;
+            stage1_queue.push_back(std::move(job));
+        }
+        stage1_cv.notify_all();
+    }
+
+    void record_head_event(cudaEvent_t event, std::shared_ptr<std::atomic<bool>> recorded) {
+        if (stage1_thread.joinable()) {
+            std::unique_lock lock(stage1_mu);
+            if (stage1_error) {
+                const auto err = stage1_error;
+                stage1_error   = nullptr;
+                std::rethrow_exception(err);
+            }
+            if (!stage1_queue.empty()) {
+                stage1_queue.back().post_head_events.push_back({event, std::move(recorded)});
+                return;
+            }
+            if (stage1_running) {
+                stage1_current_events.push_back({event, std::move(recorded)});
+                return;
+            }
+        }
+        RankBinding bind(device, model.head_rank());
+        CUDA_CHECK(cudaEventRecord(event, ranks[model.head_rank()].stream));
+        if (recorded) { recorded->store(true, std::memory_order_release); }
+    }
+
+    void execute_stage1_job(Stage1Job& job) {
+        const std::size_t stage1      = 1;
+        const std::size_t stage_begin = tensor() ? group_begin(stage1) : stage1;
+        const std::size_t stage_ranks = tensor() ? model.tensor_group_size() : 1;
+        stage_pass_slots[1]           = std::move(job.part_slots);
+        stage_prompt_pass[1]          = job.job_prompt_pass;
+        stage_kv_only[1]              = job.job_kv_only;
+        for (std::size_t d = 0; d < stage_ranks; ++d) {
+            RankBinding rbind(device, stage_begin + d);
+            RankState& rank = ranks[stage_begin + d];
+            CUDA_CHECK(cudaStreamWaitEvent(rank.stream, rank.copied_ring[job.slot], 0));
+            if (job.has_rows) {
+                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, rank.rows_ready[job.slot], 0));
+            }
+            rank.part_slots_staged = false;
+            bind_pipe_slot(rank, job.slot);
+        }
+        for (const std::size_t seg_idx : job.seg_indices) {
+            RankBinding bind(device, stage_begin);
+            run_segment(job.parts, segments[seg_idx], job.t, job.logit_rows);
+        }
+        for (std::size_t d = 0; d < stage_ranks; ++d) {
+            RankBinding rbind(device, stage_begin + d);
+            RankState& rank = ranks[stage_begin + d];
+            CUDA_CHECK(cudaEventRecord(rank.stack_consumed[job.slot], rank.stream));
+            bind_pipe_slot(rank, 0);
+        }
+        if (!job.post_head_events.empty()) {
+            RankBinding bind(device, model.head_rank());
+            const cudaStream_t hs = ranks[model.head_rank()].stream;
+            for (const auto& ev : job.post_head_events) {
+                CUDA_CHECK(cudaEventRecord(ev.event, hs));
+                if (ev.recorded) { ev.recorded->store(true, std::memory_order_release); }
+            }
+        }
+    }
+
+    void stage1_loop() {
+        for (;;) {
+            Stage1Job job;
+            {
+                std::unique_lock lock(stage1_mu);
+                stage1_cv.wait(lock, [&] { return stage1_stop || !stage1_queue.empty(); });
+                if (stage1_stop && stage1_queue.empty()) { return; }
+                job = std::move(stage1_queue.front());
+                stage1_queue.pop_front();
+                stage1_running = true;
+            }
+            std::exception_ptr err;
+            try {
+                execute_stage1_job(job);
+            } catch (...) { err = std::current_exception(); }
+            {
+                std::lock_guard lock(stage1_mu);
+                if (!stage1_current_events.empty()) {
+                    try {
+                        RankBinding bind(device, model.head_rank());
+                        const cudaStream_t hs = ranks[model.head_rank()].stream;
+                        for (const auto& ev : stage1_current_events) {
+                            CUDA_CHECK(cudaEventRecord(ev.event, hs));
+                            if (ev.recorded) { ev.recorded->store(true, std::memory_order_release); }
+                        }
+                    } catch (...) {
+                        if (!err) { err = std::current_exception(); }
+                    }
+                    stage1_current_events.clear();
+                }
+                if (err && !stage1_error) { stage1_error = err; }
+                stage1_slot_busy[job.slot] = false;
+                stage1_running             = false;
+            }
+            stage1_cv.notify_all();
+        }
+    }
+
+    [[nodiscard]] bool supports_pipelined_decode() const noexcept {
+        return model.stages().stages() == 2 && !hybrid && !misses && !cache && !stream &&
+               !mtp && !drafter && !contrasts() && stage1_thread.joinable();
+    }
+
+    void decode_stage0(std::size_t slot, std::span<const std::uint32_t> batch,
+                       std::span<const std::int32_t> tokens) {
+        if (!supports_pipelined_decode() || slot >= 2 || batch.empty() ||
+            batch.size() != tokens.size()) {
+            throw std::invalid_argument("qwen4_exp decode_stage0: invalid arguments");
+        }
+        const auto t = static_cast<std::int32_t>(tokens.size());
+        check_tokens(tokens, static_cast<std::uint32_t>(t));
+        std::vector<Part> parts;
+        parts.reserve(batch.size());
+        std::vector<std::int32_t> slots_vec(tokens.size(), 0);
+        for (std::size_t j = 0; j < batch.size(); ++j) {
+            SequenceState* sequence = &sequences.at(batch[j]);
+            for (const Part& other : parts) {
+                if (other.sequence == sequence) {
+                    throw std::invalid_argument(
+                        "qwen4_exp decode_stage0: a sequence appears twice");
+                }
+            }
+            if (sequence->position + 1 > options.max_context) {
+                throw std::invalid_argument(
+                    "qwen4_exp decode_stage0: the sequence exceeds max_context");
+            }
+            parts.push_back({.sequence = sequence, .column = std::int32_t(j), .count = 1});
+            slots_vec[j] = static_cast<std::int32_t>(sequence->slot);
+        }
+        wait_stage1_slot_free(slot);
+        staged_decode_jobs[slot].reset();
+        settle_routes();
+        forget_prefetches();
+        place_pools(false);
+        prompt_pass          = false;
+        kv_only_pass         = false;
+        verifying            = false;
+        branch_origin        = nullptr;
+        stage_pass_slots[0]  = slots_vec;
+        stage_prompt_pass[0] = false;
+        stage_kv_only[0]     = false;
+        for (RankState& rank : ranks) {
+            if (!is_pipelined_rank(rank.rank)) { rank.part_slots_staged = false; }
+        }
+        pipe_dirty = true;
+        stage_inputs(parts, tokens, true, /*pipelined=*/true, slot);
+        if (mrope) {
+            throw std::logic_error("qwen4_exp decode_stage0: mrope active during decode");
+        }
+        for (std::size_t i = 0; i < segments.size(); ++i) {
+            const Segment& segment = segments[i];
+            if (segment.rank == 1) {
+                cross_group(segments[i - 1].rank, segment.rank, t, true, slot, false);
+                Stage1Job job;
+                job.slot            = slot;
+                job.part_slots      = std::move(slots_vec);
+                job.t               = t;
+                job.logit_rows      = static_cast<std::uint32_t>(t);
+                job.job_prompt_pass = false;
+                job.job_kv_only     = false;
+                job.parts           = parts;
+                for (Part& part : job.parts) { part.base_position = part.sequence->position; }
+                const std::size_t stage_begin = tensor() ? group_begin(1) : 1;
+                const std::size_t stage_ranks = tensor() ? model.tensor_group_size() : 1;
+                for (std::size_t j = i; j < segments.size(); ++j) {
+                    if (segments[j].rank != 1) {
+                        throw std::logic_error(
+                            "qwen4_exp decode_stage0: unexpected trailing segment");
+                    }
+                    if (segments[j].rows && table) {
+                        job.has_rows = true;
+                        for (std::size_t d = 0; d < stage_ranks; ++d) {
+                            RankBinding rows(device, stage_begin + d);
+                            stage_rows(ranks[stage_begin + d], true, slot, false);
+                        }
+                    }
+                    job.seg_indices.push_back(j);
+                }
+                staged_decode_jobs[slot] = std::move(job);
+                break;
+            }
+            const std::size_t stage_begin = tensor() ? group_begin(segment.rank) : segment.rank;
+            const std::size_t stage_ranks = tensor() ? model.tensor_group_size() : 1;
+            if (segment.rows && table) {
+                for (std::size_t d = 0; d < stage_ranks; ++d) {
+                    RankBinding rows(device, stage_begin + d);
+                    stage_rows(ranks[stage_begin + d], true, slot);
+                }
+            }
+            RankBinding bind(device, stage_begin);
+            run_segment(parts, segment, t, static_cast<std::uint32_t>(t));
+        }
+    }
+
+    void decode_stage1(std::size_t slot) {
+        if (slot >= 2 || !staged_decode_jobs[slot].has_value()) {
+            throw std::logic_error("qwen4_exp decode_stage1: no staged job in slot");
+        }
+        Stage1Job job = std::move(*staged_decode_jobs[slot]);
+        staged_decode_jobs[slot].reset();
+        for (const Part& part : job.parts) {
+            part.sequence->position += static_cast<std::uint32_t>(part.count);
+        }
+        submit_stage1(std::move(job));
+    }
+
+    void cancel_staged_decode(std::size_t slot) {
+        if (slot < 2) { staged_decode_jobs[slot].reset(); }
+    }
+
+    void flush_pipe_to_slot0() {
+        drain_stage1();
+        staged_decode_jobs[0].reset();
+        staged_decode_jobs[1].reset();
+        if (!pipe_dirty) { return; }
+        for (RankState& rank : ranks) {
+            if (!is_pipelined_rank(rank.rank)) { continue; }
+            RankBinding bind(device, rank.rank);
+            if (rank.cross_stream != nullptr) {
+                CUDA_CHECK(cudaEventRecord(rank.copied_ring[0], rank.cross_stream));
+                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, rank.copied_ring[0], 0));
+                CUDA_CHECK(ninfer::wait_for_event(rank.staged_ring[0]));
+                CUDA_CHECK(ninfer::wait_for_event(rank.staged_ring[1]));
+            }
+            bind_pipe_slot(rank, 0);
+        }
+        pipe_slot  = 0;
+        pipe_dirty = false;
     }
 
     // Whether `rank` runs a PLE layer: its stage's, or under tensor parallelism every rank.
@@ -2974,9 +3377,48 @@ struct Executor::Impl {
             rank.route_done.fill(0);
             // ids, positions, RoPE positions, scatter columns, three-axis RoPE positions, LoopCD
             // lanes, rows.
-            rank.staging = std::make_unique<PinnedHostBuffer>(
+            const std::size_t staging_bytes =
                 round_up(t * kStagedWords * 4) +
-                round_up(std::uint64_t(config.ngram_heads()) * t * row_b));
+                round_up(std::uint64_t(config.ngram_heads()) * t * row_b);
+            rank.staging = std::make_unique<PinnedHostBuffer>(staging_bytes);
+            rank.stack_in[0]       = rank.stack;
+            rank.ids_ring[0]       = rank.ids;
+            rank.positions_ring[0] = rank.positions;
+            rank.rope_ring[0]      = rank.rope;
+            rank.mrope_ring[0]     = rank.mrope;
+            rank.scatter_ring[0]   = rank.scatter;
+            rank.lanes_ring[0]     = rank.lanes;
+            rank.rows_ring[0]      = rank.rows;
+            if (is_pipelined_rank(r)) {
+                rank.staging_alt = std::make_unique<PinnedHostBuffer>(staging_bytes);
+                CUDA_CHECK(cudaStreamCreateWithFlags(&rank.cross_stream, cudaStreamNonBlocking));
+                for (std::size_t s = 0; s < 2; ++s) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&rank.staged_ring[s], cudaEventDisableTiming));
+                    CUDA_CHECK(cudaEventCreateWithFlags(&rank.copied_ring[s], cudaEventDisableTiming));
+                    CUDA_CHECK(cudaEventCreateWithFlags(&rank.rows_ready[s], cudaEventDisableTiming));
+                    CUDA_CHECK(cudaEventCreateWithFlags(&rank.stack_consumed[s], cudaEventDisableTiming));
+                }
+                const std::vector<std::pair<void**, std::uint64_t>> alt_planes = {
+                    {reinterpret_cast<void**>(&rank.stack_in[1]), width * t * 4},
+                    {reinterpret_cast<void**>(&rank.ids_ring[1]), t * 4},
+                    {reinterpret_cast<void**>(&rank.positions_ring[1]), t * 4},
+                    {reinterpret_cast<void**>(&rank.rope_ring[1]), t * 4},
+                    {reinterpret_cast<void**>(&rank.mrope_ring[1]), 3 * t * 4},
+                    {reinterpret_cast<void**>(&rank.scatter_ring[1]), t * 4},
+                    {reinterpret_cast<void**>(&rank.lanes_ring[1]), contrasts() ? t * 4 : 0},
+                    {&rank.rows_ring[1], std::uint64_t(config.ngram_heads()) * t * row_b},
+                };
+                std::uint64_t alt_total = 0;
+                for (const auto& [slot, bytes] : alt_planes) { alt_total += round_up(bytes); }
+                rank.pipe_alt_planes     = DeviceBuffer(alt_total);
+                std::uint64_t alt_offset = 0;
+                for (const auto& [slot, bytes] : alt_planes) {
+                    *slot = static_cast<std::byte*>(rank.pipe_alt_planes.p) + alt_offset;
+                    alt_offset += round_up(bytes);
+                }
+                if (!contrasts()) { rank.lanes_ring[1] = nullptr; }
+                memory.ranks[r].workspace_bytes += rank.pipe_alt_planes.bytes;
+            }
             CUDA_CHECK(cudaEventCreateWithFlags(&rank.staged, cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&rank.done, cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&rank.copied, cudaEventDisableTiming));
@@ -3179,6 +3621,7 @@ struct Executor::Impl {
 
     MediaRound set_media(std::uint32_t s, std::span<const MediaItem> items,
                          std::vector<std::int32_t> rope_positions, std::int32_t rope_delta) {
+        flush_pipe_to_slot0();
         if (!has_vision()) {
             throw std::invalid_argument("the model was loaded without its Vision tower");
         }
@@ -3320,7 +3763,7 @@ struct Executor::Impl {
                 plane.host    = std::make_unique<PinnedHostBuffer>(plane.bytes);
                 plane.p       = plane.host->data();
                 state.pool[i] = DeviceBuffer(kv_plane_bytes(i, ops::kKvStreamPageTokens,
-                                                            stream_slots));
+                                                            stream_slots, heads));
                 device_kv += state.pool[i].bytes;
                 memory.host_kv_bytes += plane.bytes;
             } else {
@@ -3348,27 +3791,82 @@ struct Executor::Impl {
     void allocate_staging() {
         if (stream_slots == 0) { return; }
         for (RankState& rank : ranks) {
-            const bool attention =
-                std::any_of(layers.begin(), layers.end(), [&](const LayerPlan& plan) {
-                    return plan.qsa && plan.rank == rank.rank;
-                }) ||
-                (mtp && rank.rank == model.head_rank());
-            if (!attention) { continue; }
+            std::uint64_t local_heads    = 0;
+            const std::size_t stage      = tensor() ? (rank.rank / model.tensor_group_size()) : rank.rank;
+            const std::size_t local_rank = tensor() ? (rank.rank % model.tensor_group_size()) : 0;
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                const LayerPlan& plan = plan_of(rank.rank, i);
+                if (!plan.qsa || plan.qsa->kv_heads <= 0) { continue; }
+                if (tensor()) {
+                    if (model.stages().placement(i).stage != stage ||
+                        local_rank >= model.attention_ranks()) {
+                        continue;
+                    }
+                } else if (plan.rank != rank.rank) {
+                    continue;
+                }
+                local_heads = std::max<std::uint64_t>(
+                    local_heads, static_cast<std::uint64_t>(plan.qsa->kv_heads));
+            }
+            if (mtp && rank.rank >= model.head_rank() &&
+                rank.rank < model.head_rank() + mtp_rank_count()) {
+                const MtpPlan& mp = mtp_plan(rank.rank - model.head_rank());
+                if (mp.layer.qsa && mp.layer.qsa->kv_heads > 0) {
+                    local_heads = std::max<std::uint64_t>(
+                        local_heads, static_cast<std::uint64_t>(mp.layer.qsa->kv_heads));
+                }
+            }
+            if (local_heads == 0) { continue; }
             RankBinding bind(device, rank.rank);
             const auto planes = kv_planes();
             for (std::size_t i = 0; i < planes.size(); ++i) {
                 if (planes[i].first == 0) { continue; }
-                rank.kv_staging[i] = DeviceBuffer(kv_plane_bytes(i, kPagedKVPageSize, pages));
+                rank.kv_staging[i] =
+                    DeviceBuffer(kv_plane_bytes(i, kPagedKVPageSize, pages, local_heads));
                 memory.ranks[rank.rank].workspace_bytes += rank.kv_staging[i].bytes;
             }
+            CUDA_CHECK(cudaStreamCreateWithFlags(&rank.kv_copy_stream, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&rank.kv_copy_done, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&rank.kv_stage_free, cudaEventDisableTiming));
         }
+    }
+
+    // MFlashKV-inspired async H2D staging: overlap copying the next QSA layer's host KV into
+    // `rank.kv_staging` on `rank.kv_copy_stream` while preceding GDN layers run on `rank.stream`.
+    void prefetch_qsa_stage(const LayerState& state, RankState& rank, std::uint32_t first) {
+        if (rank.kv_copy_stream == nullptr || first == 0) { return; }
+        if (rank.kv_staged == &state && rank.kv_staged_end >= first) { return; }
+        const std::uint64_t used = (std::uint64_t(first) + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        if (used == 0) { return; }
+        RankBinding bind(device, rank.rank);
+        CUDA_CHECK(cudaStreamWaitEvent(rank.kv_copy_stream, rank.kv_stage_free, 0));
+        for (std::size_t i = 0; i < state.kv.size(); ++i) {
+            const KvPlane& plane = state.kv[i];
+            if (plane.p == nullptr) { continue; }
+            CUDA_CHECK(cudaMemcpyAsync(rank.kv_staging[i].p, plane.p, plane.bytes / pages * used,
+                                       cudaMemcpyHostToDevice, rank.kv_copy_stream));
+        }
+        CUDA_CHECK(cudaEventRecord(rank.kv_copy_done, rank.kv_copy_stream));
+        rank.kv_staged       = &state;
+        rank.kv_staged_end   = first;
+        rank.kv_copy_pending = true;
     }
 
     // Before a prompt chunk of a streamed layer: the rank's staging copy holds the layer's
     // positions before `first`, copied from its host copy unless the copy is still there from the
-    // layer's previous chunk.
+    // layer's previous chunk or already arriving on `kv_copy_stream`.
     void stage(const LayerState& state, RankState& rank, std::uint32_t first) {
-        if (rank.kv_staged == &state && rank.kv_staged_end >= first) { return; }
+        if (rank.kv_staged == &state && rank.kv_staged_end >= first) {
+            if (rank.kv_copy_pending) {
+                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, rank.kv_copy_done, 0));
+                rank.kv_copy_pending = false;
+            }
+            return;
+        }
+        if (rank.kv_copy_pending) {
+            CUDA_CHECK(cudaStreamWaitEvent(rank.stream, rank.kv_copy_done, 0));
+            rank.kv_copy_pending = false;
+        }
         const std::uint64_t used = (std::uint64_t(first) + kPagedKVPageSize - 1) / kPagedKVPageSize;
         for (std::size_t i = 0; i < state.kv.size(); ++i) {
             const KvPlane& plane = state.kv[i];
@@ -4346,6 +4844,7 @@ struct Executor::Impl {
     }
 
     void reset(std::uint32_t s) {
+        flush_pipe_to_slot0();
         auto& sequence    = sequences.at(s);
         if (std::find(verified.begin(), verified.end(), &sequence) != verified.end()) { verified.clear(); }
         sequence.position = 0;
@@ -4389,11 +4888,19 @@ struct Executor::Impl {
         const auto forget = [&](LayerState& state, std::size_t rank) {
             if (state.map.table == nullptr) { return; }
             RankBinding bind(device, rank);
+            if (ranks[rank].kv_copy_pending && ranks[rank].kv_copy_stream != nullptr) {
+                CUDA_CHECK(ninfer::wait_for_stream(ranks[rank].kv_copy_stream));
+                ranks[rank].kv_copy_pending = false;
+            }
             ops::kv_stream_reset(state.map, ranks[rank].stream);
-            if (ranks[rank].kv_staged == &state) { ranks[rank].kv_staged = nullptr; }
+            if (ranks[rank].kv_staged == &state) {
+                ranks[rank].kv_staged     = nullptr;
+                ranks[rank].kv_staged_end = 0;
+            }
         };
         for (std::size_t i = 0; i < layers.size(); ++i) {
-            forget(sequence.layers[i], layers[i].rank);
+            each_part(sequence, i,
+                      [&](std::size_t r, const LayerPlan&, LayerState& state) { forget(state, r); });
         }
         if (mtp) {
             each_mtp_part(sequence, [&](std::size_t r, const MtpPlan&, LayerState& state,
@@ -4404,24 +4911,45 @@ struct Executor::Impl {
     // Moves the stack's first `tokens` columns from one rank to another, ordered after the
     // source's work. The source's next pass (the next prompt chunk, queued before the target gets
     // to this copy) rewrites the source's stack, so it waits until the copy has read it.
-    void cross(std::size_t from, std::size_t to, std::int32_t tokens) {
-        RankState& source = ranks[from];
-        RankState& target = ranks[to];
+    void cross_group(std::size_t source_stage, std::size_t target_stage, std::int32_t tokens,
+                     bool pipelined, std::size_t slot, bool wait_target_stream = true) {
+        const std::size_t n           = tensor() ? model.tensor_group_size() : 1;
+        const std::size_t from        = tensor() ? group_begin(source_stage) : source_stage;
+        const std::size_t target_base = tensor() ? group_begin(target_stage) : target_stage;
+        RankState& source             = ranks[from];
         {
             RankBinding bind(device, from);
             CUDA_CHECK(cudaEventRecord(source.done, source.stream));
         }
-        {
+        const std::size_t bytes =
+            std::size_t(config.hc_count) * config.hidden_size * std::size_t(tokens) * 4;
+        for (std::size_t r = 0; r < n; ++r) {
+            const std::size_t to = target_base + r;
+            RankState& target    = ranks[to];
+            const bool async_rank = pipelined && is_pipelined_rank(to);
+            const cudaStream_t copy_stream = async_rank ? target.cross_stream : target.stream;
+            const cudaEvent_t copy_event   = async_rank ? target.copied_ring[slot] : target.copied;
+            void* const dst_stack          = async_rank ? target.stack_in[slot] : target.stack;
             RankBinding bind(device, to);
-            CUDA_CHECK(cudaStreamWaitEvent(target.stream, source.done, 0));
-            const std::size_t bytes =
-                std::size_t(config.hc_count) * config.hidden_size * std::size_t(tokens) * 4;
-            CUDA_CHECK(cudaMemcpyPeerAsync(target.stack, device.rank(to).device, source.stack,
-                                           device.rank(from).device, bytes, target.stream));
-            CUDA_CHECK(cudaEventRecord(target.copied, target.stream));
+            CUDA_CHECK(cudaStreamWaitEvent(copy_stream, source.done, 0));
+            if (async_rank) {
+                CUDA_CHECK(cudaStreamWaitEvent(copy_stream, target.stack_consumed[slot], 0));
+            }
+            CUDA_CHECK(cudaMemcpyPeerAsync(dst_stack, device.rank(to).device, source.stack,
+                                           device.rank(from).device, bytes, copy_stream));
+            CUDA_CHECK(cudaEventRecord(copy_event, copy_stream));
+            if (async_rank && wait_target_stream) {
+                CUDA_CHECK(cudaStreamWaitEvent(target.stream, copy_event, 0));
+            }
         }
         RankBinding bind(device, from);
-        CUDA_CHECK(cudaStreamWaitEvent(source.stream, target.copied, 0));
+        for (std::size_t r = 0; r < n; ++r) {
+            const std::size_t to  = target_base + r;
+            const RankState& tgt  = ranks[to];
+            const bool async_rank = pipelined && is_pipelined_rank(to);
+            CUDA_CHECK(cudaStreamWaitEvent(source.stream,
+                                           async_rank ? tgt.copied_ring[slot] : tgt.copied, 0));
+        }
     }
 
     // A pass's Vision work: the runs of consecutive embedding columns its tokens take (each run's
@@ -4456,7 +4984,7 @@ struct Executor::Impl {
     // Stages a pass's inputs. With `read_rows` it also starts reading the tokens' n-gram rows into
     // the rows' staging (stage_rows uploads them); without, the rows' ids stay in row_ids.
     void stage_inputs(std::span<const Part> parts, std::span<const std::int32_t> tokens,
-                      bool read_rows = true) {
+                      bool read_rows = true, bool pipelined = false, std::size_t slot = 0) {
         const auto t            = static_cast<std::int32_t>(tokens.size());
         const std::size_t c     = options.prefill_chunk;
         // Host side first: positions (sequence indices and RoPE positions), the n-gram rows of the
@@ -4539,66 +5067,93 @@ struct Executor::Impl {
         }
         for (auto& rank : ranks) {
             RankBinding bind(device, rank.rank);
+            const bool async_rank      = pipelined && is_pipelined_rank(rank.rank);
+            const std::size_t s        = async_rank ? slot : 0;
+            const cudaStream_t stream  = async_rank ? rank.cross_stream : rank.stream;
             // The staging buffer is rewritten only once the previous upload has left it.
-            CUDA_CHECK(ninfer::wait_for_event(rank.staged));
-            auto* base = static_cast<std::byte*>(rank.staging->data());
+            if (async_rank) {
+                if (s == 0) { CUDA_CHECK(ninfer::wait_for_event(rank.staged)); }
+                CUDA_CHECK(ninfer::wait_for_event(rank.staged_ring[s]));
+                CUDA_CHECK(cudaStreamWaitEvent(stream, rank.stack_consumed[s], 0));
+            } else {
+                CUDA_CHECK(ninfer::wait_for_event(rank.staged));
+            }
+            auto* base = static_cast<std::byte*>(staging_of(rank, s).data());
             const auto upload = [&](void* target, std::size_t at,
                                     const std::vector<std::int32_t>& values) {
                 std::memcpy(base + at, values.data(), values.size() * 4);
                 CUDA_CHECK(cudaMemcpyAsync(target, base + at, values.size() * 4,
-                                           cudaMemcpyHostToDevice, rank.stream));
+                                           cudaMemcpyHostToDevice, stream));
             };
             std::memcpy(base, tokens.data(), tokens.size() * 4);
-            CUDA_CHECK(cudaMemcpyAsync(rank.ids, base, tokens.size() * 4, cudaMemcpyHostToDevice,
-                                       rank.stream));
-            upload(rank.positions, 4 * c, positions);
-            upload(rank.rope, 8 * c, rope);
+            CUDA_CHECK(cudaMemcpyAsync(rank.ids_ring[s], base, tokens.size() * 4,
+                                       cudaMemcpyHostToDevice, stream));
+            upload(rank.positions_ring[s], 4 * c, positions);
+            upload(rank.rope_ring[s], 8 * c, rope);
             if (!scatter.empty() && (rank.rank == 0 || tensor())) {
-                upload(rank.scatter, 12 * c, scatter);
+                upload(rank.scatter_ring[s], 12 * c, scatter);
             }
-            if (mrope) { upload(rank.mrope, 16 * c, mrope_positions); }
-            if (rank.lanes != nullptr) { upload(rank.lanes, 28 * c, lanes); }
+            if (mrope) { upload(rank.mrope_ring[s], 16 * c, mrope_positions); }
+            if (rank.lanes_ring[s] != nullptr) { upload(rank.lanes_ring[s], 28 * c, lanes); }
             if (table && read_rows && rank.rank == rows_rank) {
                 // The rows are read while the layers before the PLE layer run; stage_rows()
                 // uploads them and marks the staging buffer free.
-                table->submit(row_ids, staged_rows(rank, row_ids.size() * row_b));
+                table->submit(row_ids, staged_rows(rank, s, row_ids.size() * row_b));
                 rows_waited = false;
             }
-            if (!ple_on(rank.rank) || !read_rows) {
-                CUDA_CHECK(cudaEventRecord(rank.staged, rank.stream));
+            if (!stage_has_ple(stage_of_rank(rank.rank)) || !read_rows) {
+                CUDA_CHECK(cudaEventRecord(async_rank ? rank.staged_ring[s] : rank.staged, stream));
             }
         }
     }
 
     // The n-gram rows' place in a rank's staging buffer.
-    std::span<std::uint8_t> staged_rows(RankState& rank, std::size_t bytes) const {
-        auto* base = static_cast<std::byte*>(rank.staging->data());
+    std::span<std::uint8_t> staged_rows(RankState& rank, std::size_t slot, std::size_t bytes) const {
+        auto* base = static_cast<std::byte*>(staging_of(rank, slot).data());
         return {reinterpret_cast<std::uint8_t*>(
                     base + round_up(kStagedWords * 4 * std::uint64_t(options.prefill_chunk))),
                 bytes};
     }
 
+    std::span<std::uint8_t> staged_rows(RankState& rank, std::size_t bytes) const {
+        return staged_rows(rank, 0, bytes);
+    }
+
     // Before a segment that starts with its rank's first PLE layer: the rows stage_inputs() started
     // reading, uploaded to the rank once read. The pass's first upload waits for the read between
     // a pair of stall events.
-    void stage_rows(RankState& rank) {
+    void stage_rows(RankState& rank, bool pipelined = false, std::size_t slot = 0,
+                    bool wait_target_stream = true) {
         const std::size_t bytes = row_ids.size() * options.ngram->layout.row_bytes;
+        const bool reader_async = pipelined && is_pipelined_rank(rows_rank);
+        const std::size_t rslot = reader_async ? slot : 0;
         RankState& reader       = ranks[rows_rank];
-        await_rows(reader);
-        std::span<std::uint8_t> rows = staged_rows(reader, bytes);
-        if (&rank != &reader) {
-            const auto own = staged_rows(rank, bytes);
+        await_rows(reader, reader_async ? reader.cross_stream : reader.stream);
+        std::span<std::uint8_t> rows = staged_rows(reader, rslot, bytes);
+        const bool async_rank        = pipelined && is_pipelined_rank(rank.rank);
+        const std::size_t s          = async_rank ? slot : 0;
+        if (&rank != &reader || s != rslot) {
+            const auto own = staged_rows(rank, s, bytes);
             std::memcpy(own.data(), rows.data(), bytes);
             rows = own;
         }
-        CUDA_CHECK(
-            cudaMemcpyAsync(rank.rows, rows.data(), bytes, cudaMemcpyHostToDevice, rank.stream));
-        CUDA_CHECK(cudaEventRecord(rank.staged, rank.stream));
+        const cudaStream_t stream = async_rank ? rank.cross_stream : rank.stream;
+        CUDA_CHECK(cudaMemcpyAsync(rank.rows_ring[s], rows.data(), bytes, cudaMemcpyHostToDevice,
+                                   stream));
+        if (async_rank) {
+            CUDA_CHECK(cudaEventRecord(rank.staged_ring[s], stream));
+            CUDA_CHECK(cudaEventRecord(rank.rows_ready[s], stream));
+            if (wait_target_stream) {
+                CUDA_CHECK(cudaStreamWaitEvent(rank.stream, rank.rows_ready[s], 0));
+            }
+        } else {
+            CUDA_CHECK(cudaEventRecord(rank.staged, stream));
+        }
     }
 
     // Waits for the rows being read, unless already waited for, between a pair of stall events on
     // the reading rank's stream.
-    void await_rows(RankState& reader) {
+    void await_rows(RankState& reader, cudaStream_t wait_stream = nullptr) {
         if (rows_waited) { return; }
         StallEvents& events = stall_events[stall_next];
         stall_next          = (stall_next + 1) % stall_events.size();
@@ -4607,10 +5162,11 @@ struct Executor::Impl {
             CUDA_CHECK(cudaEventCreate(&events.ready));
         }
         measure_stall(events, true);
-        CUDA_CHECK(cudaEventRecord(events.wanted, reader.stream));
+        const cudaStream_t stream = wait_stream != nullptr ? wait_stream : reader.stream;
+        CUDA_CHECK(cudaEventRecord(events.wanted, stream));
         table->wait();
         rows_waited = true;
-        CUDA_CHECK(cudaEventRecord(events.ready, reader.stream));
+        CUDA_CHECK(cudaEventRecord(events.ready, stream));
         events.pending = true;
     }
 
@@ -5105,8 +5661,9 @@ struct Executor::Impl {
     [[nodiscard]] bool recurrences_together(const LayerPlan& plan, std::size_t index,
                                             RankState& rank, std::span<const Part> parts,
                                             const StateOf& state_of) const {
+        const auto& slots = stage_pass_slots[stage_of_rank(rank.rank)];
         if (!plan.gdn || verifying || branch_capture != nullptr ||
-            parts.size() < 2 || parts.size() > 64 || pass_slots.size() < parts.size()) {
+            parts.size() < 2 || parts.size() > 64 || slots.size() < parts.size()) {
             return false;
         }
         const Tensor pool = rank.gdn->layer_view(gdn_local[index]).recurrent;
@@ -5145,7 +5702,8 @@ struct Executor::Impl {
     // The pass's slot of each column on the device, staged once a pass.
     void stage_part_slots(RankState& rank) {
         if (rank.part_slots_staged) { return; }
-        CUDA_CHECK(cudaMemcpyAsync(rank.part_slots.p, pass_slots.data(), pass_slots.size() * 4,
+        const auto& slots = stage_pass_slots[stage_of_rank(rank.rank)];
+        CUDA_CHECK(cudaMemcpyAsync(rank.part_slots.p, slots.data(), slots.size() * 4,
                                    cudaMemcpyHostToDevice, rank.stream));
         rank.part_slots_staged = true;
     }
@@ -5256,7 +5814,7 @@ struct Executor::Impl {
                            .rope      = rank.rope + part.column,
                            .index     = indexer_records(index, rank, part.column),
                            .tail      = state.tail.p,
-                           .first     = part.sequence->position + part.offset};
+                           .first     = part_position(part) + part.offset};
         if (verifying) {
             static const bool debug_mesh = std::getenv("NINFER_DEBUG_TP_MESH") != nullptr;
             if (debug_mesh) {
@@ -5524,7 +6082,7 @@ struct Executor::Impl {
                 } else if (rank.kv_staged == &state && rank.kv_staged_end >= in.first) {
                     const PagedKVLayerView staged =
                         kv_view([&](std::size_t i) { return rank.kv_staging[i].p; },
-                                kPagedKVPageSize, paged_count, rank.block_table.p, paged_count);
+                                kPagedKVPageSize, paged_count, rank.block_table.p, paged_count, nk);
                     ops::kv_cache_append(ko, v3, positions, staged, s);
                     rank.kv_staged_end = in.first + std::uint32_t(n);
                 }
@@ -5539,11 +6097,11 @@ struct Executor::Impl {
             if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
             read = kv_view([&](std::size_t i) { return state.pool[i].p; }, ops::kKvStreamPageTokens,
                            static_cast<std::int32_t>(stream_slots), state.map.table,
-                           state.map.blocks);
+                           state.map.blocks, nk);
         } else if (streamed) {
             stage(state, rank, in.first);
             read = kv_view([&](std::size_t i) { return rank.kv_staging[i].p; }, kPagedKVPageSize,
-                           paged_count, rank.block_table.p, paged_count);
+                           paged_count, rank.block_table.p, paged_count, nk);
             ops::kv_cache_append(ko, v3, positions, read, s);
             rank.kv_staged_end = in.first + std::uint32_t(n);
         }
@@ -5566,6 +6124,9 @@ struct Executor::Impl {
                                           1.0F / std::sqrt(float(d)), ws, attention, s);
         }
         if (streamed && !pooled_read) {
+            if (rank.kv_stage_free != nullptr) {
+                CUDA_CHECK(cudaEventRecord(rank.kv_stage_free, s));
+            }
             ops::kv_stream_evict(state.map, block(in.first),
                                  block(in.first + std::uint32_t(n) - 1) + 1, s);
         }
@@ -6232,6 +6793,21 @@ struct Executor::Impl {
             ahead_forked[lane] = true;
             return true;
         };
+        const auto prefetch_next_qsa_single = [&](std::size_t from) {
+            if (stream_slots == 0 || !prompt_pass || parts.size() != 1 ||
+                t <= static_cast<std::int32_t>(stream_width) ||
+                part_position(parts.front()) == 0) {
+                return;
+            }
+            for (std::size_t j = from; j < segment.end; ++j) {
+                if (!layers[j].qsa) { continue; }
+                if (kv_only_pass && j + 1 == layers.size()) { break; }
+                prefetch_qsa_stage(parts.front().sequence->layers[j], rank,
+                                   part_position(parts.front()));
+                break;
+            }
+        };
+        prefetch_next_qsa_single(segment.begin);
         for (std::size_t i = segment.begin; i < segment.end; ++i) {
             const LayerPlan& plan = layers[i];
             const bool kv_only    = kv_only_pass && i + 1 == layers.size();
@@ -6273,6 +6849,7 @@ struct Executor::Impl {
                 plan, i, rank, parts, t, state_slot(i, rank.rank),
                 [&](const Part& part) -> LayerState& { return part.sequence->layers[i]; }, nullptr,
                 kv_only);
+            if (plan.qsa && !kv_only) { prefetch_next_qsa_single(i + 1); }
             if (kv_only) { break; }
             {
                 auto scope = rank.workspace->scope();
@@ -6588,6 +7165,10 @@ struct Executor::Impl {
         const std::size_t base           = group_begin(segment.rank);
         const std::size_t bytes          = std::size_t(h) * std::size_t(t) * 4;
         const std::size_t first_branch   = branch_capture != nullptr ? 1 : 0;
+        std::size_t exchange_next        = 0;
+        const bool seg_prompt            = stage_prompt_pass[segment.rank];
+        const bool seg_kv_only           = stage_kv_only[segment.rank];
+        const bool seg_prompt_weights    = seg_prompt || branch_origin != nullptr;
         TensorParallelExchange& exchange = exchange_for(segment.rank);
         static const bool debug_mesh = std::getenv("NINFER_DEBUG_TP_MESH") != nullptr;
         if (debug_mesh) {
@@ -6613,7 +7194,7 @@ struct Executor::Impl {
         }
         // One exchange: ranks [0, contributors) write their partials, every rank stores the sum.
         const TensorParallelPartials partials =
-            prompt_pass ? options.tensor_parallel_prompt_partials : TensorParallelPartials::Fp32;
+            seg_prompt ? options.tensor_parallel_prompt_partials : TensorParallelPartials::Fp32;
         const auto exchange_step = [&](std::size_t contributors, TensorParallelSum sum,
                                        const auto& partial) {
             const std::size_t slot = exchange_next;
@@ -6663,6 +7244,25 @@ struct Executor::Impl {
                 });
             }
         }
+        const auto prefetch_next_qsa_tp = [&](std::size_t from) {
+            if (stream_slots == 0 || !seg_prompt || parts.size() != 1 ||
+                t <= static_cast<std::int32_t>(stream_width) ||
+                part_position(parts.front()) == 0) {
+                return;
+            }
+            for (std::size_t j = from; j < segment.end; ++j) {
+                if (!layers[j].qsa) { continue; }
+                if (seg_kv_only && j + 1 == layers.size()) { break; }
+                for (std::size_t r = 0; r < model.attention_ranks(); ++r) {
+                    on(r, [&](RankState& rank) {
+                        prefetch_qsa_stage(state_of(*parts.front().sequence, base + r, j), rank,
+                                           part_position(parts.front()));
+                    });
+                }
+                break;
+            }
+        };
+        prefetch_next_qsa_tp(segment.begin);
         // A layer's MoE output is written into the stack by the next layer's read, unless the PLE
         // comes between.
         bool pending = false;
@@ -6702,10 +7302,10 @@ struct Executor::Impl {
                     auto scope = rank.workspace->scope();
                     if (write_read) {
                         ops::hyper_connection_write_read(
-                            stack, moe_out, inject, plan.attn_hc.weights(prompt_weights()),
+                            stack, moe_out, inject, plan.attn_hc.weights(seg_prompt_weights),
                             config.rms_norm_eps, *rank.workspace, mixed, &inject, rank.stream);
                     } else {
-                        ops::hyper_connection_read(stack, plan.attn_hc.weights(prompt_weights()),
+                        ops::hyper_connection_read(stack, plan.attn_hc.weights(seg_prompt_weights),
                                                    config.rms_norm_eps, *rank.workspace, mixed,
                                                    &inject, rank.stream);
                     }
@@ -6714,7 +7314,7 @@ struct Executor::Impl {
             // Every rank runs its key heads of a Gated DeltaNet layer; the ranks holding KV heads
             // of a sparse-attention layer run those.
             const std::size_t mixers = layers[i].gdn ? n : model.attention_ranks();
-            if (kv_only_pass && i + 1 == layers.size()) {
+            if (seg_kv_only && i + 1 == layers.size()) {
                 // A K/V-only last layer: the ranks holding its KV heads append the pass's keys,
                 // values and indexer keys, and no exchange follows.
                 for (std::size_t r = 0; r < mixers; ++r) {
@@ -6739,6 +7339,7 @@ struct Executor::Impl {
                                         },
                                         partial);
                           });
+            if (layers[i].qsa) { prefetch_next_qsa_tp(i + 1); }
             for (std::size_t r = 0; r < n; ++r) {
                 on(r, [&](RankState& rank) {
                     Tensor stack  = stack_of(rank);
@@ -6747,7 +7348,7 @@ struct Executor::Impl {
                     auto scope    = rank.workspace->scope();
                     ops::hyper_connection_write_read(
                         stack, Tensor(rank.y, DType::BF16, {h, t}), inject,
-                        plan_of(r, i).mlp_hc.weights(prompt_weights()), config.rms_norm_eps,
+                        plan_of(r, i).mlp_hc.weights(seg_prompt_weights), config.rms_norm_eps,
                         *rank.workspace, mixed, &inject, rank.stream);
                 });
             }
@@ -6794,7 +7395,7 @@ struct Executor::Impl {
                                             rank.stream);
             });
         }
-        if (segment.head && prompt_pass && logit_rows > std::uint32_t(head_columns)) {
+        if (segment.head && seg_prompt && logit_rows > std::uint32_t(head_columns)) {
             on(model.head_rank() - base,
            [&](RankState& rank) { run_whole_head(parts, rank, t, logit_rows); });
         } else if (segment.head && logit_rows > 0) {
@@ -6805,6 +7406,9 @@ struct Executor::Impl {
             on(0, [&](RankState& rank) {
                 CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[base + r].join, 0));
             });
+        }
+        if (exchange_next != 0) {
+            throw std::logic_error("qwen4_exp: a tensor-parallel segment left an exchange unpaired");
         }
     }
 
@@ -6842,6 +7446,10 @@ struct Executor::Impl {
         const auto hc                    = static_cast<std::int32_t>(config.hc_count);
         const std::size_t n              = this->parts();
         const std::size_t base           = group_begin(segment.rank);
+        std::size_t exchange_next        = 0;
+        const bool seg_prompt            = stage_prompt_pass[segment.rank];
+        const bool seg_kv_only           = stage_kv_only[segment.rank];
+        const bool seg_prompt_weights    = seg_prompt || branch_origin != nullptr;
         TensorParallelExchange& exchange = exchange_for(segment.rank);
         const auto on = [&](std::size_t r, const auto& f) {
             RankBinding bind(device, base + r);
@@ -6897,7 +7505,7 @@ struct Executor::Impl {
         // hands the piece to its side stream, which publishes, reduces and completes it into the
         // piece's columns of `out(rank, run)`, the output plane.
         const TensorParallelPartials partials =
-            prompt_pass ? options.tensor_parallel_prompt_partials : TensorParallelPartials::Fp32;
+            seg_prompt ? options.tensor_parallel_prompt_partials : TensorParallelPartials::Fp32;
         const auto piece_step = [&](std::size_t contributors, TensorParallelSum sum,
                                     const auto& out, const auto& compute) {
             const std::size_t slot = exchange_next;
@@ -6959,7 +7567,7 @@ struct Executor::Impl {
             // Every rank runs its key heads of a Gated DeltaNet layer; the ranks holding KV heads
             // of a sparse-attention layer run those.
             const std::size_t mixers = layers[i].gdn ? n : model.attention_ranks();
-            if (kv_only_pass && i + 1 == layers.size()) {
+            if (seg_kv_only && i + 1 == layers.size()) {
                 // A K/V-only last layer: piece by piece, once its experts' exchange is back, the
                 // ranks holding the layer's KV heads read the piece's MoE input and append its
                 // keys, values and indexer keys; no exchange follows.
@@ -6987,11 +7595,12 @@ struct Executor::Impl {
                                 if (write_read) {
                                     ops::hyper_connection_write_read(
                                         stack, moe_out_of(rank, run), inject,
-                                        plan.attn_hc.weights(prompt_weights()), config.rms_norm_eps,
-                                        *rank.workspace, mixed, &inject, rank.stream);
+                                        plan.attn_hc.weights(seg_prompt_weights),
+                                        config.rms_norm_eps, *rank.workspace, mixed, &inject,
+                                        rank.stream);
                                 } else {
                                     ops::hyper_connection_read(
-                                        stack, plan.attn_hc.weights(prompt_weights()),
+                                        stack, plan.attn_hc.weights(seg_prompt_weights),
                                         config.rms_norm_eps, *rank.workspace, mixed, &inject,
                                         rank.stream);
                                 }
@@ -7038,13 +7647,13 @@ struct Executor::Impl {
                     {
                         auto scope = rank.workspace->scope();
                         if (write_read) {
-                            ops::hyper_connection_write_read(stack, moe_out_of(rank, run), inject,
-                                                             plan.attn_hc.weights(prompt_weights()),
-                                                             config.rms_norm_eps, *rank.workspace,
-                                                             mixed, &inject, rank.stream);
+                            ops::hyper_connection_write_read(
+                                stack, moe_out_of(rank, run), inject,
+                                plan.attn_hc.weights(seg_prompt_weights), config.rms_norm_eps,
+                                *rank.workspace, mixed, &inject, rank.stream);
                         } else {
                             ops::hyper_connection_read(
-                                stack, plan.attn_hc.weights(prompt_weights()), config.rms_norm_eps,
+                                stack, plan.attn_hc.weights(seg_prompt_weights), config.rms_norm_eps,
                                 *rank.workspace, mixed, &inject, rank.stream);
                         }
                     }
@@ -7066,7 +7675,7 @@ struct Executor::Impl {
                                auto scope = rank.workspace->scope();
                                ops::hyper_connection_write_read(
                                    stack, mixer_out_of(rank, run), inject,
-                                   plan_of(r, i).mlp_hc.weights(prompt_weights()),
+                                   plan_of(r, i).mlp_hc.weights(seg_prompt_weights),
                                    config.rms_norm_eps, *rank.workspace, mixed, &inject,
                                    rank.stream);
                            }
@@ -7123,7 +7732,7 @@ struct Executor::Impl {
             }
         }
         const std::span<const Part> chunk(&whole, 1);
-        if (segment.head && prompt_pass && logit_rows > std::uint32_t(head_columns)) {
+        if (segment.head && seg_prompt && logit_rows > std::uint32_t(head_columns)) {
             on(model.head_rank() - base,
            [&](RankState& rank) { run_whole_head(chunk, rank, t, logit_rows); });
         } else if (segment.head && logit_rows > 0) {
@@ -7134,6 +7743,9 @@ struct Executor::Impl {
             on(0, [&](RankState& rank) {
                 CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[base + r].join, 0));
             });
+        }
+        if (exchange_next != 0) {
+            throw std::logic_error("qwen4_exp: a tensor-parallel segment left an exchange unpaired");
         }
     }
 
@@ -7252,34 +7864,54 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp forward: the sequence exceeds max_context");
             }
         }
-        pass_slots.assign(tokens.size(), 0);
+        std::vector<std::int32_t> slots_vec(tokens.size(), 0);
         for (const Part& part : parts) {
-            std::fill_n(pass_slots.begin() + part.column, part.count,
+            std::fill_n(slots_vec.begin() + part.column, part.count,
                         static_cast<std::int32_t>(part.sequence->slot));
         }
-        for (RankState& rank : ranks) { rank.part_slots_staged = false; }
         settle_routes();
         // A copy queued for an earlier pass may predate the cache's last swaps.
         forget_prefetches();
         place_pools(t > kVectorTokens && !served_by_misses(t));
         if (hybrid) { hybrid->begin(cancelled, !warming); }
-        stage_inputs(parts, tokens);
-        // Disk-resident experts need the host between a layer's routing and its experts, so their
-        // passes stay eager, and so does a batch of several sequences. A verification of one
-        // sequence replays its graphs while its experts take the vector products. Native host
-        // experts coordinate with their supervisor through captured handshakes.
         SequenceState& first = *parts.front().sequence;
-        // Staged misses keep disk experts' decode and verification free of host synchronization.
         const bool host_free = !stream || misses;
-        // A K/V-only pass runs eagerly: the decode graphs end in the head.
         const bool decode_graph = options.cuda_graphs && t == 1 && host_free && !verifying &&
                                   branch_origin == nullptr && !kv_only_pass &&
                                   !(config.hc_prefill_inject && prompt_pass);
         const bool verify_graph = options.cuda_graphs && verifying && parts.size() == 1 &&
                                   host_free && t <= kVectorTokens && branch_origin == nullptr;
+        const bool has_mrope = std::any_of(parts.begin(), parts.end(), [](const Part& part) {
+            const std::size_t prompt = part.sequence->media_rope.size() / 3;
+            return prompt != 0 && part.sequence->position < prompt;
+        });
+        const bool pipelined = model.stages().stages() >= 2 && t > kVectorTokens && !verifying &&
+                               branch_origin == nullptr && !decode_graph && !verify_graph &&
+                               !hybrid;
+        const bool async_stage1 =
+            pipelined && model.stages().stages() == 2 && !has_mrope && !misses && !cache &&
+            stage1_thread.joinable();
+        if (!async_stage1) { flush_pipe_to_slot0(); }
+        const std::size_t slot = pipelined ? pipe_slot : 0;
+        if (async_stage1) { wait_stage1_slot_free(slot); }
+        stage_pass_slots[0]  = slots_vec;
+        stage_prompt_pass[0] = prompt_pass;
+        stage_kv_only[0]     = kv_only_pass;
+        if (!async_stage1) {
+            stage_pass_slots[1]  = slots_vec;
+            stage_prompt_pass[1] = prompt_pass;
+            stage_kv_only[1]     = kv_only_pass;
+        }
+        for (RankState& rank : ranks) {
+            if (async_stage1 && is_pipelined_rank(rank.rank)) { continue; }
+            rank.part_slots_staged = false;
+        }
+        if (pipelined) {
+            pipe_slot ^= 1U;
+            pipe_dirty = true;
+        }
+        stage_inputs(parts, tokens, true, pipelined, slot);
         if (misses) { misses->keep_alive(); }
-        // Every segment of a tensor-parallel pass makes an even number of exchanges, so each one,
-        // captured or not, starts in slot 0.
         exchange_next     = 0;
         PassGraphs* shape = decode_graph   ? &decode_graphs
                             : verify_graph ? &verify_graphs.at(std::size_t(t))
@@ -7287,35 +7919,70 @@ struct Executor::Impl {
         const bool replay = shape != nullptr && bind_segments(*shape, first, t);
         for (std::size_t i = 0; i < segments.size(); ++i) {
             const Segment& segment = segments[i];
-            if (i > 0 && segments[i - 1].rank != segment.rank) {
-                if (tensor()) {
-                    const std::size_t source = group_begin(segments[i - 1].rank);
-                    for (std::size_t r = 0; r < model.tensor_group_size(); ++r) {
-                        cross(source, group_begin(segment.rank) + r, t);
+            if (async_stage1 && segment.rank == 1) {
+                cross_group(segments[i - 1].rank, segment.rank, t, true, slot, false);
+                Stage1Job job;
+                job.slot            = slot;
+                job.part_slots      = std::move(slots_vec);
+                job.t               = t;
+                job.logit_rows      = logit_rows;
+                job.job_prompt_pass = prompt_pass;
+                job.job_kv_only     = kv_only_pass;
+                job.parts.assign(parts.begin(), parts.end());
+                for (Part& part : job.parts) { part.base_position = part.sequence->position; }
+                const std::size_t stage_begin = tensor() ? group_begin(1) : 1;
+                const std::size_t stage_ranks = tensor() ? model.tensor_group_size() : 1;
+                for (std::size_t j = i; j < segments.size(); ++j) {
+                    if (segments[j].rank != 1) {
+                        throw std::logic_error("qwen4_exp: unexpected non-stage1 trailing segment");
                     }
-                } else {
-                    cross(segments[i - 1].rank, segment.rank, t);
+                    if (segments[j].rows && table) {
+                        job.has_rows = true;
+                        for (std::size_t d = 0; d < stage_ranks; ++d) {
+                            RankBinding rows(device, stage_begin + d);
+                            stage_rows(ranks[stage_begin + d], true, slot, false);
+                        }
+                    }
+                    job.seg_indices.push_back(j);
+                }
+                submit_stage1(std::move(job));
+                break;
+            }
+            if (i > 0 && segments[i - 1].rank != segment.rank) {
+                cross_group(segments[i - 1].rank, segment.rank, t, pipelined, slot);
+            }
+            const std::size_t stage_begin = tensor() ? group_begin(segment.rank) : segment.rank;
+            const std::size_t stage_ranks = tensor() ? model.tensor_group_size() : 1;
+            const bool seg_pipelined      = is_pipelined_stage(segment.rank);
+            if (segment.rows && table) {
+                for (std::size_t d = 0; d < stage_ranks; ++d) {
+                    RankBinding rows(device, stage_begin + d);
+                    stage_rows(ranks[stage_begin + d], pipelined, slot);
                 }
             }
-            RankBinding bind(device, tensor() ? group_begin(segment.rank) : segment.rank);
-            // Under tensor parallelism every rank runs the PLE layer and takes its rows.
-            for (std::size_t r = 0; segment.rows && table && r < ranks.size(); ++r) {
-                if (r != segment.rank && !tensor()) { continue; }
-                RankBinding rows(device, r);
-                stage_rows(ranks[r]);
+            if (seg_pipelined) {
+                for (std::size_t d = 0; d < stage_ranks; ++d) {
+                    bind_pipe_slot(ranks[stage_begin + d], slot);
+                }
             }
+            RankBinding bind(device, stage_begin);
             if (replay) {
-                if (tensor()) { fence_uploads(group_begin(segment.rank)); }
-                shape->graphs[i].launch(
-                    ranks[tensor() ? group_begin(segment.rank) : segment.rank].stream);
+                if (tensor()) { fence_uploads(stage_begin); }
+                shape->graphs[i].launch(ranks[stage_begin].stream);
             } else {
                 run_segment(parts, segment, t, logit_rows);
             }
+            if (seg_pipelined &&
+                (i + 1 == segments.size() || segments[i + 1].rank != segment.rank)) {
+                for (std::size_t d = 0; d < stage_ranks; ++d) {
+                    RankBinding rbind(device, stage_begin + d);
+                    CUDA_CHECK(cudaEventRecord(ranks[stage_begin + d].stack_consumed[slot],
+                                               ranks[stage_begin + d].stream));
+                    bind_pipe_slot(ranks[stage_begin + d], 0);
+                }
+            }
         }
         if (hybrid) { hybrid->finish(); }
-        if (exchange_next != 0) {
-            throw std::logic_error("qwen4_exp: a tensor-parallel segment left an exchange unpaired");
-        }
         // A verification commits its positions later (commit()).
         if (!verifying) {
             for (const Part& part : parts) {
@@ -7396,10 +8063,21 @@ struct Executor::Impl {
     }
 
     void synchronize_ranks() {
+        drain_stage1();
         for (auto& rank : ranks) {
             RankBinding bind(device, rank.rank);
+            if (rank.cross_stream != nullptr) {
+                CUDA_CHECK(ninfer::wait_for_stream(rank.cross_stream));
+            }
             CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+            if (rank.kv_copy_stream != nullptr) {
+                CUDA_CHECK(ninfer::wait_for_stream(rank.kv_copy_stream));
+                rank.kv_copy_pending = false;
+            }
+            bind_pipe_slot(rank, 0);
         }
+        pipe_slot  = 0;
+        pipe_dirty = false;
     }
 
     // The tokens a prompt span takes, 0 without spans. Spans need one device and GGUF or latent
@@ -7708,6 +8386,7 @@ struct Executor::Impl {
     void forward_span(std::uint32_t s, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, std::span<const std::int32_t> next,
                       PromptCut cut, std::uint32_t state_at = 0) {
+        flush_pipe_to_slot0();
         const std::size_t c = options.prefill_chunk;
         if (span_tokens == 0 || tokens.size() > span_tokens) {
             throw std::invalid_argument("qwen4_exp forward: tokens exceed the prompt span");
@@ -10006,6 +10685,7 @@ struct Executor::Impl {
     }
 
     void snapshot(std::uint32_t s, SequenceSnapshot& out) {
+        flush_pipe_to_slot0();
         SequenceState& sequence = sequences.at(s);
         size_snapshot(sequence, out);
         copy_state(sequence, out, true);
@@ -10049,6 +10729,7 @@ struct Executor::Impl {
     }
 
     void restore(std::uint32_t s, const SequenceSnapshot& from) {
+        flush_pipe_to_slot0();
         if (from.layers.size() != state_count()) {
             throw std::invalid_argument("qwen4_exp restore: the snapshot holds no state");
         }
@@ -10269,6 +10950,7 @@ struct Executor::Impl {
 
     void load_image(std::uint32_t s, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes) {
+        flush_pipe_to_slot0();
         SequenceState& sequence = sequences.at(s);
         if (image.position > options.max_context) {
             throw std::invalid_argument("qwen4_exp image: the image does not fit the sequence");
@@ -10560,8 +11242,30 @@ ExpertCacheStats Executor::expert_cache_stats() const noexcept {
     return out;
 }
 
-cudaStream_t Executor::head_stream() const noexcept {
+cudaStream_t Executor::head_stream() const {
+    const_cast<Impl*>(impl_.get())->drain_stage1();
     return impl_->ranks[impl_->model.head_rank()].stream;
+}
+
+void Executor::record_head_event(cudaEvent_t event, std::shared_ptr<std::atomic<bool>> recorded) {
+    impl_->record_head_event(event, std::move(recorded));
+}
+
+bool Executor::supports_pipelined_decode() const noexcept {
+    return impl_->supports_pipelined_decode();
+}
+
+void Executor::decode_stage0(std::size_t pipe_slot, std::span<const std::uint32_t> sequences,
+                             std::span<const std::int32_t> tokens) {
+    impl_->decode_stage0(pipe_slot, sequences, tokens);
+}
+
+void Executor::decode_stage1(std::size_t pipe_slot) {
+    impl_->decode_stage1(pipe_slot);
+}
+
+void Executor::cancel_staged_decode(std::size_t pipe_slot) {
+    impl_->cancel_staged_decode(pipe_slot);
 }
 
 std::string Executor::expert_execution_profile() const {
@@ -10602,6 +11306,7 @@ void Executor::raise_service_failure() {
 }
 
 void Executor::abort(std::uint32_t sequence) {
+    impl_->drain_stage1();
     if (impl_->table) { impl_->table->wait(); }
     impl_->rows_waited = true;
     impl_->device.synchronize();

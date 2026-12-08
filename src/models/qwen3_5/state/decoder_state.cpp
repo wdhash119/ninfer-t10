@@ -154,6 +154,19 @@ DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderState
 
 DecoderStateLayout plan_decoder_state(std::span<LayoutBuilder* const> builders,
                                       const DecoderStateSpec& spec) {
+    return plan_decoder_state_with_auxiliary_capacity(builders, spec, spec.capacity);
+}
+
+DecoderStateLayout plan_decoder_state_with_auxiliary_capacity(
+    std::span<LayoutBuilder* const> builders, const DecoderStateSpec& spec,
+    std::uint32_t auxiliary_capacity) {
+    // With no override this is precisely the original planner's domain; do
+    // not introduce another restriction on existing callers.
+    if (auxiliary_capacity < spec.capacity ||
+        (auxiliary_capacity != spec.capacity &&
+         auxiliary_capacity > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()))) {
+        throw std::invalid_argument("auxiliary KV capacity is outside its native address domain");
+    }
     DecoderStateLayout layout;
     layout.text_kv = plan_cache(builders, spec.text_layer_rank, spec.text_kv_head_shares,
                                 spec.text_kv_position_ranks, spec.full_attention_layers,
@@ -162,11 +175,41 @@ DecoderStateLayout plan_decoder_state(std::span<LayoutBuilder* const> builders,
                                 spec.text_physical_page_groups, spec.invariant_attention);
     if (spec.enable_mtp) {
         layout.mtp_kv = plan_cache(spec.mtp_kv_head_shares.empty() ? builders.first(1) : builders,
-                                   {}, spec.mtp_kv_head_shares, 0, spec.mtp_layers, spec.capacity,
+                                   {}, spec.mtp_kv_head_shares, 0, spec.mtp_layers, auxiliary_capacity,
                                    spec.kv_heads, spec.attention_head_dim, spec.kv_storage,
                                    spec.kv_table_rows, spec.mtp_physical_page_groups, false);
     }
     return layout;
+}
+
+std::uint32_t layerwise_mtp_auxiliary_capacity(std::uint32_t main_capacity) {
+    constexpr auto block = static_cast<std::uint32_t>(kPagedKVPageSize);
+    if (!main_capacity || main_capacity % block ||
+        main_capacity > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) - block) {
+        throw std::invalid_argument("layerwise Main capacity cannot admit one native auxiliary scratch block");
+    }
+    return main_capacity + block;
+}
+
+std::size_t layerwise_mtp_scratch_device_bytes(
+    std::uint32_t main_capacity, std::int32_t kv_heads, std::int32_t head_dim,
+    KvCacheStorage storage, std::int32_t table_rows) {
+    const auto auxiliary_capacity = layerwise_mtp_auxiliary_capacity(main_capacity);
+    if (table_rows <= 0) throw std::invalid_argument("auxiliary scratch requires positive native table rows");
+    const auto groups = std::uint64_t(page_count(main_capacity)) * static_cast<std::uint32_t>(table_rows);
+    const auto extra = static_cast<std::uint32_t>(table_rows);
+    if (groups > std::numeric_limits<std::uint32_t>::max() - extra)
+        throw std::overflow_error("auxiliary scratch physical page count overflows");
+    LayoutBuilder nominal, expanded;
+    LayoutBuilder* nominal_builders[] = {&nominal};
+    LayoutBuilder* expanded_builders[] = {&expanded};
+    (void)plan_cache(nominal_builders, {}, {}, 0, 1, main_capacity, kv_heads, head_dim,
+        storage, table_rows, static_cast<std::uint32_t>(groups), false);
+    (void)plan_cache(expanded_builders, {}, {}, 0, 1, auxiliary_capacity, kv_heads, head_dim,
+        storage, table_rows, static_cast<std::uint32_t>(groups) + extra, false);
+    const auto before = nominal.finish(256), after = expanded.finish(256);
+    if (after < before) throw std::logic_error("auxiliary scratch shrank its native allocation");
+    return after - before;
 }
 
 PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout)

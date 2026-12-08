@@ -785,7 +785,6 @@ struct Qwen4ExpCore::Request {
     // are kept (saved_logits) and the token is sampled once the mask is ready.
     bool constrained = false;
     std::shared_ptr<runtime::GrammarMaskJob> mask;
-    runtime::GrammarMaskCost mask_cost; // whether its masks are cheap enough to speculate
     bool awaiting_sample          = false;
     // A stop string's match began at the first token the next step feeds: the step first keeps
     // the sequence's state (Slot::hold). In a speculative round the sequence keeps the verified
@@ -826,6 +825,18 @@ struct Qwen4ExpCore::Request {
     Clock::time_point prefill_counted_at;
     SpeculativeStats speculative; // MTP rounds, an Engine with drafts only
     runtime::MtpAdaptiveSignal mtp_signal; // how far its drafts survive, with --adaptive-mtp
+    struct PendingProgress {
+        cudaEvent_t event       = nullptr;
+        std::uint32_t processed = 0;
+        std::shared_ptr<std::atomic<bool>> recorded;
+    };
+    std::deque<PendingProgress> pending_progress;
+
+    ~Request() {
+        for (const PendingProgress& entry : pending_progress) {
+            if (entry.event != nullptr) { (void)cudaEventDestroy(entry.event); }
+        }
+    }
 };
 
 struct Qwen4ExpCore::Impl {
@@ -1159,7 +1170,7 @@ struct Qwen4ExpCore::Impl {
     void next_mask(const std::shared_ptr<Request>& request) {
         Request& r = *request;
         if (r.constrained && active(request) &&
-            (r.awaiting_sample || !(drafts > 0 && r.mask_cost.speculates()))) {
+            (r.awaiting_sample || drafts == 0)) {
             schedule_mask(r);
         } else {
             r.mask.reset();
@@ -1173,7 +1184,6 @@ struct Qwen4ExpCore::Impl {
     bool mask_usable(const std::shared_ptr<Request>& request) {
         const auto& job = request->mask;
         if (!job) { return true; }
-        request->mask_cost.observe(job->seconds());
         const std::string problem = runtime::grammar_mask_problem(*job);
         if (problem.empty()) { return true; }
         fail(request, std::make_exception_ptr(RequestError(
@@ -1233,6 +1243,7 @@ struct Qwen4ExpCore::Impl {
     // what the interrupted round left and keep nothing for the context cache, and the Engine
     // serves the queue on. The next round reads what it needs again.
     void recover_from_read_failure(std::exception_ptr error) {
+        cancel_pending_wave();
         std::string what = "a model file read failed";
         try {
             std::rethrow_exception(error);
@@ -1261,6 +1272,7 @@ struct Qwen4ExpCore::Impl {
     // Not a request's own error: the Engine stops serving, and the cause is logged here, where it
     // is the operator's only lead.
     void fail_engine(std::exception_ptr error) {
+        cancel_pending_wave();
         const auto running = std::count_if(
             slots.begin(), slots.end(), [](const Slot& slot) { return slot.request != nullptr; });
         publish_diagnostic(diagnostics, DiagnosticLevel::Error,
@@ -1297,6 +1309,7 @@ struct Qwen4ExpCore::Impl {
                     auto waiting = std::move(pending);
                     pending.clear();
                     lock.unlock();
+                    cancel_pending_wave();
                     const auto unavailable = std::make_exception_ptr(RequestError(
                         RequestErrorKind::Unavailable, "inference engine is stopping"));
                     for (auto& item : waiting) { complete(item, unavailable); }
@@ -1410,6 +1423,7 @@ struct Qwen4ExpCore::Impl {
             return;
         }
         try {
+            finish_pending_wave();
             for (std::uint32_t s = 0; s < slots.size(); ++s) { retire(s); }
             if (!cache_file.empty()) {
                 save_prefix_cache(store, cache_file, cache_identity, cache_save, diagnostics);
@@ -1441,6 +1455,8 @@ struct Qwen4ExpCore::Impl {
     // for the context cache, since the sequence may have stopped anywhere.
     void fail(const std::shared_ptr<Request>& request, std::exception_ptr error) {
         if (!request_error(error)) { std::rethrow_exception(error); }
+        if (pending_wave && in_pending_wave(request.get())) { cancel_pending_wave(); }
+        clear_prompt_progress(*request);
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
@@ -1726,6 +1742,7 @@ struct Qwen4ExpCore::Impl {
     }
 
     void begin(const std::shared_ptr<Request>& request, std::uint32_t s) {
+        finish_pending_wave();
         Request& r          = *request;
         Slot& slot          = slots[s];
         auto& executor      = *instance.executor;
@@ -1865,6 +1882,9 @@ struct Qwen4ExpCore::Impl {
         bool decoding = false;
         for (const Slot& slot : slots) {
             if (!slot.request) { continue; }
+            if (!slot.request->decoding && !slot.request->pending_progress.empty()) {
+                poll_prompt_progress(*slot.request);
+            }
             if (slot.request->decoding) {
                 // A request runs a decode step unless its kept logits still wait for their mask.
                 decoding = decoding || !slot.request->awaiting_sample || mask_ready(*slot.request);
@@ -1882,6 +1902,7 @@ struct Qwen4ExpCore::Impl {
             (!decoding ||
              decode_run >=
                  double(decode_rounds_before(prompt_step(*prefilling, true).tokens)))) {
+            finish_pending_wave();
             decode_run = 0;
             for (const Slot& slot : slots) {
                 if (slot.request && !slot.request->decoding && slot.request != prefilling &&
@@ -1906,7 +1927,13 @@ struct Qwen4ExpCore::Impl {
             }
             return true;
         }
-        if (!decoding) { return false; }
+        if (!decoding) {
+            if (pending_wave) {
+                finish_pending_wave();
+                return true;
+            }
+            return false;
+        }
         decode_run += decode_step();
         return true;
     }
@@ -2205,6 +2232,7 @@ struct Qwen4ExpCore::Impl {
         result.thinking                        = r.output.thinking_stats();
         result.bad_words                       = r.output.bad_words_stats();
         result.thinking.post_thinking_sampling = r.post_thinking;
+        result.computed_prompt_tokens          = r.prefilled - r.reused;
         result.reused_prompt_tokens            = r.reused;
         result.prefix_reuse_path               = r.reuse_path;
         result.branches                        = std::move(r.branch_results);
@@ -2370,8 +2398,27 @@ struct Qwen4ExpCore::Impl {
             slot.anchor_media = slot.media;
         }
         if (r.observation.prompt_progress) {
-            CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
-            observe_prompt(r);
+            if (r.prefilled < prompt_n) {
+                cudaEvent_t event = nullptr;
+                {
+                    RankBinding bind(device, executor.head_rank());
+                    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+                }
+                auto recorded = std::make_shared<std::atomic<bool>>(false);
+                try {
+                    executor.record_head_event(event, recorded);
+                } catch (...) {
+                    RankBinding bind(device, executor.head_rank());
+                    (void)cudaEventDestroy(event);
+                    throw;
+                }
+                r.pending_progress.push_back({event, r.prefilled, std::move(recorded)});
+                poll_prompt_progress(r);
+            } else if (r.branches) {
+                clear_prompt_progress(r);
+                CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
+                observe_prompt(r);
+            }
         }
         if (r.prefilled < prompt_n) { return; }
         if (r.branches) { return; } // the next steps run the branches
@@ -2604,16 +2651,52 @@ struct Qwen4ExpCore::Impl {
     }
 
     // Publishes how much of the prompt is in to a request that observes its progress.
-    void observe_prompt(Request& r) {
+    void observe_prompt(Request& r, std::uint32_t processed) {
         {
             std::lock_guard lock(r.mutex);
             r.stream_progress = PromptProgress{
                 .total_prompt_tokens     = static_cast<std::uint32_t>(r.prompt_tokens.size()),
                 .reused_prompt_tokens    = r.reused,
-                .processed_prompt_tokens = r.prefilled,
+                .processed_prompt_tokens = processed,
                 .elapsed_ns              = elapsed_ns(r.admitted, Clock::now())};
         }
         r.cv.notify_all();
+    }
+
+    void observe_prompt(Request& r) { observe_prompt(r, r.prefilled); }
+
+    void poll_prompt_progress(Request& r) {
+        if (r.pending_progress.empty()) { return; }
+        RankBinding bind(device, instance.executor->head_rank());
+        bool advanced           = false;
+        std::uint32_t processed = 0;
+        while (!r.pending_progress.empty()) {
+            const auto& front = r.pending_progress.front();
+            if (front.recorded && !front.recorded->load(std::memory_order_acquire)) { break; }
+            const cudaError_t status = cudaEventQuery(front.event);
+            if (status == cudaErrorNotReady) { break; }
+            CUDA_CHECK(status);
+            processed = r.pending_progress.front().processed;
+            CUDA_CHECK(cudaEventDestroy(r.pending_progress.front().event));
+            r.pending_progress.pop_front();
+            advanced = true;
+        }
+        if (advanced) { observe_prompt(r, processed); }
+    }
+
+    void clear_prompt_progress(Request& r) {
+        if (r.pending_progress.empty()) { return; }
+        for (const auto& entry : r.pending_progress) {
+            if (entry.recorded && !entry.recorded->load(std::memory_order_acquire)) {
+                (void)instance.executor->head_stream();
+                break;
+            }
+        }
+        RankBinding bind(device, instance.executor->head_rank());
+        for (const auto& entry : r.pending_progress) {
+            if (entry.event != nullptr) { (void)cudaEventDestroy(entry.event); }
+        }
+        r.pending_progress.clear();
     }
 
     // Whether a branched read's prompt step of `n` tokens is its last and its first branch fits
@@ -2789,6 +2872,8 @@ struct Qwen4ExpCore::Impl {
         auto& executor      = *instance.executor;
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
+        clear_prompt_progress(r);
+        if (r.observation.prompt_progress) { observe_prompt(r, prompt_n); }
         r.prefill_end = Clock::now();
         count_prefill(r, prompt_n - r.reused, r.prefill_end);
         const auto& exec = r.options.execution;
@@ -3103,9 +3188,7 @@ struct Qwen4ExpCore::Impl {
     // switch of sampling parameters pending (a reasoning block that has not closed yet when the
     // request samples its answer differently).
     [[nodiscard]] bool speculates(const Request& r) const {
-        // A structured row speculates while its masks are cheap enough for the round to fill its
-        // columns during the verification; otherwise it decodes plainly, a mask ahead.
-        return drafts > 0 && (!r.constrained || r.mask_cost.speculates()) && r.feed.size() == 1 &&
+        return drafts > 0 && r.feed.size() == 1 &&
                instance.executor->can_draft(r.slot) &&
                r.position + drafts + 1 <= max_context &&
                r.output.model_token_budget_remaining(r.budget->remaining()) > 1 &&
@@ -3116,17 +3199,101 @@ struct Qwen4ExpCore::Impl {
     // that feed one token otherwise run as one batch, whose experts read their weights once; one
     // feeding a thinking-control suffix runs alone. Returns the tokens the requests that ran fed on
     // average, at least one.
+    struct PendingDecodeWave {
+        std::size_t slot = 0;
+        std::vector<std::shared_ptr<Request>> batch;
+        std::vector<TokenId> fed_tokens;
+        Clock::time_point started_at;
+    };
+    std::optional<PendingDecodeWave> pending_wave;
+
+    [[nodiscard]] bool in_pending_wave(const Request* request) const noexcept {
+        if (!pending_wave) { return false; }
+        for (const auto& item : pending_wave->batch) {
+            if (item.get() == request) { return true; }
+        }
+        return false;
+    }
+
+    void cancel_pending_wave() {
+        if (!pending_wave) { return; }
+        instance.executor->cancel_staged_decode(pending_wave->slot);
+        pending_wave.reset();
+    }
+
+    PendingDecodeWave start_decode_wave(std::size_t slot,
+                                        std::vector<std::shared_ptr<Request>> batch) {
+        std::vector<std::uint32_t> sequences;
+        std::vector<TokenId> tokens;
+        sequences.reserve(batch.size());
+        tokens.reserve(batch.size());
+        for (const auto& request : batch) {
+            sequences.push_back(request->slot);
+            tokens.push_back(request->feed.front());
+        }
+        const auto started = Clock::now();
+        instance.executor->decode_stage0(slot, sequences, tokens);
+        return PendingDecodeWave{
+            .slot = slot, .batch = std::move(batch), .fed_tokens = std::move(tokens),
+            .started_at = started};
+    }
+
+    void sample_decoded_wave(const PendingDecodeWave& wave) {
+        auto& executor = *instance.executor;
+        (void)executor.head_stream();
+        const Tensor logits = executor.logits(static_cast<std::uint32_t>(wave.batch.size()));
+        std::vector<SampleRow> rows;
+        rows.reserve(wave.batch.size());
+        for (std::size_t b = 0; b < wave.batch.size(); ++b) {
+            const auto& request = wave.batch[b];
+            slots[request->slot].fed.push_back(wave.fed_tokens[b]);
+            request->position += 1;
+            rows.push_back(sample_row(*request));
+        }
+        std::vector<TokenId> sampled(wave.batch.size());
+        std::vector<runtime::RawTokenLogprob> logprobs(wave.batch.size());
+        sample(rows, ops::kSamplePurposeDecode, sampled, logprobs, &logits);
+        for (std::size_t b = 0; b < wave.batch.size(); ++b) {
+            if (drafts > 0) { ++wave.batch[b]->speculative.fallback_steps; }
+            try {
+                accept(wave.batch[b], sampled[b], rows[b].logprobs ? &logprobs[b] : nullptr,
+                       Draws{.logits = &logits, .column = b});
+            } catch (...) { fail(wave.batch[b], std::current_exception()); }
+        }
+    }
+
+    void finish_pending_wave() {
+        if (!pending_wave) { return; }
+        PendingDecodeWave wave = std::move(*pending_wave);
+        pending_wave.reset();
+        instance.executor->decode_stage1(wave.slot);
+        sample_decoded_wave(wave);
+        std::lock_guard lock(stats_mutex);
+        stats.decode_rounds += 1;
+        stats.decode_row_rounds += wave.batch.size();
+        stats.decode_seconds_total += seconds(wave.started_at, Clock::now());
+    }
+
     double decode_step() {
         auto& executor = *instance.executor;
-        std::vector<std::shared_ptr<Request>> batch, alone, speculative, deferred;
+        const auto needs_hold = [&] {
+            for (const Slot& slot : slots) {
+                if (slot.request && (slot.request->words_wanted || slot.request->hold_wanted)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (pending_wave && needs_hold()) { finish_pending_wave(); }
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->words_wanted) { keep_words_hold(*slot.request); }
             if (slot.request && slot.request->hold_wanted) { keep_hold(*slot.request); }
         }
+        std::vector<std::shared_ptr<Request>> batch, alone, speculative, deferred;
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
             const std::shared_ptr<Request> request = slot.request;
-            if (!request || !request->decoding) { continue; }
+            if (!request || !request->decoding || in_pending_wave(request.get())) { continue; }
             if (request->awaiting_sample) {
                 // Its logits wait for its grammar mask; a cancellation need not.
                 if (mask_ready(*request)) {
@@ -3145,6 +3312,57 @@ struct Qwen4ExpCore::Impl {
         if (!speculative.empty() && round_drafts(speculative.size(), drafts) == 0) {
             batch.insert(batch.end(), speculative.begin(), speculative.end());
             speculative.clear();
+        }
+        const auto all_plain = [&](const std::vector<std::shared_ptr<Request>>& items) {
+            return std::all_of(items.begin(), items.end(), [](const auto& r) {
+                return !r->constrained;
+            });
+        };
+        if (pending_wave) {
+            const bool keep_pipelining =
+                executor.supports_pipelined_decode() && !batch.empty() && alone.empty() &&
+                speculative.empty() && deferred.empty() && all_plain(batch);
+            if (keep_pipelining) {
+                const auto start          = Clock::now();
+                PendingDecodeWave active  = std::move(*pending_wave);
+                pending_wave.reset();
+                const std::size_t total_n = active.batch.size() + batch.size();
+                executor.decode_stage1(active.slot);
+                const std::size_t next_slot = active.slot ^ 1U;
+                PendingDecodeWave next_wave = start_decode_wave(next_slot, std::move(batch));
+                sample_decoded_wave(active);
+                pending_wave = std::move(next_wave);
+                {
+                    std::lock_guard lock(stats_mutex);
+                    stats.decode_rounds += 1;
+                    stats.decode_row_rounds += active.batch.size();
+                    stats.decode_seconds_total += seconds(start, Clock::now());
+                }
+                return double(active.batch.size()) / double(total_n);
+            }
+            finish_pending_wave();
+            // Re-include requests just released from pending_wave on the next step if needed, or
+            // run any remaining synchronous work now.
+        }
+        if (!pending_wave && executor.supports_pipelined_decode() && batch.size() >= 2 &&
+            alone.empty() && speculative.empty() && deferred.empty() && all_plain(batch)) {
+            const auto start          = Clock::now();
+            const std::size_t split   = (batch.size() + 1) / 2;
+            std::vector<std::shared_ptr<Request>> wave_a(batch.begin(), batch.begin() + split);
+            std::vector<std::shared_ptr<Request>> wave_b(batch.begin() + split, batch.end());
+            const std::size_t total_n = batch.size();
+            PendingDecodeWave active  = start_decode_wave(0, std::move(wave_a));
+            executor.decode_stage1(active.slot);
+            PendingDecodeWave next_wave = start_decode_wave(1, std::move(wave_b));
+            sample_decoded_wave(active);
+            pending_wave = std::move(next_wave);
+            {
+                std::lock_guard lock(stats_mutex);
+                stats.decode_rounds += 1;
+                stats.decode_row_rounds += active.batch.size();
+                stats.decode_seconds_total += seconds(start, Clock::now());
+            }
+            return double(active.batch.size()) / double(total_n);
         }
         if (batch.empty() && alone.empty() && speculative.empty() && deferred.empty()) { return 1; }
         std::vector<std::pair<const Request*, std::uint32_t>> fed_from;
@@ -3489,7 +3707,6 @@ struct Qwen4ExpCore::Impl {
                                                   : nullptr;
             if (const auto& job = column_masks[j]) {
                 job->wait();
-                batch[j]->mask_cost.observe(job->seconds());
                 mask_failures[j] = runtime::grammar_mask_problem(*job);
                 if (mask_failures[j].empty()) {
                     // Columns past the row's own drafts are never taken; they stay unrestricted.
@@ -4056,11 +4273,9 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         impl_->instance.frontend.thinking_control_token_count());
     request->output = impl_->instance.frontend.make_output_session(
         prompt, options.stop, options.output, options.execution.thinking,
-        options.execution.structured_output, options.execution.bad_words);
-    // Strict tool arguments bring a grammar without a structured final format.
-    if (request->output.grammar_state() && !impl_->structured_output) {
-        throw std::invalid_argument(
-            "strict tool arguments require an Engine started with structured_output");
+        options.execution.structured_output, options.execution.bad_words, options.tool_choice);
+    if (!options.execution.bad_words.empty() && !impl_->structured_output) {
+        throw std::invalid_argument("bad_words require an Engine started with structured_output");
     }
     const std::optional<std::uint32_t> budget = request->output.thinking_stats().effective_budget;
     request->prompt                           = std::move(prompt);

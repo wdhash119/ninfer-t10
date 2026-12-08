@@ -2,6 +2,10 @@
 add_library(ninfer_model_loading STATIC registry.cpp expert_parallel.cpp)
 ninfer_internal_includes(ninfer_model_loading)
 target_link_libraries(ninfer_model_loading PUBLIC ninfer_artifact ninfer_text ninfer_ops)
+target_link_libraries(ninfer_model_loading PRIVATE kvmem)
+# The layerwise sizing helper lives with the cache planner in the runtime library; ld resolves the
+# static cycle by repeating the archive.
+target_link_libraries(ninfer_model_loading PRIVATE ninfer_model_runtime)
 if(WIN32)
   target_link_libraries(ninfer_model_loading PRIVATE onecore) # PrefetchVirtualMemory
 endif()
@@ -11,7 +15,8 @@ ninfer_internal_includes(ninfer_model_runtime)
 ninfer_cuda_archive(ninfer_model_runtime)
 target_link_libraries(ninfer_model_runtime
   PUBLIC ninfer_model_loading ninfer_ops ninfer_runtime_support
-  PRIVATE ninfer_media_decode ninfer_jinja)
+  PRIVATE ninfer_media_decode ninfer_jinja
+  PUBLIC kvmem)
 target_sources(ninfer_model_runtime PRIVATE expert_profile.cpp divided_head.cpp weight_read_ahead.cpp)
 
 include(qwen3_5/loading_sources.cmake)

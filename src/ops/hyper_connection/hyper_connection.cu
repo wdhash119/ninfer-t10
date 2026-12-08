@@ -18,6 +18,7 @@
 #include "ops/common/direct_weight.cuh"
 
 #include "core/device_launch.h"
+#include "ops/common/device_tier.h"
 #include "core/layout.h"
 #include "core/pdl_arch.cuh"
 #include "ops/common/math.h"
@@ -747,6 +748,28 @@ cublasHandle_t blas_handle() {
 
 // C FP32 (m x n, column-major, ldc = m) = A^T B for A BF16 stored k-contiguous per output row
 // (k x m column-major) and B BF16 k-contiguous per token (k x n column-major).
+__global__ void __launch_bounds__(256)
+    hc_bf16_to_f16_kernel(const __nv_bfloat16* __restrict__ src, __half* __restrict__ dst,
+                          std::int64_t count) {
+    const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t i   = idx * 2;
+    if (i + 1 < count) {
+        const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(src + i));
+        *reinterpret_cast<__half2*>(dst + i) = __floats2half2_rn(
+            fminf(fmaxf(v.x, -65504.0f), 65504.0f), fminf(fmaxf(v.y, -65504.0f), 65504.0f));
+    } else if (i < count) {
+        dst[i] = __float2half_rn(fminf(fmaxf(__bfloat162float(src[i]), -65504.0f), 65504.0f));
+    }
+}
+
+void hc_convert_f16(const __nv_bfloat16* src, __half* dst, std::int64_t count,
+                    cudaStream_t stream) {
+    const std::int64_t pairs = (count + 1) / 2;
+    hc_bf16_to_f16_kernel<<<static_cast<unsigned>((pairs + 255) / 256), 256, 0, stream>>>(
+        src, dst, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void gemm_bf16(cudaStream_t stream, int m, int n, int k, const __nv_bfloat16* a,
                const __nv_bfloat16* b, float* c) {
     const cublasHandle_t handle = blas_handle();
@@ -756,6 +779,17 @@ void gemm_bf16(cudaStream_t stream, int m, int n, int k, const __nv_bfloat16* a,
                             CUDA_R_16BF, k, &zero, c, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
                             CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                "GEMM");
+}
+
+void gemm_f16(cudaStream_t stream, int m, int n, int k, const __half* a, const __half* b,
+              float* c) {
+    const cublasHandle_t handle = blas_handle();
+    check_blas(cublasSetStream(handle, stream), "set stream");
+    const float one = 1.0f, zero = 0.0f;
+    check_blas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, a, CUDA_R_16F, k, b,
+                            CUDA_R_16F, k, &zero, c, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+               "GEMM_F16");
 }
 
 template <class G, typename Output>
@@ -980,12 +1014,35 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         }
         // v [tokens][lowrank] = down . xn, then low = silu(v / n); the gate logits
         // [tokens][streams * hidden] = up . low reuse the same plane.
-        gemm_bf16(stream, G::kLowrank, tokens, G::kWidth, down_w, xn16, products_p);
         const std::int64_t low_count = std::int64_t(G::kLowrank) * tokens;
-        hc_low_kernel<<<static_cast<unsigned>(div_up(low_count, std::int64_t{256})), 256, 0,
-                        stream>>>(products_p, low16, low_count);
-        CUDA_CHECK(cudaGetLastError());
-        gemm_bf16(stream, G::kWidth, tokens, G::kLowrank, up_w, low16, products_p);
+        if (current_device_turing()) {
+            const std::int64_t w_elems = std::int64_t(G::kWidth) * G::kLowrank;
+            __half* down_f16 = q8(weights.down)
+                                   ? reinterpret_cast<__half*>(const_cast<__nv_bfloat16*>(down_w))
+                                   : static_cast<__half*>(
+                                         workspace.alloc(DType::FP16, {G::kWidth, G::kLowrank}).data);
+            __half* up_f16 = q8(weights.up)
+                                 ? reinterpret_cast<__half*>(const_cast<__nv_bfloat16*>(up_w))
+                                 : static_cast<__half*>(
+                                       workspace.alloc(DType::FP16, {G::kLowrank, G::kWidth}).data);
+            hc_convert_f16(down_w, down_f16, w_elems, stream);
+            hc_convert_f16(up_w, up_f16, w_elems, stream);
+            auto* xn_f16 = reinterpret_cast<__half*>(xn16);
+            hc_convert_f16(xn16, xn_f16, std::int64_t(G::kWidth) * tokens, stream);
+            gemm_f16(stream, G::kLowrank, tokens, G::kWidth, down_f16, xn_f16, products_p);
+            hc_low_kernel<<<static_cast<unsigned>(div_up(low_count, std::int64_t{256})), 256, 0,
+                            stream>>>(products_p, low16, low_count);
+            CUDA_CHECK(cudaGetLastError());
+            auto* low_f16 = reinterpret_cast<__half*>(low16);
+            hc_convert_f16(low16, low_f16, low_count, stream);
+            gemm_f16(stream, G::kWidth, tokens, G::kLowrank, up_f16, low_f16, products_p);
+        } else {
+            gemm_bf16(stream, G::kLowrank, tokens, G::kWidth, down_w, xn16, products_p);
+            hc_low_kernel<<<static_cast<unsigned>(div_up(low_count, std::int64_t{256})), 256, 0,
+                            stream>>>(products_p, low16, low_count);
+            CUDA_CHECK(cudaGetLastError());
+            gemm_bf16(stream, G::kWidth, tokens, G::kLowrank, up_w, low16, products_p);
+        }
         const std::int64_t mixed_count = std::int64_t(G::kHidden) * tokens;
         hc_mix_kernel<G><<<static_cast<unsigned>(div_up(mixed_count, std::int64_t{256})), 256, 0,
                            stream>>>(normalized_p, products_p,

@@ -42,7 +42,11 @@ if(NINFER_STATIC_CUDA_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT NINFER
   set(NINFER_CUBLAS_TARGET ninfer_cublas)
 elseif(NINFER_STATIC_CUDA_LIBS)
   set(NINFER_CUDART_TARGET CUDA::cudart_static)
-  set(NINFER_CUBLAS_TARGET CUDA::cublas_static)
+  # KVMem's GGUF products go through cuBLASLt's quantized GEMMs as well as plain cuBLAS, so the
+  # tree's one cuBLAS target carries both libraries on every linking branch.
+  add_library(ninfer_cublas INTERFACE)
+  target_link_libraries(ninfer_cublas INTERFACE CUDA::cublas_static CUDA::cublasLt_static)
+  set(NINFER_CUBLAS_TARGET ninfer_cublas)
 else()
   if(WIN32)
     set(NINFER_CUDART_TARGET CUDA::cudart_static)
@@ -50,7 +54,9 @@ else()
     set(NINFER_CUDART_TARGET CUDA::cudart)
   endif()
 
-  set(NINFER_CUBLAS_TARGET CUDA::cublas)
+  add_library(ninfer_cublas INTERFACE)
+  target_link_libraries(ninfer_cublas INTERFACE CUDA::cublas CUDA::cublasLt)
+  set(NINFER_CUBLAS_TARGET ninfer_cublas)
 endif()
 
 # The Windows build takes FFmpeg from vcpkg's CMake packages. Linux builds FFmpeg from its pinned

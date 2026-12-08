@@ -168,6 +168,19 @@ struct DecoderStateLayout {
 [[nodiscard]] DecoderStateLayout plan_decoder_state(std::span<LayoutBuilder* const> builders,
                                                     const DecoderStateSpec& spec);
 
+// Native auxiliary proposals can write past the accepted Main window. This
+// separate address domain never changes Main capacity or committed coverage.
+// The existing planner and its value layouts retain their original contract.
+[[nodiscard]] DecoderStateLayout plan_decoder_state_with_auxiliary_capacity(
+    std::span<LayoutBuilder* const> builders, const DecoderStateSpec& spec,
+    std::uint32_t auxiliary_capacity);
+[[nodiscard]] std::uint32_t layerwise_mtp_auxiliary_capacity(std::uint32_t main_capacity);
+// Additional device bytes for one rank's KV heads over a nominal Main-sized auxiliary pool,
+// including native page-pool and execution-table allocation/padding.
+[[nodiscard]] std::size_t layerwise_mtp_scratch_device_bytes(
+    std::uint32_t main_capacity, std::int32_t kv_heads, std::int32_t head_dim,
+    KvCacheStorage storage, std::int32_t table_rows);
+
 struct DecoderState {
     PagedKVCache text_kv;
     std::optional<PagedKVCache> mtp_kv;
