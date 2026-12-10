@@ -186,7 +186,7 @@ against another catalog is ignored, which leaves the engine timing the routes at
 `04dc2a532ffaf48d` and the entry from 87 keys to 125; see
 [the merge report](docs/performance/tesla-t10-upstream-merge-2026-11-27.md). Whether a merge moved
 the digest is one startup line away, not a measurement: start any build and read the first lines for
-`device profile nvidia-tesla-t10-sm75: 125 routed keys` (accepted) or for `was calibrated against
+`device profile nvidia-tesla-t10-sm75: 144 routed keys` (accepted) or for `was calibrated against
 route catalog …, this build's is …; it is ignored` (refused). Read it before spending a calibration,
 and build `ninfer-calibrate` in the same pass: a target list that stops at
 `ninfer-serve` leaves the calibration app on the previous build's version header.
@@ -270,18 +270,32 @@ build/apps/ninfer-serve /path/to/qwen3_8_27b_nvfp4-quasar-proposal.ninfer \
 ## What changed upstream
 
 Upstream moves fast; this fork takes it in whole merges and measures what lands on a Turing card.
-The most recent batch is **68 commits through `ca4b29d3c` (upstream `2026-12-06.3` → `2026-12-07.2`),
-merged as `9241a8fc2`**: a decode step reads a pass's weights into the L2 cache ahead of the kernels
-that take them, several sequences' one-token parts take a projection or a convolution in one call,
-a conversation's context images share host pages by default, the GDN and GGUF MoE workspaces are
-sized by the shapes a rank actually runs, and Qwen4-35B-A3B gains ModelOpt NVFP4 imports with
-published GSQ-RCO IQ2_S and IQ3_S artifacts. The read-ahead reaches none of this machine: its floor
-is a 16 MiB cache, the T10 has 4 MiB, and a rank under tensor parallelism creates no lanes at all,
-so what remains open here is the batched one-call decode. Its catalog digest did move, after
-upstream pruned two small-T attention candidates, so the T10 entry was measured again (125 keys in
-241.8 s, `b6194792580e7d69`); [the merge
+The most recent batch is **69 commits through `0d4225d0d` (upstream `2026-12-08.2` → `2026-12-10.1`),
+merged as `4a3a6b0d6`**: Pascal `sm_60`/`sm_61` becomes a build tier of its own, with SIMT linear,
+GGUF FlashAttention, the 48 KiB shared-memory guards, GTX 1080 Ti and Tesla P40 profiles and CUDA
+12.9 packaging; an `sm_89` optimization branch arrives behind strict opt-in guards; MTP and DFlash2
+draft tokens are selected on the vocabulary shards, so a TP head exchanges ordered keys instead of
+whole logit shards; the A40 profile gains the `gguf_projection/*` route keys; and the serving side
+accepts compressed System One requests, single-level scores, and pins host images on demand under
+WDDM. None of the new tiers is this machine: what the Pascal work cost here is twelve conflicted
+files, mostly because it renamed the pre-Turing catalog gate and generalised the executor for a flat
+TP layout, and what it gave is `core::device_poll_pause`, which spins Pascal cards on the global
+timer instead of not pausing at all. The new profile keys are the 2048- and 2560-wide shapes, so the
+T10 entry grew to 144 keys and the digest moved `233549f6dff80811` → `be91e7e60c67d763`; it was
+measured again (144 keys in 250 s), and 44 of the 60 band changes sit in the GGUF MoE column
+products ([the merge report](docs/performance/tesla-t10-upstream-merge-2026-12-11.md), which also
+carries the two merges that conflicted only at compile time). Before it, **68 commits through
+`ca4b29d3c` (upstream `2026-12-06.3` → `2026-12-07.2`), merged as `9241a8fc2`**: a decode step reads
+a pass's weights into the L2 cache ahead of the kernels that take them, several sequences' one-token
+parts take a projection or a convolution in one call, a conversation's context images share host
+pages by default, the GDN and GGUF MoE workspaces are sized by the shapes a rank actually runs, and
+Qwen4-35B-A3B gains ModelOpt NVFP4 imports with published GSQ-RCO IQ2_S and IQ3_S artifacts. The
+read-ahead reaches none of this machine: its floor is a 16 MiB cache, the T10 has 4 MiB, and a rank
+under tensor parallelism creates no lanes at all, so what remains open here is the batched one-call
+decode. Its catalog digest did move, after upstream pruned two small-T attention candidates, so the
+T10 entry was measured again (125 keys in 241.8 s, `b6194792580e7d69`); [the merge
 report](docs/performance/tesla-t10-upstream-merge-2026-12-07.md) carries that, the startup and
-capacity comparison, and the test classification. Before it, **45 commits through `009f86c48`
+capacity comparison, and the test classification. Before that, **45 commits through `009f86c48`
 (upstream `2026-12-05.6`), merged as `5894379`**: every request in a prompt pass samples its own
 first token, a context cache may hold
 more requests than the serving batch, the context lookup widths are sized from the batch (the 8 GB
@@ -302,10 +316,10 @@ invalidated the calibrated T10 profile. [The merge
 report](docs/performance/tesla-t10-upstream-merge-2026-11-27.md) carries the measurement, the
 digest move, and the recalibration;
 [2026-11-20](docs/performance/tesla-t10-upstream-merge-2026-11-20.md) is the merge before it. The
-entry has moved three times since (125 keys, `b6194792580e7d69` today); the 2026-12-06 batch is the
+entry has moved four times since (144 keys, `be91e7e60c67d763` today); the 2026-12-06 batch is the
 counterexample, a merge whose digest did not move, so the stored entry was accepted as it stood. The
 check is one startup log line, not a re-measurement: see the calibration note in
-[Build](#build) and [the 2026-12-07 report](docs/performance/tesla-t10-upstream-merge-2026-12-07.md).
+[Build](#build) and [the 2026-12-11 report](docs/performance/tesla-t10-upstream-merge-2026-12-11.md).
 
 ## Where this comes from
 
@@ -341,7 +355,10 @@ Recent T10 reports live in `docs/performance/`:
 - `tesla-t10-qwen4-vision-overlay-2026-12-07.md`: Qwen4-35B-A3B Vision overlay streaming on 4× T10
 - `tesla-t10-qwen4-tp2pp2-2026-12-06.md`: Qwen4-35B-A3B 2TP+2PP mesh evaluation
 - `tesla-t10-qwen4-concurrency-2026-12-05.md` / `tesla-t10-qwen4-2026-12-04.md`: initial Qwen4-35B-A3B bring-up & concurrency curves
-- `tesla-t10-upstream-merge-2026-12-07.md`: 2026-12-07 upstream merge and T10 profile recalibration (132 routed keys on current master)
+- `tesla-t10-upstream-merge-2026-12-11.md`: 2026-12-11 upstream merge (69 commits), the 144-key T10
+  profile, and the launcher rewrite that moved the live tier to `balanced`
+- `tesla-t10-upstream-merge-2026-12-07.md`: 2026-12-07 upstream merge and T10 profile recalibration
+  (125 routed keys, catalog `b6194792580e7d69`)
 - `tesla-t10-2026-11-14.md`: the first pass at SM75 TP prefill optimization
 - `tesla-t10-part-projections-2026-11-14.md`: part projections and the cuBLAS paths
 - `tesla-t10-mtp-concurrency-2026-11-15.md`: MTP against a concurrency matrix
