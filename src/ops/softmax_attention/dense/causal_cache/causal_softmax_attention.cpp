@@ -18,6 +18,7 @@
 #include "ops/softmax_attention/dense/causal_cache/nvfp4/prompt_fast_launch.h"
 #include "ops/softmax_attention/dense/causal_cache/nvfp4/prompt_fast_plan.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
+#include "ops/softmax_attention/dense/causal_cache/sm60/prompt.h"
 #include "ops/softmax_attention/dense/causal_cache/sm70/prompt.h"
 #include "ops/softmax_attention/dense/causal_cache/route.h"
 #include "ops/softmax_attention/dense/causal_cache/small_t_geometry.cuh"
@@ -628,8 +629,11 @@ std::int32_t causal_softmax_attention_prompt_aligned_chunk(AttentionHeadGeometry
     constexpr std::int32_t kGranule = 128;
     if (requested < 2 * kGranule || !kv_cache_is_int8_family(storage)) { return requested; }
     const std::int32_t rows =
-        detail::causal_attention_prompt_fast_kernel(storage, fast_prompt_kernel) ? detail::kPromptWaveRows
-                                                                                 : 64;
+        current_device_pascal()
+            ? 16
+            : (detail::causal_attention_prompt_fast_kernel(storage, fast_prompt_kernel)
+                   ? detail::kPromptWaveRows
+                   : 64);
     int device              = 0;
     int multiprocessors     = 0;
     CUDA_CHECK(cudaGetDevice(&device));
@@ -664,7 +668,7 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
     // Propagate d256_kv_cache_profile's own diagnostic for an unrecognized storage selection
     // rather than folding it into the generic message below.
     (void)causal_cache_profile(cache_storage);
-    if (cache_storage == KvCacheStorage::Bf16Packed && current_device_volta()) {
+    if (cache_storage == KvCacheStorage::Bf16Packed && current_device_pre_turing()) {
         throw std::invalid_argument("--kv-dtype bf16p needs sm_75 or newer");
     }
     if (min_width <= 0 || max_width < min_width || !batch_rows_admitted(max_width, batch_size) ||
@@ -944,8 +948,13 @@ void causal_softmax_attention_with_page_lse(const Tensor& q, const Tensor& k, co
     if (partial_out != nullptr) {
         detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, kv_table_rows, cache,
                                              stream);
-        detail::causal_attention_prompt_partial_launch(q, positions, valid_columns, kv_table_rows,
-                                                       scale, cache, partial_out, stream);
+        if (current_device_pascal()) {
+            detail::causal_attention_prompt_sm60_partial_launch(
+                q, positions, valid_columns, kv_table_rows, scale, cache, partial_out, stream);
+        } else {
+            detail::causal_attention_prompt_partial_launch(
+                q, positions, valid_columns, kv_table_rows, scale, cache, partial_out, stream);
+        }
         return;
     }
 #if defined(NINFER_SM120_NVFP4)
@@ -966,6 +975,14 @@ void causal_softmax_attention_with_page_lse(const Tensor& q, const Tensor& k, co
         return;
     }
 #endif
+    if (detail::causal_attention_prompt_sm60_applies(cache.storage, batch)) {
+        detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, kv_table_rows, cache,
+                                             stream);
+        detail::causal_attention_prompt_sm60_launch(q, positions, valid_columns, kv_table_rows,
+                                                    scale, cache, out, stream);
+        if (gate != nullptr) { sigmoid_mul(*gate, out, stream); }
+        return;
+    }
     if (detail::causal_attention_prompt_sm70_applies(cache.storage, batch)) {
         detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, kv_table_rows, cache,
                                              stream);
@@ -1097,6 +1114,10 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
         return;
     }
 #endif
+    if (detail::causal_attention_prompt_sm60_applies(cache.storage, 1)) {
+        detail::causal_attention_prompt_sm60_launch(q, positions, scale, cache, out, stream);
+        return;
+    }
     if (detail::causal_attention_prompt_sm70_applies(cache.storage, 1)) {
         detail::causal_attention_prompt_sm70_launch(q, positions, scale, cache, out, stream);
         return;

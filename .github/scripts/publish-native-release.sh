@@ -11,7 +11,7 @@ shopt -s nullglob
 checksums=(SHA256SUMS-ninfer-*.txt)
 [[ ${#checksums[@]} == 6 ]] || { echo 'Expected all six single-CUDA and universal checksum manifests' >&2; exit 1; }
 # Validate the exact expected variants and this source revision, not merely four arbitrary files.
-for variant in {windows,linux}-x64-cuda12.9-sm70-75-80-86-89 {windows,linux}-x64-cuda13.4-sm75-80-86-89-120a {windows,linux}-x64-cuda12.9-13.4; do
+for variant in {windows,linux}-x64-cuda12.9-sm60-61-70-75-80-86-89 {windows,linux}-x64-cuda13.4-sm75-80-86-89-120a {windows,linux}-x64-cuda12.9-13.4; do
   manifests=(SHA256SUMS-ninfer-"$variant-${GITHUB_SHA:0:12}.txt")
   [[ ${#manifests[@]} == 1 && -f "${manifests[0]}" ]] || { echo "Missing package: $variant" >&2; exit 1; }
 done
@@ -44,8 +44,8 @@ for filename in sys.argv[1:]:
 if listed != {p.name for pattern in ('*.7z.*', '*.tar.gz.*') for p in pathlib.Path('.').glob(pattern)}:
     raise SystemExit('Archive volumes differ from the checksum manifests')
 PY
-head="$(gh api "repos/$repo/commits/master" --jq .sha)"
-if [[ "$head" != "$GITHUB_SHA" ]]; then
+current="$(python3.11 "$script_dir/master_push.py" current "$GITHUB_SHA")"
+if [[ "$current" != true ]]; then
   echo 'Source was superseded on master; packages remain in Actions artifacts.'
   exit 0
 fi
@@ -99,8 +99,8 @@ for path in paths:
     if asset.get('digest') != digest or asset['size'] != path.stat().st_size:
         raise SystemExit(f'Remote asset verification failed: {path}')
 PY
-head="$(gh api "repos/$repo/commits/master" --jq .sha)"
-if [[ "$head" != "$GITHUB_SHA" ]]; then
+current="$(python3.11 "$script_dir/master_push.py" current "$GITHUB_SHA")"
+if [[ "$current" != true ]]; then
   echo "Source was superseded during upload; $tag remains a draft."
   exit 0
 fi

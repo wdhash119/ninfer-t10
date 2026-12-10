@@ -1855,9 +1855,9 @@ for them.
 
 An expanded prompt beyond `--max-context` returns HTTP 400 `context_length_exceeded`, including
 the prepared token count and configured context ceiling. A media preprocessing resource rejection,
-such as prepared patches beyond `--media-live-mib`, returns HTTP 400 `media_budget_exceeded`. HTTP 413 `request_too_large` is reserved for a raw request
-body that exceeds `--max-request-mib` before JSON parsing; it is not used for model-context or media
-resource errors.
+such as prepared patches beyond `--media-live-mib`, returns HTTP 400 `media_budget_exceeded`.
+HTTP 413 `request_too_large` means the body exceeded `--max-request-mib` before JSON parsing.
+For a compressed System One request, the limit applies to both the encoded and decoded body.
 
 ## Raw-prompt completion and the tokenizer
 
@@ -1971,6 +1971,11 @@ reply token's exact log probabilities of
 those labels (a noul's `yes` and `Yes`, `no` and `No` added up), without sampling past it. No
 startup option is needed; every model family reads the labels exactly.
 
+The System One route (including its `/v1/v1/systemone` alias) accepts plain JSON or a single
+`Content-Encoding` of `gzip`, `x-gzip`, `zstd` or `deflate`. Both the encoded and decoded body
+must fit `--max-request-mib`. An unsupported or stacked coding returns 415. An incomplete or
+invalid compressed body returns 400.
+
 ```bash
 curl http://127.0.0.1:8080/v1/systemone -d '{
   "state": {"ticket": "My card was charged twice for one order."},
@@ -1986,7 +1991,7 @@ The request takes `state` (a string, or JSON that the prompt shows as its compac
 `questions` (an object of 1 to 200 question ids, each `{type, instructions, criteria}`, asked in
 request order) and optionally `instructions` (context placed ahead of the state) and
 `chat_template_kwargs` (accepted for compatibility; thinking stays off). A `choice` lists 2 to 255
-options as `{name: description or null}`, a `score` 2 to 10 level descriptions lowest first, and a
+options as `{name: description or null}`, a `score` 1 to 10 level descriptions lowest first, and a
 `noul` takes no criteria or `{"true": ..., "false": ...}` descriptions. A choice of up to 26 options
 is labeled `A`..`Z`; a wider one `00`..`99`, or `000`.. past 100 options, and each label is read a
 digit at a time: one read for the first digit, one for the next digit after each first digit, its
@@ -2083,7 +2088,9 @@ The response holds `answers` by question id: a `choice` with the most likely opt
 yes) and the same `probabilities` and `confidence`; a `score` with `score` (the expected level index,
 weighted by probability), the `legend` and `probabilities` by level index, and `confidence`. Every
 choice/noul/score answer also carries `margin`, its most likely option's probability less the
-second's, by which `reasoning_margin` or a client sends a near tie on to reasoning. Probabilities are the softmax over
+second's, by which `reasoning_margin` or a client sends a near tie on to reasoning. With one score
+level, the score is 0, its probability and margin are 1, and confidence is the model's probability
+of the label `0`. Probabilities are the softmax over
 the labels; `confidence` is the chosen label's probability over
 the whole vocabulary, its share of the labels times `diagnostics.<id>.label_mass`, the probability
 the model put on the labels at all. `diagnostics.<id>.argmax_is_label` says whether the model's most
@@ -2101,7 +2108,7 @@ is refused with 400.
 `POST /v1/decisions` takes OpenAI's request -- `input` as a string or user messages with string
 content or `input_text` parts, `questions` as an array of `{type, name, instructions}` with
 `choices: [{value, description}]` (string or boolean values, echoed with their type) for a `choice`
-and `levels: [{label, description}]` for a `score`; a `predicate` is a noul -- within the same
+and `levels: [{label, description}]` for a `score` (2 to 10 levels); a `predicate` is a noul -- within the same
 limits, and answers with `answers` in question order: a `predicate` with its `probability`, a
 `choice` with `choice`, `probabilities: [{value, probability}]` and `confidence`, a `score` with
 `score`, `probabilities: [{value, label, probability}]` and `confidence`, and every answer with its
@@ -2901,7 +2908,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--spec none\|mtp\|dflash\|dflash2\|dspark\|dspine` | speculative backend; Qwen3.8-Flash-Next takes `mtp` from an artifact converted with its MTP block (see [MTP speculative decoding](qwen3-8-flash-next.md#mtp-speculative-decoding)) and `dflash2` from one carrying its DFlash2 drafter (see [DFlash2 speculative decoding](qwen3-8-flash-next.md#dflash2-speculative-decoding)), Gemma 4 from one converted with its assistant, and the 31B `dflash` or `dspark` from one converted with that drafter (see [DFlash and DSpark drafters](gemma4.md#dflash-and-dspark-drafters-for-the-31b)); DeepSeek-V4.1 takes `dspark` from an artifact converted with its DSpark drafter (see [the DSpark drafter](deepseek-v41.md#the-dspark-drafter)), as Inkling 2 does (see [Inkling 2](inkling2.md#what-runs)), which also takes `dflash2` from an artifact converted with incoai's DFlash2 drafter (see [DFlash2 on Inkling 2](maintainer/dflash.md#inkling-2)); every family takes `dspine` with `--draft-model` (see [DSpine](maintainer/dspine.md)); Flint has no drafter of its own and takes `--lookup-ngram` without `--spec` | for Flash-Next artifacts with host experts `dflash2` with 4 drafts (with `--draft-min-p 0.7`) on one device when they carry the DFlash2 drafter, else (over pipeline stages too) `mtp` with 3 drafts (with `--draft-min-p 0.5`) when they carry the MTP block, a round of several requests with a CPU share verifying at most 64 tokens ([MTP with several requests](qwen3-8-flash-next.md#mtp-with-several-requests)); for [Edge0](edge0.md#drafting) artifacts also with device experts and `--max-concurrency 1`; `mtp` with 2 drafts (with `--draft-min-p 0.5`) for [Qwen4-35B-A3B](qwen4-35b-a3b.md#running) artifacts also with device experts at `--max-concurrency 1` on one device; beside Qwen4-35B-A3B's MTP at `--max-concurrency 1` on one device, with device or host experts, a [context lookup](qwen4-35b-a3b.md#context-lookup) of 8 tokens (`--lookup-ngram 8`); `mtp` with 3 drafts for Gemma 4 artifacts with their assistant and host or disk experts; `dspark` with 3 drafts adapting (`--adaptive-mtp`, with `--draft-min-p 0.5`) for Inkling 2 artifacts with their drafter at `--max-concurrency 1`; a context lookup of 8 tokens (`--lookup-ngram 8`) for Flint at `--max-concurrency 1`; otherwise off |
 | `--draft-model PATH` | DSpine only: the drafter artifact, trained for the model | unset |
 | `--draft-tokens N` | `1..15` for MTP, DFlash and DFlash2; `1..7` for the DFlash2 drafters of Qwen3.8-Flash-Next and Inkling 2 (their block of 8), Gemma 4's assistant and its DFlash and DSpark drafters; DSpark up to its block, `1..5` on DeepSeek-V4.1 and `1..7` on Inkling 2 and Gemma 4; for DSpine up to its block less one and at most 15, or 7 on Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 | unset (DSpark: its block, 5 or 7; Inkling 2's DFlash2: 7); refused without `--spec` |
-| `--draft-min-p P` | Flash-Next MTP and DFlash2, Inkling 2's DSpark and DFlash2, the Gemma 4 31B's DSpark, and DSpine on every family but the Qwen3.5 core: verify a round's drafts through the first at or below this probability (MTP: its absolute probability, which also ends the drafting; DFlash2 and DSpine: the drafter's confidence; Inkling 2's DSpark: the drafter's probability of its draft; the Gemma 4 31B's DSpark: the drafter's confidence; Inkling 2's DFlash2: the selector's confidence, as Flash-Next's); see [MTP](qwen3-8-flash-next.md#mtp-speculative-decoding), [DFlash2](qwen3-8-flash-next.md#dflash2-speculative-decoding) and [DSpine](maintainer/dspine.md#verification-by-family) | `0` (off) with `--spec`; `0.5` when the engine chooses MTP or Inkling 2's DSpark and `0.7` when it chooses DFlash2 (no `--spec`), unless set |
+| `--draft-min-p P` | Gemma 4 MTP, Flash-Next MTP and DFlash2, Inkling 2's DSpark and DFlash2, the Gemma 4 31B's DSpark, and DSpine on every family but the Qwen3.5 core: verify a round's drafts through the first at or below this probability (MTP: the proposed token’s absolute probability; DFlash2 and DSpine: the drafter's confidence; Inkling 2's DSpark: the drafter's probability of its draft; the Gemma 4 31B's DSpark: the drafter's confidence; Inkling 2's DFlash2: the selector's confidence, as Flash-Next's); see [MTP](qwen3-8-flash-next.md#mtp-speculative-decoding), [DFlash2](qwen3-8-flash-next.md#dflash2-speculative-decoding) and [DSpine](maintainer/dspine.md#verification-by-family) | `0` (off) with `--spec`; `0.5` when the engine chooses Flash-Next MTP or Inkling 2's DSpark and `0.7` when it chooses DFlash2 (no `--spec`), unless set |
 | `--draft-experts N` | DSpark only: each drafter block keeps its `N` most routed experts on the GPU and routes among them, the rest in pinned memory; `0` keeps all ([details](deepseek-v41.md#the-drafters-experts)) | `64` with the STQ drafter and host or disk experts, otherwise all |
 | `--draft-confidence C` | DSpark only: verify a round's drafts up to the first its confidence head scores below `C` (`0..1`); `0` verifies every draft | `0.5` |
 | `--lm-head-draft` | require the optimized proposal head | used when the artifact stores it |

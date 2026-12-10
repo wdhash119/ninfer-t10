@@ -11,7 +11,7 @@ this guide is for a checkout.
 build and of an `86` build with Visual Studio 2022 (MSVC 14.44) and CUDA 12.8, the test suite on a
 TITAN RTX (TCC, and WDDM for the virtual-memory tests) and an RTX 3060 (WDDM), run by a contributor.
 This repository has no Windows test host. CI compiles the host code of every translation unit with
-MSVC 14.44 for `70;75;80;86;89` (CUDA 12.9) and `75;80;86;89;120a` (CUDA 13.4) on each change
+MSVC 14.44 for `60;61;70;75;80;86;89` (CUDA 12.9) and `75;80;86;89;120a` (CUDA 13.4) on each change
 to the build inputs (`scripts/check-host-compile.py`), but that host check builds no device code.
 The separate `Native release` workflow compiles
 and links the release products for two CUDA versions, checks their device images and tests `--help`
@@ -32,7 +32,7 @@ CUDA 13.4 on an RTX 5070 Ti, and `89` builds with CUDA 13.4 on RTX 4090s
 
 - Windows 11 x64 and a recent NVIDIA driver;
 - Visual Studio 2022 with MSVC 19.44 (toolset 14.44, Visual Studio 17.14) and CUDA 12.8 or newer
-  for `75`, `86` and `89`, or Visual Studio 2026 with CUDA 13.1 or newer for `120a` except 13.2.0 and 13.2.1
+  for `75`, `86` and `89` (and CUDA 12.8 or 12.9 for `60`, `61` and `70`), or Visual Studio 2026 with CUDA 13.1 or newer for `120a` except 13.2.0 and 13.2.1
   ([CUDA toolkits](build-linux.md#cuda-toolkits));
 - CMake, Ninja and [vcpkg](https://github.com/microsoft/vcpkg), which provides FFmpeg through
   `vcpkg.json`; the build compiles Mbed TLS, the TLS library of
@@ -104,9 +104,9 @@ Under WSL2 host experts read the same budget through `/dev/dxg`; it does not dep
 WSL2 is given, and without it they pin until the host refuses a part, then give up to 4 GiB of it
 back. The host images of the families with a context cache of their own (Gemma 4,
 Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next's) pin their budget
-(`--host-cache-mib`, 8 GiB by default) only while shared GPU memory keeps 1 GiB for later pins:
-at startup in parts of 1 GiB, and for Qwen3.8-Flash-Next's family the pages of two images at
-startup and the rest while the Engine idles. A pin the host refuses gives back at least 1 GiB of
+(`--host-cache-mib`, 8 GiB by default) only while shared GPU memory keeps 1 GiB for later pins.
+On Windows and WSL2, Qwen3.8-Flash-Next's family pins pages when it stores or restores images.
+The other families pin at startup in parts of 1 GiB. A pin the host refuses gives back at least 1 GiB of
 the pages no image holds; the budget shrinks to the pages that stayed pinned, and the startup log
 warns how much of it could not be pinned. Every Windows build offers `--wddm-evictable-budget`,
 which sizes the KV cache against the card's memory less the weights and a 512 MiB desktop floor
@@ -209,7 +209,7 @@ The `Native release` workflow builds two single-CUDA x64 packages with VS 2022 a
 
 | Toolkit | Device images available to each executable |
 |---|---|
-| CUDA 12.9.2 | `70;75;80;86;89` (Volta through Ada) |
+| CUDA 12.9.2 | `60;61;70;75;80;86;89` (Pascal through Ada) |
 | CUDA 13.4.3 | `75;80;86;89;120a` (Turing through consumer Blackwell) |
 
 Each Toolkit compiles its release objects in eight jobs. Every CUDA object retains the complete

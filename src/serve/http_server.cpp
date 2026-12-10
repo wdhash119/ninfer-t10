@@ -1,5 +1,6 @@
 #include "serve/http_server.h"
 #include "serve/openai_chat.h"
+#include "serve/systemone_transport.h"
 #include "serve/kvmem_metrics.h"
 #include "kvmem/monitor.hpp"
 #include "kvmem/monitor_hardware.hpp"
@@ -799,10 +800,17 @@ void HttpServer::register_routes() {
         register_post(endpoint, rerank);
         register_post(api_route_pattern(endpoint), rerank);
     }
-    register_post(api_route_pattern("/systemone"),
-                  [this](const httplib::Request& req, httplib::Response& res) {
-                      handle_decisions(req, res, DecisionDialect::SystemOne);
-                  });
+    const httplib::Server::Handler systemone = [this](const auto& req, auto& res) {
+        handle_decisions(req, res, DecisionDialect::SystemOne);
+    };
+    server_.Post(api_route_pattern("/systemone"),
+                 [this, systemone](const httplib::Request& req, httplib::Response& res,
+                                   const httplib::ContentReader& reader) {
+                     if (!read_coded_systemone_request(req, res, reader, options_.max_request_bytes,
+                                                       systemone)) {
+                         buffer_request_body(req, res, reader, systemone);
+                     }
+                 });
     register_post(api_route_pattern("/decisions"),
                   [this](const httplib::Request& req, httplib::Response& res) {
                       handle_decisions(req, res, DecisionDialect::OpenAI);

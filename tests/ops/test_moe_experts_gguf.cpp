@@ -33,6 +33,7 @@
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ninfer/ops/moe_experts.h"
+#include "ops/common/device_route.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
@@ -1198,6 +1199,12 @@ int main() {
         int failures       = 0;
         std::uint32_t seed = 4242;
         for (const auto& c : cases) { failures += run_case(c, seed++); }
+        {
+            Case prompt = cases.front();
+            prompt.tokens = {9, 33};
+            const ops::DeviceRouteForce force("gguf_moe_reduce/2560/10/unscaled", "vec4");
+            failures += run_case(prompt, seed++);
+        }
         failures += wide_call("iq3_xxs/iq4_nl", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL, seed++);
         failures += wide_call("mxfp4", QType::GGUF_MXFP4, QType::GGUF_MXFP4, seed++);
         failures += add_scaled(2560, 1, seed++);
@@ -1271,7 +1278,16 @@ int main() {
              30,
              true},
         };
-        for (const auto& c : a3b) { failures += run_case(c, seed++); }
+        {
+            ops::DeviceRouteForce prepared("gguf_shared_middle/q8_0/2048", "prepared");
+            for (const auto& c : a3b) { failures += run_case(c, seed++); }
+        }
+        {
+            Case prompt = a3b.back();
+            prompt.tokens = {9, 17};
+            const ops::DeviceRouteForce force("gguf_moe_reduce/2048/8/scaled", "vec2");
+            failures += run_case(prompt, seed++);
+        }
         failures +=
             wide_call("a3b iq3_xxs/iq4_nl", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL, seed++);
         // A prompt span's chunks in one call, as device experts run them: chunks of 512, 512 and

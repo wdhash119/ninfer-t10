@@ -18,6 +18,7 @@
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/moe_route.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/rmsnorm.h"
@@ -27,6 +28,7 @@
 #include "ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_plan.h"
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan.h"
 #include "ops/linear/common/route_table.h"
+#include "ops/linear/gguf/projection_shapes.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/gguf/gguf_mxfp8.h"
@@ -590,6 +592,43 @@ void calibrate_gguf_mxfp8(ops::DeviceRouteProfile& profile, Timer& timer,
     }
 }
 
+// Calibrate the single GGUF products separately from the grouped and fused launch paths.
+void calibrate_gguf_projection(ops::DeviceRouteProfile& profile, Timer& timer,
+                               const CalibrationOptions& options, QType type, int rows, int k) {
+    const std::string key = std::string("gguf_projection/") +
+                            (type == QType::GGUF_Q5_K ? "q5_k/" : "q8_0/") + std::to_string(rows) +
+                            "x" + std::to_string(k);
+    if (!key.starts_with(options.only)) { return; }
+    constexpr int width          = 8;
+    SyntheticWeight weight       = gguf_vector_weight(type, rows, k);
+    auto input                   = bf16_buffer(width * k);
+    auto out                     = bf16_buffer(width * rows);
+    const auto block             = gguf_block_shape(type);
+    const std::int64_t row_bytes = std::int64_t(k / block.elements) * block.bytes;
+    const auto format =
+        type == QType::GGUF_Q5_K ? ops::gguf::GgmlType::Q5_K : ops::gguf::GgmlType::Q8_0;
+    std::vector<DeviceBuffer> activations;
+    for (int cols = 1; cols <= width; ++cols) {
+        activations.emplace_back(ops::gguf::vector_activation_bytes(k, cols));
+        ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(input.p), k, cols,
+                                              nullptr, activations.back().p, nullptr);
+    }
+    const Family family{
+        key,
+        {3, 4, 5, 6, 7, 8},
+        [&](int cols, cudaStream_t stream) {
+            ops::gguf::vector_product(
+                format, weight.weight.qdata, row_bytes, rows, k, activations[cols - 1].p, cols,
+                {.bf16 = static_cast<__nv_bfloat16*>(out.p), .column_stride = rows}, stream);
+        },
+        [&](int cols) {
+            return std::pair<const void*, std::size_t>{out.p, std::size_t(rows) * cols};
+        },
+        {}};
+    auto bands = sweep(family, timer, options);
+    if (!bands.empty()) { profile.routes[key] = std::move(bands); }
+}
+
 void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
                            const CalibrationOptions& options) {
     constexpr std::int32_t max_tokens = 8;
@@ -818,6 +857,48 @@ void calibrate_gguf_moe_matrix(ops::DeviceRouteProfile& profile, Timer& timer,
         profile.routes[family.key] = std::move(bands);
         ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
     }
+}
+
+// Route two columns per block when they reproduce every router output word.
+void calibrate_router(ops::DeviceRouteProfile& profile, Timer& timer,
+                      const CalibrationOptions& options, int hidden) {
+    const std::string key = "moe_route/bf16/" + std::to_string(hidden);
+    if (!key.starts_with(options.only)) { return; }
+    constexpr int width = 8;
+    const int experts = hidden == 2048 ? 256 : 512, top = hidden == 2048 ? 8 : 10;
+    auto input = bf16_buffer(width * hidden);
+    auto bank  = bf16_buffer((experts + 1) * hidden);
+    const Tensor router(bank.p, DType::BF16, {hidden, experts});
+    const Tensor gate(static_cast<std::uint16_t*>(bank.p) + experts * hidden, DType::BF16,
+                      {hidden});
+    DeviceBuffer output((2 * top + 1) * width * sizeof(std::uint32_t));
+    DeviceBuffer counter(sizeof(std::uint32_t));
+    CUDA_CHECK(cudaMemset(counter.p, 0, counter.bytes));
+    WorkspaceArena work(ops::moe_route_workspace_bytes(width, experts));
+    const auto run = [&](int t, cudaStream_t stream) {
+        const Tensor x(input.p, DType::BF16, {hidden, t});
+        auto* base = static_cast<std::uint32_t*>(output.p);
+        Tensor ids(base, DType::I32, {top, t});
+        Tensor weights(base + top * t, DType::FP32, {top, t});
+        Tensor shared(base + 2 * top * t, DType::FP32, {t});
+        ops::moe_route(x, router, gate, work, ids, weights, shared, stream,
+                       static_cast<std::uint32_t*>(counter.p));
+    };
+    const Family family{key, {3, 4, 5, 6, 7, 8}, run, {}, {}};
+    for (const int t : family.widths) {
+        const auto result = [&] {
+            std::vector<std::uint32_t> bits((2 * top + 1) * t);
+            run(t, nullptr);
+            CUDA_CHECK(cudaMemcpy(bits.data(), output.p, bits.size() * sizeof(bits[0]),
+                                  cudaMemcpyDeviceToHost));
+            return bits;
+        };
+        const auto reference = result();
+        const ops::DeviceRouteForce force(key, "two_columns");
+        if (result() != reference) { throw std::runtime_error(key + ": router outputs differ"); }
+    }
+    auto bands = sweep(family, timer, options);
+    if (!bands.empty()) { profile.routes[key] = std::move(bands); }
 }
 
 // The fused hyper-connection write and read of a Qwen4 layer at a decode or verification call of one
@@ -1698,6 +1779,34 @@ void calibrate_groupwise(ops::DeviceRouteProfile& profile, Timer& timer,
     }
 }
 
+// The narrow native Q6 head of Qwen4-35B-A3B. Allocate its weights after the 5120-wide sweep.
+void calibrate_q6_head_2048(ops::DeviceRouteProfile& profile, Timer& timer,
+                            const CalibrationOptions& options) {
+    constexpr std::string_view key = "q6_head/248320x2048";
+    if (!key.starts_with(options.only)) { return; }
+    constexpr int rows = 248320, k = 2048, width = 8;
+    SyntheticWeight weight = row_split_weight(QType::Q6_G64_FP16, rows, k);
+    DeviceBuffer x         = bf16_buffer(k * width);
+    DeviceBuffer out       = bf16_buffer(rows * width);
+    const Family family{std::string(key),
+                        {1, 2, 3, 4, 5, 6, 7, 8},
+                        [&](std::int32_t cols, cudaStream_t stream) {
+                            const Tensor input(x.p, DType::BF16, {k, cols});
+                            Tensor output(out.p, DType::BF16, {rows, cols});
+                            ops::linear(input, weight.weight, output, stream);
+                        },
+                        [&](std::int32_t cols) {
+                            return std::pair<const void*, std::size_t>{out.p,
+                                                                       std::size_t(rows) * cols};
+                        },
+                        {}};
+    auto bands = sweep(family, timer, options);
+    if (!bands.empty()) {
+        profile.routes[family.key] = std::move(bands);
+        ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
+    }
+}
+
 // The NVFP4 fused projections: the A16 chain choice under the four `unified/nvfp4_*` keys, and the
 // mainloop choice of the int8 family under the four `nvfp4_int8_*` keys (--nvfp4-w4a8-int). Both
 // families are measured through the same dispatch the serving call takes, so the route table under
@@ -2435,9 +2544,9 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
     profile.multiprocessors = properties.multiProcessorCount;
     profile.origin          = "calibration";
     Timer timer(options);
-    // The families outside a Volta card's catalog (calibration/route_catalog.cpp) steer routes it
-    // never takes.
-    const bool projections = !ops::current_device_volta();
+    // The families outside a pre-Turing card's catalog (calibration/route_catalog.cpp) steer
+    // routes it never takes.
+    const bool projections = !ops::current_device_pre_turing();
     const bool gguf_only   = options.only.rfind("gguf_", 0) == 0;
     const bool attention   = projections && options.attention && !gguf_only;
     if (projections && options.ternary && !gguf_only) {
@@ -2447,8 +2556,17 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
     if (options.groupwise) {
         if (projections && !gguf_only) {
             calibrate_groupwise(profile, timer, options);
+            calibrate_q6_head_2048(profile, timer, options);
             calibrate_cublas_prefill(profile, timer, options);
             calibrate_q8_ksplit(profile, timer, options);
+        }
+        if (!gguf_only) {
+            for (int hidden : {2048, 2560}) { calibrate_router(profile, timer, options, hidden); }
+        }
+        calibrate_gguf_projection(profile, timer, options, QType::GGUF_Q5_K, 12288, 2048);
+        for (const auto& shape : ops::gguf::kQ8Projections) {
+            calibrate_gguf_projection(profile, timer, options, QType::GGUF_Q8_0, shape.rows,
+                                      shape.k);
         }
         calibrate_gguf_vector(profile, timer, options);
         calibrate_gguf_mxfp8(profile, timer, options);
@@ -2480,7 +2598,9 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
         }
     }
     if (projections && options.nvfp4 && !gguf_only) { calibrate_nvfp4_fused(profile, timer, options); }
-    if (options.linear_attention && !gguf_only) { calibrate_linear_attention(profile, timer, options); }
+    if (options.linear_attention && !gguf_only && !ops::current_device_pascal()) {
+        calibrate_linear_attention(profile, timer, options);
+    }
     if (attention) {
         calibrate_attention(profile, timer, options, KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
                             "rk8v4");

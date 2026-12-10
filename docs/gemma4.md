@@ -466,6 +466,20 @@ sliding block's window, its full-attention block the target's last full-attentio
 the argmax of its head as the draft; the post-projection of its final state is the next step's
 hidden state. The chain runs from one CUDA graph per batch and width.
 
+With `--spec mtp --draft-min-p P`, verification keeps the prefix through the first proposal whose
+absolute probability under the assistant is at most P. For sampled proposals this uses the
+chosen token's probability under the original logits. A single row with a single-device draft head
+in a CUDA graph skips the remaining assistant steps on the GPU. Eager execution, batched rows and
+a divided draft head trim the prefix after drafting. The default floor is zero.
+
+On an RTX 3090 at 350 W, the QAT Q4_0 26B-A4B model served 14 requests, one at a time, of up
+to 400 output tokens with an 8-token context lookup. For two greedy drafts, throughput in the
+order zero / 0.5 / 0.5 / zero was 307.19 / 311.95 / 311.93 / 307.29 tok/s. At four drafts,
+zero and 0.5 gave 285.71 and 309.17 tok/s for greedy decoding, 285.42 and 311.84 tok/s with
+Gumbel sampling (temperature 0.7, top-k 20, top-p 0.95). Each pair produced the same 14 texts.
+Three greedy requests at each width and two sampled requests slowed down. The largest drops
+were 0.6%, 0.4% and 0.8% respectively.
+
 The target then runs the anchor and the drafts of every speculating request as decode rows of one
 pass: a request decoding alone takes the configured drafts, two or three decoding at once take one
 draft each, and four or more decode plainly (see the measurements below). The
@@ -579,8 +593,33 @@ text word for word at 466.3-474.9 tok/s against 298.7-304.8 with the assistant a
 350 W, device experts, greedy, thinking off, two server starts each, December 5, 2026); a story, a
 Python function and a summary of a 2,000-token text decoded within 0.3% of the assistant alone, the
 same bytes. At two drafts a round the copy decoded at 358.0, and `--lookup-ngram 4` cost 7% on the
-Python function (287.0 against 308.5). Gemma 4 drafts without `--spec` only with host or disk
-experts, where the lookup was not measured, so the default adds none.
+Python function (287.0 against 308.5).
+
+With host or disk experts, an artifact with the assistant uses three drafts per round by default.
+With device experts, 26B-A4B uses two drafts per round at `--max-concurrency 1` on one GPU.
+This setting also uses `--lookup-ngram 8`, which cost 0.5% on the 14 prompts below (640.8-641.2 against 637.5 tok/s on
+an RTX 5090, the same answers); it was not measured on the 31B or with host or disk experts, whose
+default adds none. The assistant takes device memory that a start without it leaves to the context;
+`--spec none` leaves it out.
+
+26B-A4B, 14 prompts of up to 400 greedy output tokens, int8 KV, one request on one GPU,
+December 8, 2026. Each cell gives aggregate decode tokens per second for one server start.
+The baseline is master after PR 705. The revised build includes the
+[grouped expert products](gguf.md#products) and the device default above. The reasoning and
+answer bytes matched on every prompt across both builds and all three settings.
+
+| Setting | RTX 3090 baseline | RTX 3090 revised | RTX 5090 baseline | RTX 5090 revised |
+|---|---:|---:|---:|---:|
+| `--spec none` | 201.8 | 193.9 | 457.2 | 456.1 |
+| Automatic | 190.3 | 253.0 | 456.9 | 635.9 |
+| `--spec mtp --draft-tokens 2` | 215.8 | 251.6 | 589.5 | 640.3 |
+
+The two baseline settings without an explicit drafter both decoded without drafts. On the RTX 3090
+their rates differed by 11.5 tok/s across the two starts.
+In a repeat in revised/baseline/baseline/revised order, the same RTX 3090 measured
+186.5/189.0/188.7/188.1 tok/s without drafts and 252.0/189.4/188.8/251.6 with automatic
+drafting. The RTX 5090 measured 457.3/457.8/457.8/457.4 and 637.2/457.8/457.5/636.6,
+respectively. Every prompt matched across the four runs in each setting.
 
 A round of three drafts costs about two decode steps of GPU time (an `nsys` trace at 512 tokens of
 context: the verification pass 8.0 ms against 4.7 ms for one token, the three draft steps 1.3 ms).

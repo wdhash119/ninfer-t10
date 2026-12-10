@@ -121,6 +121,9 @@ void test_compiled_table_parses() {
 // The code tier a compiled entry's card runs (its hardware class ends in its compute capability).
 ninfer::ops::DeviceTier compiled_entry_tier(const std::string& hardware_class) {
     using ninfer::ops::DeviceTier;
+    if (hardware_class.ends_with("-sm60") || hardware_class.ends_with("-sm61")) {
+        return DeviceTier::Pascal;
+    }
     if (hardware_class.ends_with("-sm70")) { return DeviceTier::Volta; }
     if (hardware_class.ends_with("-sm75")) { return DeviceTier::Turing; }
     if (hardware_class.ends_with("-sm120")) { return DeviceTier::Blackwell; }
@@ -161,8 +164,8 @@ void test_compiled_table_names_catalog_schedules() {
         }
     }
     using ninfer::ops::DeviceTier;
-    for (const DeviceTier tier :
-         {DeviceTier::Volta, DeviceTier::Turing, DeviceTier::Ampere, DeviceTier::Blackwell}) {
+    for (const DeviceTier tier : {DeviceTier::Pascal, DeviceTier::Volta, DeviceTier::Turing,
+                                  DeviceTier::Ampere, DeviceTier::Blackwell}) {
         const std::string& digest = ninfer::calibration::calibration_route_catalog_digest(tier);
         expect(digest.size() == 16 &&
                    digest.find_first_not_of("0123456789abcdef") == std::string::npos,
@@ -173,11 +176,13 @@ void test_compiled_table_names_catalog_schedules() {
     expect(ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Ampere) ==
                ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Blackwell),
            "a 12.0 card has one route catalog whichever tier runs it");
-    expect(ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Turing) !=
+    expect(ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Pascal) !=
+                   ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Volta) &&
+               ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Turing) !=
                    ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Ampere) &&
                ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Volta) !=
                    ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Turing),
-           "the Volta, Turing and Ampere catalogs differ");
+           "the Pascal, Volta, Turing and Ampere catalogs differ");
 }
 
 // The cards that ship a measured profile, by the name and compute capability the driver reports, so
@@ -253,6 +258,8 @@ void test_builtin_parts() {
         {"Quadro RTX 6000", 7, 5, 72},
         {"Quadro RTX 8000", 7, 5, 72},
         {"Tesla T4", 7, 5, 40},
+        {"NVIDIA GeForce GTX 1080 Ti", 6, 1, 28},
+        {"Tesla P40", 6, 1, 30},
     };
     for (const Part& part : parts) {
         const auto found = ninfer::runtime::find_device_route_profile(

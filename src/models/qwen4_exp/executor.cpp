@@ -30,6 +30,7 @@
 #include "models/qwen4_exp/ngram_table.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "ninfer/ops/argmax.h"
+#include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/cast.h"
 #include "ninfer/ops/causal_conv1d_silu.h"
 #include "ninfer/ops/embedding.h"
@@ -55,6 +56,7 @@
 #include "ninfer/ops/rmsnorm_rope.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
+#include "ninfer/request.h"
 #include "ninfer/ops/scatter.h"
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/silu_mul.h"
@@ -859,28 +861,11 @@ struct SequenceState {
     std::int32_t rope_delta = 0;
 };
 
-// The CUDA Graphs of one pass shape of a single sequence, or of a batch of several, which every
-// sequence or batch of that size shares: a graph per segment (a decode step, a verification at one
-// width) or one (a draft chain on one device with every expert there, a draft step). The first run
-// of the shape is eager, so every lazy initialization of the ops it reaches happens outside a
-// capture; the next run captures the graphs for its sequences, and a run of others captures their
-// pass and updates them in place: its nodes are the same kernels and copies over the other
-// sequences' states. They read the
-// tokens, their positions and n-gram rows from the ranks' staged planes, so they stay valid across
-// positions and resets.
-struct PassGraphs {
-    bool eager = false; // never captured: the device had no room
-    std::vector<DecodeGraphExecutable> graphs;
-    const SequenceState* sequence = nullptr; // the sequence a chain's graph runs
-    std::vector<const SequenceState*> batch; // the sequences a pass's graphs run, by row
-    std::uint32_t runs = 0;
-};
-
 // Consecutive layers on one rank, in pass order. The first segment also embeds the tokens, the
 // segment on the head rank after the last layer also runs the final mixer and the head. A rank's
 // first PLE layer starts a segment (`rows`) before which the pass uploads the n-gram rows, so the
 // layers before it run while the rows are read. A run of layers splits into segments of
-// kSegmentLayers layers, then twice as many each time: a captured segment is one CUDA Graph, and
+// kSegmentLayers layers, normally doubling each time: a captured segment is one CUDA Graph, and
 // the device starts a graph only once its launch has submitted every node (about 1.8 us a kernel on
 // a 4090: 2.9 ms for a 44-layer verification), so a short first graph lets the device run while the
 // host launches the rest, and the longer ones after it are launched before it is done.
@@ -888,6 +873,20 @@ struct Segment {
     std::size_t rank  = 0;
     std::size_t begin = 0, end = 0; // layers
     bool embed = false, head = false, rows = false;
+};
+
+// The CUDA Graphs of one pass shape of a single sequence, or of a batch of several, which every
+// sequence or batch of that size shares: a graph per segment (a decode step, a verification at one
+// width) or one (a draft chain on one device with every expert there, a draft step). The first run
+// is eager so lazy Op initialization happens outside capture. Later captures for different
+// sequences update the same graphs, which read the pass inputs from the ranks' staged planes.
+struct PassGraphs {
+    bool eager = false; // never captured: the device had no room
+    std::vector<DecodeGraphExecutable> graphs;
+    std::span<const Segment> segment_plan; // also gives each graph's rank at teardown
+    const SequenceState* sequence = nullptr; // the sequence a chain's graph runs
+    std::vector<const SequenceState*> batch; // the sequences a pass's graphs run, by row
+    std::uint32_t runs = 0;
 };
 
 // One wait for the n-gram rows on the stream of the rank that reads them: `wanted` completes when
@@ -1247,6 +1246,7 @@ struct Executor::Impl {
     // RoPE axes and LoopCD lane.
     static constexpr std::uint64_t kStagedWords = 8;
     std::vector<Segment> segments;
+    std::vector<Segment> short_verify_segments;
     std::vector<RankState> ranks;
     std::vector<SequenceState> sequences;
     ImageFloors image_floors;
@@ -1341,6 +1341,9 @@ struct Executor::Impl {
     std::optional<DFlash2Operands> dflash2_operands;
     MaskedDrafter drafter;
     Projection dflash2_head;
+    std::vector<Projection> dflash2_rank_heads;
+    std::int32_t dflash2_head_columns      = 0;
+    static constexpr int kDFlashCandidates = 16;
     std::unique_ptr<DraftMentions> mentions; // beside a proposal head's rows
     // The rows of the head DFlash2's drafts take and, for the proposal head, the token of each.
     std::int32_t dflash2_head_rows       = 0;
@@ -1468,8 +1471,7 @@ struct Executor::Impl {
     // The columns rank 0's whole head projects at once (run_whole_head): the most, halving from
     // max_logit_rows, that fit in the workspace rank 0 needs anyway, and at least head_columns.
     std::int32_t whole_columns = 0;
-    // The MTP block's read of its stack, from rank 0 to each rank after the first, whose rows of
-    // the head a draft projects too (run_divided_mtp_head).
+    // Rank zero sends the MTP or DFlash2 draft columns to the other vocabulary shards.
     std::vector<StageLink> draft_links;
 
     // Host-resident experts, wide calls: a layer's routed experts that the cache does not hold are
@@ -1834,7 +1836,8 @@ struct Executor::Impl {
         }
         const auto reset_segments = [&](PassGraphs& shape) {
             for (std::size_t i = 0; i < shape.graphs.size(); ++i) {
-                RankBinding bind(device, tensor() ? group_begin(segments[i].rank) : segments[i].rank);
+                RankBinding bind(device, tensor() ? group_begin(shape.segment_plan[i].rank)
+                                                  : shape.segment_plan[i].rank);
                 shape.graphs[i].reset();
             }
         };
@@ -2907,12 +2910,36 @@ struct Executor::Impl {
             add_mentions(dflash2_head_rows, dflash2_head_ids);
         } else {
             dflash2_head_rows = static_cast<std::int32_t>(config.vocab_size);
-            dflash2_head      = make_projection(
-                std::vector{model.input(model.weights().output_head, "dflash2/final_hidden")});
+            if (tensor()) {
+                const auto& shares = model.weights().head_shares;
+                for (std::size_t r = 0; r < device.size(); ++r) {
+                    RankBinding rank(device, r);
+                    dflash2_rank_heads.push_back(make_projection(
+                        std::vector{model.input(shares[r], "dflash2/final_hidden")}));
+                }
+                dflash2_head_columns =
+                    std::min(head_columns,
+                             static_cast<std::int32_t>(options.draft_tokens * options.sequences));
+            } else {
+                dflash2_head = make_projection(
+                    std::vector{model.input(model.weights().output_head, "dflash2/final_hidden")});
+            }
         }
         assign_taps(c.target_layer_ids);
         tap_reads        = c.dflash2->feature == qwen3_5::DFlash2Config::Feature::AttentionRead;
         dflash2_operands = std::move(p);
+    }
+
+    // Shard-local logits and projection or selection scratch, alongside the exchanged candidates
+    // and (on a receiving rank) the drafter's final hidden columns.
+    [[nodiscard]] std::size_t dflash2_shard_workspace(std::size_t r) const {
+        const auto cols  = dflash2_head_columns;
+        const auto lists = r == 0 ? device.size() : std::size_t(1);
+        return round_up(lists * kDFlashCandidates * cols * sizeof(std::int64_t)) +
+               round_up(head_rows(r) * cols * 2) +
+               (r == 0 ? 0 : round_up(std::uint64_t(config.hidden_size) * cols * 2)) +
+               std::max(projection_workspace(dflash2_rank_heads[r], cols),
+                        ops::candidate_topk_workspace_capacity_bytes(cols));
     }
 
     // The standalone DSpine drafter's head (the text's own use of the whole head on the head
@@ -3125,6 +3152,7 @@ struct Executor::Impl {
     }
 
     void plan_segments() {
+        std::vector<Segment> ranges;
         std::vector<bool> ple_seen(device.size(), false);
         bool first_ple = true;
         Segment current{.rank = 0, .begin = 0, .end = 0, .embed = true};
@@ -3136,37 +3164,43 @@ struct Executor::Impl {
                 if (std::exchange(first_ple, false)) { rows_rank = rank; }
             }
             if (rank != current.rank || rows) {
-                if (current.end > current.begin || current.embed) { segments.push_back(current); }
+                if (current.end > current.begin || current.embed) { ranges.push_back(current); }
                 current = Segment{.rank = rank, .begin = i, .end = i, .rows = rows};
             }
             current.end = i + 1;
         }
         if (current.rank != model.head_stage()) {
-            segments.push_back(current);
+            ranges.push_back(current);
             current =
                 Segment{.rank = model.head_stage(), .begin = layers.size(), .end = layers.size()};
         }
         current.head = true;
-        segments.push_back(current);
+        ranges.push_back(current);
         // Launch-sized pieces; a boundary writes the stack before the next layer reads it, the
         // rounding the fused write-read takes (hyper_connection_write_read).
-        std::vector<Segment> pieces;
-        for (const Segment& segment : segments) {
-            Segment piece    = segment;
-            std::size_t most = kSegmentLayers;
-            while (piece.end - piece.begin > most) {
-                Segment first = piece;
-                first.end     = piece.begin + most;
-                first.head    = false;
-                most *= 2;
-                pieces.push_back(first);
-                piece.begin = first.end;
-                piece.embed = false;
-                piece.rows  = false;
+        const auto split = [&](std::vector<Segment>& pieces, bool grow) {
+            for (Segment piece : ranges) {
+                std::size_t most = kSegmentLayers;
+                while (piece.end - piece.begin > most) {
+                    Segment first = piece;
+                    first.end     = piece.begin + most;
+                    first.head    = false;
+                    pieces.push_back(first);
+                    piece.begin = first.end;
+                    piece.embed = false;
+                    piece.rows  = false;
+                    if (grow) { most *= 2; }
+                }
+                pieces.push_back(piece);
             }
-            pieces.push_back(piece);
+        };
+        split(segments, true);
+        // On one Blackwell device, growing graphs can delay the host service's copies while
+        // another GPU client runs. Keep its verification graphs at most six layers long.
+        if (device.size() == 1 && model.options().experts == ExpertResidency::Host &&
+            ops::device_tier(device.device_ids().front()) == ops::DeviceTier::Blackwell) {
+            split(short_verify_segments, false);
         }
-        segments = std::move(pieces);
     }
 
     // The workspace of `rank`'s calls; without `lent`, of all but what runs while the expert cache
@@ -3321,6 +3355,18 @@ struct Executor::Impl {
                 projected = std::max(projected, projection_workspace(draft, head_columns));
             }
             bytes = std::max(bytes, projected + gather);
+            if (mtp) {
+                const int cols   = std::min(head_columns, static_cast<int>(options.sequences));
+                const int picks  = options.sampled_drafts ? kSamplingTopKCap : 1;
+                const auto lists = rank == head_rank ? parts() : std::size_t(1);
+                const auto keys =
+                    round_up(std::uint64_t(cols) * picks * lists * sizeof(std::int64_t));
+                const auto sort =
+                    options.sampled_drafts
+                        ? ops::draft_shard_workspace_bytes(static_cast<int>(head_rows(rank)), cols)
+                        : 0;
+                bytes = std::max<std::size_t>(bytes, gather + keys + sort);
+            }
             if (rank == head_rank) {
                 bytes = std::max(bytes, projection_workspace(whole_head,
                                                              std::max(head_columns, whole_columns)));
@@ -3332,30 +3378,39 @@ struct Executor::Impl {
         if (options.dspine && verify_width > 0 && rank == model.head_rank()) {
             const dspine::Model& spine = *model.dspine();
             const auto s               = static_cast<std::int32_t>(options.sequences);
-            const auto w               = static_cast<std::int32_t>(verify_width);
+            const auto proposal_width  = static_cast<std::int32_t>(options.draft_tokens + 1);
             const std::uint32_t window = drafter_window();
-            const auto prepare = dspine::Drafter::prepare_columns(spine, s, w);
+            const auto prepare = dspine::Drafter::prepare_columns(spine, s, proposal_width);
             bytes              = std::max(
                 {bytes,
                  dspine::Drafter::proposal_workspace_bytes(
-                     spine, DType::BF16, window, options.max_context, w, s,
-                     projection_workspace(dflash2_head, (w - 1) * s)),
+                     spine, DType::BF16, window, options.max_context, proposal_width, s,
+                     projection_workspace(dflash2_head, (proposal_width - 1) * s)),
                  dspine::Drafter::context_workspace_bytes(
                      spine, window, static_cast<std::int32_t>(planned_feature_columns()), 1),
-                 dspine::Drafter::context_workspace_bytes(spine, window, w, s),
+                 dspine::Drafter::context_workspace_bytes(
+                     spine, window, static_cast<std::int32_t>(verify_width), s),
                  dspine::Drafter::prepare_workspace_bytes(
-                     spine, DType::BF16, s, w, projection_workspace(dflash2_head, prepare))});
+                     spine, DType::BF16, s, proposal_width, projection_workspace(dflash2_head, prepare))});
+        }
+        if (dflash2_head_columns && rank > 0) {
+            bytes = std::max(bytes, dflash2_shard_workspace(rank));
         }
         if (dflash2_operands && rank == model.head_rank()) {
             const auto masks = static_cast<std::int32_t>(options.draft_tokens * options.sequences);
-            bytes = std::max(bytes,
-                             DFlash2Drafter::workspace_bytes(
-                                 *dflash2_operands, *model.dflash2_config(), config.hidden_size,
-                                 static_cast<std::uint32_t>(dflash2_head_rows),
-                                 static_cast<std::int32_t>(options.sequences),
-                                 static_cast<std::int32_t>(verify_width),
-                                 static_cast<std::int32_t>(planned_feature_columns()),
-                                 options.max_context, draft_logits_workspace(dflash2_head, masks)));
+            const auto selection =
+                dflash2_head_columns
+                    ? dflash2_shard_workspace(rank)
+                    : round_up(std::uint64_t(dflash2_head_rows) * masks * 2) +
+                          std::max(draft_logits_workspace(dflash2_head, masks),
+                                   ops::candidate_topk_workspace_capacity_bytes(masks));
+            bytes =
+                std::max(bytes, DFlash2Drafter::workspace_bytes(
+                                    *dflash2_operands, *model.dflash2_config(), config.hidden_size,
+                                    static_cast<std::int32_t>(options.sequences),
+                                    static_cast<std::int32_t>(options.draft_tokens + 1),
+                                    static_cast<std::int32_t>(planned_feature_columns()),
+                                    options.max_context, selection));
             if (tap_reads) {
                 // A tap's attention read of its feature columns and their mixed input
                 // (capture_tap).
@@ -3620,7 +3675,10 @@ struct Executor::Impl {
             if (r != head) {
                 head_links[r] = std::make_unique<StageLink>(
                     device, r, head,
-                    StageLinkOptions{.slot_bytes = head_rows(r) * std::size_t(head_columns) * 2});
+                    StageLinkOptions{.slot_bytes =
+                        std::max<std::size_t>(head_rows(r) * std::size_t(head_columns) * 2,
+                                              std::size_t(dflash2_head_columns) * kDFlashCandidates *
+                                                  sizeof(std::int64_t))});
             }
         }
         if (mtp) {
@@ -3645,11 +3703,12 @@ struct Executor::Impl {
             }
         }
         for (std::size_t r = 1; r < device.size(); ++r) {
-            if (mtp) {
+            if (mtp || dflash2_head_columns) {
                 draft_links.emplace_back(
                     device, 0, r,
-                    StageLinkOptions{.slot_bytes =
-                                         std::size_t(config.hidden_size) * options.sequences * 2});
+                    StageLinkOptions{.slot_bytes = std::size_t(config.hidden_size) * 2 *
+                                                   (mtp ? options.sequences
+                                                        : std::uint32_t(dflash2_head_columns))});
             }
         }
     }
@@ -4273,12 +4332,12 @@ struct Executor::Impl {
         RankBinding bind(device, head);
         const std::size_t s    = options.sequences;
         const std::size_t k    = options.draft_tokens;
-        const std::size_t w    = verify_width;
+        const std::size_t proposal_width = k + 1;
         const DrafterGeometry g = drafter_geometry();
         const std::size_t rows = std::size_t(g.taps) * std::size_t(config.hidden_size);
         feature_columns        = planned_feature_columns();
         features               = DeviceBuffer(rows * feature_columns * 2);
-        feature_rows           = DeviceBuffer(rows * w * s * 2);
+        feature_rows           = DeviceBuffer(rows * verify_width * s * 2);
         LayoutBuilder builder;
         const auto layout = plan_cyclic_kv_cache(builder, g.layers, drafter_window(), g.kv_heads,
                                                  g.head_dim, static_cast<std::int32_t>(s));
@@ -4291,8 +4350,8 @@ struct Executor::Impl {
         // confidences [K, S]; context calls: positions, then counts and lanes (staged together).
         const std::size_t r = io_region(s);
         const std::array<std::size_t, 13> regions{
-            r, r, r, r, io_region(w * s), io_region(w * s), io_region(k * s),
-            io_region(16 * k * s), io_region(16 * k * s), io_region(k * s),
+            r, r, r, r, io_region(proposal_width * s), io_region(proposal_width * s),
+            io_region(k * s), io_region(16 * k * s), io_region(16 * k * s), io_region(k * s),
             io_region(feature_columns), r, r};
         std::size_t total = 0;
         for (const std::size_t bytes : regions) { total += bytes; }
@@ -4353,19 +4412,28 @@ struct Executor::Impl {
                 Tensor(dspine_table.p, DType::BF16,
                        {static_cast<std::int32_t>(c.rank), static_cast<std::int32_t>(c.vocab_size)}),
                 drafter_window(), options.max_context, static_cast<std::int32_t>(s),
-                static_cast<std::int32_t>(w));
+                static_cast<std::int32_t>(proposal_width));
             RankState& rank = ranks[head];
             spine->prepare(*rank.workspace, rank.stream);
             CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
             drafter = MaskedDrafter(std::move(spine), std::move(views));
             memory.ranks[head].state_bytes += dspine_table.bytes;
         } else {
+            DFlash2Head draft_head;
+            draft_head.rows = dflash2_head_rows;
+            draft_head.ids  = dflash2_head_ids;
+            if (dflash2_head_columns) {
+                draft_head.select_shards = [this](const Tensor& hidden, Tensor& ids, Tensor& scores,
+                                                  WorkspaceArena& ws, cudaStream_t stream) {
+                    select_dflash2_shards(hidden, ids, scores, ws, stream);
+                };
+            } else {
+                draft_head.project = head_projection;
+            }
             drafter = MaskedDrafter(std::make_unique<DFlash2Drafter>(
                 std::move(*dflash2_operands), *model.dflash2_config(), config.hidden_size,
                 config.vocab_size, domain, std::move(views), options.max_context,
-                DFlash2Head{.project = head_projection,
-                            .rows    = dflash2_head_rows,
-                            .ids     = dflash2_head_ids}));
+                std::move(draft_head)));
             dflash2_operands.reset();
         }
         memory.ranks[head].state_bytes += ring_backing.bytes;
@@ -8182,7 +8250,8 @@ struct Executor::Impl {
     // Whether a pass over `parts`, `t` tokens in all (a decode step, or a verification while
     // `verifying`), runs from the graphs of `shape`, a graph per segment: false at the shape's
     // first run, else they are captured, or updated, for the parts' sequences (PassGraphs).
-    bool bind_segments(PassGraphs& shape, std::span<const Part> parts, std::int32_t t) {
+    bool bind_segments(PassGraphs& shape, std::span<const Segment> plan,
+                       std::span<const Part> parts, std::int32_t t) {
         if (shape.eager || (shape.graphs.empty() && shape.runs++ == 0)) { return false; }
         const auto runs = [](const SequenceState* sequence, const Part& part) {
             return sequence == part.sequence;
@@ -8191,9 +8260,10 @@ struct Executor::Impl {
                                                 parts.begin(), parts.end(), runs)) {
             return true;
         }
-        shape.graphs.resize(segments.size());
-        for (std::size_t i = 0; i < segments.size(); ++i) {
-            const Segment& segment = segments[i];
+        shape.segment_plan = plan;
+        shape.graphs.resize(plan.size());
+        for (std::size_t i = 0; i < plan.size(); ++i) {
+            const Segment& segment = plan[i];
             const std::size_t leader = tensor() ? group_begin(segment.rank) : segment.rank;
             RankBinding bind(device, leader);
             DecodeGraphDefinition definition;
@@ -8323,11 +8393,14 @@ struct Executor::Impl {
                             : verify_graph ? &verify_graphs.at(std::size_t(t))
                             : batched != batch_verify_graphs.end() ? &batched->second
                                                                    : nullptr;
-        const bool replay = shape != nullptr && bind_segments(*shape, parts, t);
-        for (std::size_t i = 0; i < segments.size(); ++i) {
-            const Segment& segment = segments[i];
+        const bool short_verify = verify_graph && !short_verify_segments.empty() &&
+                                  served_by_misses(t) && misses->service_submits(t);
+        const std::span<const Segment> plan = short_verify ? short_verify_segments : segments;
+        const bool replay = shape != nullptr && bind_segments(*shape, plan, parts, t);
+        for (std::size_t i = 0; i < plan.size(); ++i) {
+            const Segment& segment = plan[i];
             if (async_stage1 && segment.rank == 1) {
-                cross_group(segments[i - 1].rank, segment.rank, t, true, slot, false);
+                cross_group(plan[i - 1].rank, segment.rank, t, true, slot, false);
                 Stage1Job job;
                 job.slot            = slot;
                 job.part_slots      = std::move(slots_vec);
@@ -8339,11 +8412,11 @@ struct Executor::Impl {
                 for (Part& part : job.parts) { part.base_position = part.sequence->position; }
                 const std::size_t stage_begin = tensor() ? group_begin(1) : 1;
                 const std::size_t stage_ranks = tensor() ? model.tensor_group_size() : 1;
-                for (std::size_t j = i; j < segments.size(); ++j) {
-                    if (segments[j].rank != 1) {
+                for (std::size_t j = i; j < plan.size(); ++j) {
+                    if (plan[j].rank != 1) {
                         throw std::logic_error("qwen4_exp: unexpected non-stage1 trailing segment");
                     }
-                    if (segments[j].rows && table) {
+                    if (plan[j].rows && table) {
                         job.has_rows = true;
                         for (std::size_t d = 0; d < stage_ranks; ++d) {
                             RankBinding rows(device, stage_begin + d);
@@ -8355,8 +8428,8 @@ struct Executor::Impl {
                 submit_stage1(std::move(job));
                 break;
             }
-            if (i > 0 && segments[i - 1].rank != segment.rank) {
-                cross_group(segments[i - 1].rank, segment.rank, t, pipelined, slot);
+            if (i > 0 && plan[i - 1].rank != segment.rank) {
+                cross_group(plan[i - 1].rank, segment.rank, t, pipelined, slot);
             }
             const std::size_t stage_begin = tensor() ? group_begin(segment.rank) : segment.rank;
             const std::size_t stage_ranks = tensor() ? model.tensor_group_size() : 1;
@@ -8385,7 +8458,7 @@ struct Executor::Impl {
                 run_segment(parts, segment, t, logit_rows);
             }
             if (seg_pipelined &&
-                (i + 1 == segments.size() || segments[i + 1].rank != segment.rank)) {
+                (i + 1 == plan.size() || plan[i + 1].rank != segment.rank)) {
                 for (std::size_t d = 0; d < stage_ranks; ++d) {
                     RankBinding rbind(device, stage_begin + d);
                     CUDA_CHECK(cudaEventRecord(ranks[stage_begin + d].stack_consumed[slot],
@@ -9693,7 +9766,7 @@ struct Executor::Impl {
         warming = false;
     }
 
-    // The widths at which rounds of two to kBatchGraphRows block-drafted sequences verify
+    // The widths at which rounds of one to kBatchGraphRows block-drafted sequences verify
     // (Executor::batch_widths), each captured and timed over `batch`, which the warm-up fed: one
     // draft a sequence, as many tokens as fill one and two expert calls of kVectorTokens columns,
     // and every draft. A shape whose capture could leave the device less than kGraphReserve stays
@@ -9714,7 +9787,8 @@ struct Executor::Impl {
             }
             return true;
         };
-        for (std::size_t b = 2; b <= std::min<std::size_t>(batch.size(), kBatchGraphRows); ++b) {
+        for (std::size_t b = 1; b <= std::min<std::size_t>(batch.size(), kBatchGraphRows); ++b) {
+            if (b == 1 && (options.draft_min_p <= 0.0F || full <= 2)) { continue; }
             const auto rows = batch.first(b);
             if (!std::all_of(rows.begin(), rows.end(), [&](std::uint32_t s) {
                     return can_draft(s) && sequences.at(s).position + full <= options.max_context;
@@ -9724,6 +9798,12 @@ struct Executor::Impl {
             const auto rows_n = static_cast<std::uint32_t>(b);
             std::vector<std::uint32_t> widths{2, std::uint32_t(kVectorTokens) / rows_n,
                                               2 * std::uint32_t(kVectorTokens) / rows_n, full};
+            // The one-sequence graphs already exist. Measure every permitted width
+            // because the next column can cross a kernel or graph boundary.
+            if (b == 1) {
+                widths.clear();
+                for (std::uint32_t width = 2; width <= full; ++width) { widths.push_back(width); }
+            }
             for (std::uint32_t& width : widths) { width = std::clamp(width, 2U, full); }
             std::sort(widths.begin(), widths.end());
             widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
@@ -9746,12 +9826,12 @@ struct Executor::Impl {
                 return least;
             };
             std::vector<std::int32_t> drafts(b * options.draft_tokens);
-            if (options.cuda_graphs) {
+            if (b > 1 && options.cuda_graphs) {
                 batch_proposals[{b, std::int32_t(full)}].eager = !room();
             }
             const double proposal = timed([&] { draft(rows, std::span(tokens).first(b), drafts); });
             for (const std::uint32_t width : widths) {
-                if (options.cuda_graphs) {
+                if (b > 1 && options.cuda_graphs) {
                     batch_verify_graphs[{b, std::int32_t(width)}].eager = !room();
                 }
                 batch_widths[b].push_back(
@@ -10570,7 +10650,22 @@ struct Executor::Impl {
         }
         Tensor logits(rank.logits, DType::BF16, {static_cast<std::int32_t>(config.vocab_size), n});
         if (tensor()) {
-            run_divided_mtp_head(mixed);
+            // The multi-block sampler and the rank shortlists use the same total-order keys.
+            // Keep the full logits when the caller also reads a probability or runner-up, or a
+            // small shard's existing link carries fewer bytes than its shortlist.
+            const int picks = sampled_step < 0 ? 1 : kSamplingTopKCap;
+            const auto payload =
+                std::size_t(std::min(head_columns, n)) * picks * sizeof(std::int64_t);
+            const bool ids_only =
+                !second && !logprobs &&
+                (sampled_step < 0 || ops::sampling_workspace_capacity_bytes(domain, n, n) != 0) &&
+                std::all_of(head_links.begin(), head_links.end(),
+                            [&](const std::unique_ptr<StageLink>& link) {
+                                // A rank outside the head's group has no link of its own.
+                                return !link || link->slot_bytes() >= payload;
+                            });
+            run_divided_mtp_head(mixed, ids_only ? out : nullptr, sampled_step);
+            if (ids_only) { return; }
         } else {
             project(mtp->head, mixed, logits, ws, s);
         }
@@ -10654,7 +10749,7 @@ struct Executor::Impl {
     // projects its rows of the head, and rank 0 places its rows and every other rank's, which come
     // over that rank's head link, into the logits, head_columns columns at a time. The other
     // ranks' streams fork from rank 0's and join it again, so a captured draft spans every rank.
-    void run_divided_mtp_head(const Tensor& mixed) {
+    void run_divided_mtp_head(const Tensor& mixed, std::int32_t* ids, int sampled_step) {
         const std::size_t n        = parts();
         const std::size_t base     = head_group_begin();
         const std::size_t lead     = model.head_rank() - base;
@@ -10677,6 +10772,16 @@ struct Executor::Impl {
         const auto on      = [&](std::size_t r, const auto& f) {
             RankBinding bind(device, base + r);
             f(ranks[base + r]);
+        };
+        const int picks        = sampled_step < 0 ? 1 : kSamplingTopKCap;
+        const auto select_keys = [&](const Tensor& part, int first, Tensor& keys, RankState& rank) {
+            const int valid = std::clamp(domain - first, 0, part.ne[0]);
+            if (sampled_step < 0) {
+                Tensor best = keys.view({part.ne[1]});
+                ops::argmax_shard(part, first, valid, best, rank.stream);
+            } else {
+                ops::draft_shard_candidates(part, first, valid, keys, *rank.workspace, rank.stream);
+            }
         };
         if (std::size_t(columns) > options.sequences) {
             throw std::logic_error("qwen4_exp: a divided draft head reads one column a sequence");
@@ -10711,7 +10816,14 @@ struct Executor::Impl {
                     Tensor part(rank.logits, DType::BF16, {rows_of(r), count});
                     project(mtp->rank_heads.at(r - 1), input(r), part, *rank.workspace,
                             rank.stream);
-                    head_links[base + r]->send(part.data, part.bytes(), slot, rank.stream);
+                    if (ids) {
+                        auto temp   = rank.workspace->scope();
+                        Tensor keys = rank.workspace->alloc(DType::I64, {picks, count});
+                        select_keys(part, static_cast<int>(bounds[r]), keys, rank);
+                        head_links[base + r]->send(keys.data, keys.bytes(), slot, rank.stream);
+                    } else {
+                        head_links[base + r]->send(part.data, part.bytes(), slot, rank.stream);
+                    }
                 });
             }
             on(lead, [&](RankState& rank) {
@@ -10725,12 +10837,37 @@ struct Executor::Impl {
                 };
                 Tensor own(buffer.data, DType::BF16, {rows_of(lead), count});
                 project(mtp->head, input(lead), own, *rank.workspace, rank.stream);
+                if (ids) {
+                    auto temp = rank.workspace->scope();
+                    Tensor all =
+                        rank.workspace->alloc(DType::I64, {picks, count, static_cast<int>(n)});
+                    Tensor keys(all.data, DType::I64, {picks, count});
+                    select_keys(own, static_cast<int>(bounds[lead]), keys, rank);
+                    auto* entries = static_cast<std::int64_t*>(all.data);
+                    for (std::size_t r = 1; r < n; ++r) {
+                        head_links[base + r]->recv(entries + r * count * picks, keys.bytes(), slot,
+                                                   rank.stream);
+                    }
+                    Tensor winners(ids + c, DType::I32, {count});
+                    if (sampled_step < 0) {
+                        ops::argmax_merge_shards(all.view({count, static_cast<int>(n)}), winners,
+                                                 rank.stream);
+                    } else {
+                        const auto* configs =
+                            static_cast<const ops::SamplingConfig*>(mtp_draft_configs.p);
+                        auto* positions = static_cast<int*>(mtp_draft_keys.p) +
+                                          std::int64_t(sampled_step) * columns + c;
+                        ops::sample_draft_shards(all, domain, configs + c,
+                                                 Tensor(positions, DType::I32, {count}),
+                                                 ops::kSamplePurposeDecode, winners, rank.stream);
+                    }
+                    return;
+                }
                 place(lead);
-                for (std::size_t r = 0; r < n; ++r) {
-                    if (r == lead) { continue; }
-                    head_links[base + r]->recv(
-                        buffer.data, std::size_t(rows_of(r)) * std::size_t(count) * 2, slot,
-                        rank.stream);
+                for (std::size_t r = 1; r < n; ++r) {
+                    head_links[base + r]->recv(buffer.data,
+                                               std::size_t(rows_of(r)) * std::size_t(count) * 2, slot,
+                                               rank.stream);
                     place(r);
                 }
             });
@@ -10741,6 +10878,66 @@ struct Executor::Impl {
             on(lead, [&](RankState& rank) {
                 CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[base + r].join, 0));
             });
+        }
+    }
+
+    // Each rank projects the drafter's final hidden columns through its own vocabulary rows.
+    // Rank zero merges the sixteen best represented scores and global token ids per rank.
+    void select_dflash2_shards(const Tensor& hidden, Tensor& ids, Tensor& scores,
+                               WorkspaceArena& work, cudaStream_t stream) {
+        const int h = hidden.ne[0], columns = hidden.ne[1];
+        const int nr      = static_cast<int>(device.size());
+        const auto select = [&](int r, const Tensor& input, Tensor& list, WorkspaceArena& ws,
+                                cudaStream_t local) {
+            auto temp       = ws.scope();
+            const int rows  = static_cast<int>(head_rows(r));
+            const int begin = static_cast<int>(model.weights().head_rows[r]);
+            Tensor logits   = ws.alloc(DType::BF16, {rows, input.ne[1]});
+            project(dflash2_rank_heads[r], input, logits, ws, local);
+            ops::candidate_topk_shard(logits, begin, std::clamp(domain - begin, 0, rows), list, ws,
+                                      local);
+        };
+        CUDA_CHECK(cudaEventRecord(ranks[0].fork, stream));
+        for (int r = 1; r < nr; ++r) {
+            RankBinding bind(device, r);
+            CUDA_CHECK(cudaStreamWaitEvent(ranks[r].stream, ranks[0].fork, 0));
+        }
+        std::size_t slot = 0;
+        for (int c = 0; c < columns; c += dflash2_head_columns, slot ^= 1U) {
+            auto temp       = work.scope();
+            const int count = std::min(columns - c, dflash2_head_columns);
+            Tensor input(static_cast<std::uint16_t*>(hidden.data) + std::int64_t(c) * h,
+                         DType::BF16, {h, count});
+            Tensor lists = work.alloc(DType::I64, {kDFlashCandidates, count, nr});
+            for (int r = 1; r < nr; ++r) {
+                draft_links[r - 1].send(input.data, input.bytes(), slot, stream);
+                RankBinding bind(device, r);
+                RankState& rank = ranks[r];
+                auto scratch    = rank.workspace->scope();
+                Tensor copy     = rank.workspace->alloc(DType::BF16, {h, count});
+                Tensor list     = rank.workspace->alloc(DType::I64, {kDFlashCandidates, count});
+                draft_links[r - 1].recv(copy.data, copy.bytes(), slot, rank.stream);
+                select(r, copy, list, *rank.workspace, rank.stream);
+                head_links[r]->send(list.data, list.bytes(), slot, rank.stream);
+            }
+            Tensor own(lists.data, DType::I64, {kDFlashCandidates, count});
+            select(0, input, own, work, stream);
+            for (int r = 1; r < nr; ++r) {
+                auto* out = static_cast<std::byte*>(lists.data) + r * own.bytes();
+                head_links[r]->recv(out, own.bytes(), slot, stream);
+            }
+            const auto offset = std::int64_t(c) * kDFlashCandidates;
+            Tensor id(static_cast<int*>(ids.data) + offset, DType::I32, {kDFlashCandidates, count});
+            Tensor score(static_cast<float*>(scores.data) + offset, DType::FP32,
+                         {kDFlashCandidates, count});
+            ops::candidate_topk_merge(lists, id, score, stream);
+        }
+        for (int r = 1; r < nr; ++r) {
+            {
+                RankBinding bind(device, r);
+                CUDA_CHECK(cudaEventRecord(ranks[r].join, ranks[r].stream));
+            }
+            CUDA_CHECK(cudaStreamWaitEvent(stream, ranks[r].join, 0));
         }
     }
 
@@ -10838,7 +11035,7 @@ struct Executor::Impl {
     // (PassGraphs) with `graph`, else eagerly.
     template <class Body>
     void replay_chain(PassGraphs& shape, const SequenceState* sequence, bool graph,
-                      const Body& body) {
+                      const Body& body, const std::function<void()>& prepare = {}) {
         RankState& rank = ranks[model.head_rank()];
         if (!graph || (shape.graphs.empty() && shape.runs++ == 0)) {
             body();
@@ -10848,6 +11045,7 @@ struct Executor::Impl {
             DecodeGraphDefinition definition;
             capturing_draft = true;
             try {
+                if (prepare) { prepare(); }
                 definition.capture(rank.stream, [&] {
                     std::optional<pdl::ArchScope> dependents;
                     if (!plain_graphs()) { dependents.emplace(); }
@@ -10991,12 +11189,27 @@ struct Executor::Impl {
         ops::mtp_prepare_follow(licensed, count, sequence.verify_tokens.front(),
                                 std::int32_t(position), before, rope, length, domain, out,
                                 rank.stream);
+        std::vector<DecodeGraphDefinition> tails;
+        const bool conditional = !drafter && mtp_logprobs.p && steps > 1;
         replay_chain((sampled ? sampled_follow_graphs : follow_graphs).at(std::size_t(width)),
-                     &sequence, true, [&] {
+                     &sequence, true,
+                     [&] {
                          if (drafter) {
                              follow_masked(sequence, width);
                          } else {
-                             follow_chain(sequence, width, sampled);
+                             follow_chain(sequence, width, sampled, tails);
+                         }
+                     },
+                     [&] {
+                         if (!conditional) { return; }
+                         FollowWorkspace workspace(rank, follow_stack.p, follow_logits.p);
+                         tails.resize(steps - 1);
+                         for (int i = 1; i < steps; ++i) {
+                             tails[i - 1].capture(rank.stream, [&] {
+                                 std::optional<pdl::ArchScope> dependents;
+                                 if (!plain_graphs()) { dependents.emplace(); }
+                                 follow_step(sequence, f, i, sampled);
+                             });
                          }
                      });
         CUDA_CHECK(cudaMemcpyAsync(follow_result->data(), f.column,
@@ -11046,6 +11259,31 @@ struct Executor::Impl {
                          *rank.workspace, rank.stream);
     }
 
+    struct FollowWorkspace {
+        RankState& rank;
+        float* stack;
+        void* logits;
+
+        FollowWorkspace(RankState& r, void* draft_stack, void* draft_logits)
+            : rank(r), stack(std::exchange(r.stack, static_cast<float*>(draft_stack))),
+              logits(std::exchange(r.logits, draft_logits)) {}
+
+        ~FollowWorkspace() {
+            rank.stack  = stack;
+            rank.logits = logits;
+        }
+    };
+
+    void follow_step(SequenceState& sequence, const FollowPlanes& f, int i, bool sampled) {
+        RankState& rank = ranks[model.head_rank()];
+        const MtpPart part{&sequence, 0, 1, 0};
+        stage_hidden(rank.stack, 1, 0);
+        mtp_pass(std::span(&part, 1), 1, f.step_ids + i, f.step_positions + i, f.step_rope + i,
+                 true);
+        mtp_head(1, f.step_ids + i + 1, nullptr, mtp_logprobs.p ? f.logprobs + i : nullptr,
+                 sampled ? i : -1);
+    }
+
     // follow()'s MTP chain over the cells that mtp_prepare_follow() wrote. The cell of the position
     // before the verification pairs the stack the sequence kept with the verification's first
     // token; each verified position's cell pairs its stack with the token licensed after it. Every
@@ -11053,7 +11291,8 @@ struct Executor::Impl {
     // written again before a query reaches them. The run's last cell alone attends and drafts, and
     // the steps after it follow from its draft, as in draft(). The sequence's indexer tail stays
     // where it was: commit() moves it over the cells of the tokens it keeps.
-    void follow_chain(SequenceState& sequence, std::int32_t width, bool sampled) {
+    void follow_chain(SequenceState& sequence, std::int32_t width, bool sampled,
+                      const std::vector<DecodeGraphDefinition>& tails) {
         RankState& rank      = ranks[model.head_rank()];
         const cudaStream_t s = rank.stream;
         const QsaPlan& a     = *mtp->layer.qsa;
@@ -11063,17 +11302,7 @@ struct Executor::Impl {
         stage_hidden(rank.stack, width, 1);
 
         // The chain's own stacks and logits: the verification's are commit()'s and the policy's.
-        struct Planes {
-            RankState& rank;
-            float* stack;
-            void* logits;
-
-            ~Planes() {
-                rank.stack  = stack;
-                rank.logits = logits;
-            }
-        } const verification{rank, std::exchange(rank.stack, static_cast<float*>(follow_stack.p)),
-                             std::exchange(rank.logits, follow_logits.p)};
+        FollowWorkspace verification(rank, follow_stack.p, follow_logits.p);
 
         const bool ahead = mtp_read_ahead();
         mtp_enter(f.ids, n, true);
@@ -11120,13 +11349,15 @@ struct Executor::Impl {
         mtp_leave(1, true);
         float* const confidence = mtp_logprobs.p != nullptr ? f.logprobs : nullptr;
         mtp_head(1, f.step_ids + 1, nullptr, confidence, sampled ? 0 : -1);
-        const MtpPart part{&sequence, 0, 1, 0};
         for (std::int32_t i = 1; i < std::int32_t(options.draft_tokens); ++i) {
-            stage_hidden(rank.stack, 1, 0);
-            mtp_pass(std::span(&part, 1), 1, f.step_ids + i, f.step_positions + i, f.step_rope + i,
-                     true);
-            mtp_head(1, f.step_ids + i + 1, nullptr, confidence ? confidence + i : nullptr,
-                     sampled ? i : -1);
+            if (tails.empty()) {
+                follow_step(sequence, f, i, sampled);
+            } else {
+                tails[i - 1].append_if(s, [&](cudaGraphConditionalHandle h) {
+                    ops::mtp_continue_if(Tensor(f.logprobs, DType::FP32, {i}),
+                                         std::log(options.draft_min_p), h, s);
+                });
+            }
         }
         if (ahead) {
             CUDA_CHECK(cudaEventRecord(rank.ahead_join, rank.ahead[0]));
@@ -11173,7 +11404,10 @@ struct Executor::Impl {
                                              const ops::SamplingConfig* sampler,
                                              std::int32_t length) {
         const Follow from = std::exchange(followed, {});
-        if (from.sequence != &sequence || !from.committed) { return std::nullopt; }
+        if (from.sequence != &sequence || !from.committed ||
+            (!drafter && mtp_logprobs.p && options.draft_tokens > 1 && extents.empty())) {
+            return std::nullopt;
+        }
         CUDA_CHECK(ninfer::wait_for_event(follow_done));
         const auto* words      = static_cast<const std::int32_t*>(follow_result->data());
         const std::int32_t run = words[0];
@@ -11190,6 +11424,9 @@ struct Executor::Impl {
         if (sequence.position != from.position + std::uint32_t(run) || ids[0] != anchor ||
             !same_sampler) {
             return std::nullopt;
+        }
+        if (drafter && !batch_widths[1].empty()) {
+            draft_probabilities.assign(logprobs, logprobs + k);
         }
         std::size_t ran = k;
         // A masked drafter's confidences are probabilities.

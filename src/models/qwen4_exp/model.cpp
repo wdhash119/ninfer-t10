@@ -1597,7 +1597,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         head_uses.emplace_back("mtp/final_hidden");
     }
     if (tensor_parallel) {
-        // Every rank projects its rows of the head, for the text and for the MTP block's drafts,
+        // Every rank projects its rows of the head for the text and the shared draft heads,
         // in proportion to the split and ending on the head's stored row bounds and on whole
         // 128-row tiles of a GGUF head's matrix product. A prompt pass with logits of hundreds of
         // positions projects them with the whole head on rank 0 instead (below): gathering the
@@ -1625,7 +1625,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         head_uses = {"text/final_hidden"};
     }
     // DFlash2 drafts project through the whole head, on the first device under tensor parallelism.
-    if (dflash2_config && dir_uses.contains({"text/output_head", "dflash2/final_hidden"})) {
+    // A proposal drafter projects through its own head instead.
+    if (dflash2_config && !options.proposal &&
+        dir_uses.contains({"text/output_head", "dflash2/final_hidden"})) {
         head_uses.emplace_back("dflash2/final_hidden");
     }
     if (tensor_parallel && stage_count > 1 && !dflash2_config) {
