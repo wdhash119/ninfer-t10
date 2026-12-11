@@ -1608,6 +1608,59 @@ void a_release_with_its_files_becomes_a_model() {
     require(file_bytes(release) == released, "and the release is byte for byte what it was before");
 }
 
+// The end of the road for a routed release: the loader's own `plan_load`. A plan can name an expert
+// and state its Use; only the loader decides whether that name is one it reads, at the shape its
+// config implies, under the residency the run asked for. So this check belongs to the loader: it is
+// `bind_moe` meeting a release it was never written against.
+void a_moe_release_loads_as_a_model() {
+    Scratch scratch;
+    const auto release  = write_matrices(scratch, "moe-complete.gguf", moe_matrices());
+    const auto hf       = scratch / "moe-checkpoint";
+    const auto released = file_bytes(release);
+    std::filesystem::create_directories(hf);
+    {
+        std::ofstream out(hf / "config.json", std::ios::binary);
+        out << dense_config(Checkpoint{.moe = true});
+    }
+    write_frontend_files(hf);
+
+    models::LoadOptions options;
+    options.gguf_hf_dir = hf;
+
+    Reader reader(release, {}, gguf_sidecar_options(options));
+    adopt_gguf_plan(reader, options);
+    const auto plan = models::qwen3_5::plan_load(reader, options, release, {});
+
+    const auto* moe = std::get_if<models::qwen3_5::MoeConfig>(&plan.config().text.ffn);
+    require(moe && moe->num_experts == kExperts &&
+                moe->moe_intermediate_size == kExpertIntermediate &&
+                moe->shared_expert_intermediate_size == kSharedIntermediate,
+            "the checkpoint's expert widths reach the model's parser, which is what decides how many "
+            "rows of a bank each expert is");
+    require(plan.weights().text.layers.size() == kLayers,
+            "the loader binds a layer for every layer the release holds");
+    for (const auto& layer : plan.weights().text.layers) {
+        const auto* weights = std::get_if<models::qwen3_5::MoeWeights>(&layer.ffn);
+        require(weights && weights->experts.size() == kExperts &&
+                    weights->router != models::qwen3_5::WeightId{} &&
+                    weights->shared_score != models::qwen3_5::WeightId{} &&
+                    weights->shared.gate != models::qwen3_5::WeightId{} &&
+                    weights->shared.down != models::qwen3_5::WeightId{},
+                "and each block's FFN is the routed one: one set of three weights per expert, the "
+                "router, its score, and the shared expert beside them");
+        require(!std::holds_alternative<models::qwen3_5::DenseWeights>(layer.ffn),
+                "no block of a routed release takes the dense FFN the plan did not bind");
+    }
+    require(plan.resources().public_token_count == kFixtureTokenCount &&
+                plan.resources().tokenizer != nullptr,
+            "the release's tokenizer is parsed as the frontend's tokenizer, routed model or not");
+    require(!plan.config().mtp && !plan.config().vision.has_value(),
+            "a routed text release loads as a text model, and nothing else");
+
+    const auto now = file_bytes(release);
+    require(now == released, "loading a routed release leaves every byte of it where it was");
+}
+
 } // namespace
 
 
@@ -1617,6 +1670,7 @@ int main() {
         computes_what_a_release_stores_in_another_form();
         a_cached_weight_is_the_same_weight();
         a_moe_release_binds_each_expert_to_its_rows();
+        a_moe_release_loads_as_a_model();
         the_loader_opens_a_release();
         a_release_with_its_files_becomes_a_model();
         the_release_states_the_layer_pattern();
