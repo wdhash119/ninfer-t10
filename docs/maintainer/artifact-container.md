@@ -638,6 +638,68 @@ Writer 可用 JSON 尾部空白保持预留的 json_bytes 稳定。预留策略�
 只使用 framing 和 files 的实际值。改变分片上限时，可以复制同一逻辑 payload，保留对象、
 绑定与使用记录，生成新的 files 表和文件集合标识。
 
+### 11.5 GGUF 入口、计划与派生对象
+
+Reader 按四个字节 magic 选择容器，不看扩展名：`GGUF` 走 GGUF 目录，其余按 v3/v4 artifact 处理。
+GGUF 入口的目录只有对象：每个可成为对象的 tensor 一条 `TensorObject`，id 即 tensor 名，偏移是
+该 shard 文件内的字节偏移（分片时 `payload_starts[i]` 为 0，GGUF 文件没有续卷 header），objects
+按 payload 顺序排列。容器不能陈述的东西一概缺席：组件 config、逻辑参数 binding、use、tokenizer
+等资源。无法成为对象的 tensor（无对应 object format，或 block 类型的列不是整块）留在 catalogue 中，
+由 `Reader::gguf()` 报告而不是变成错误的对象。
+
+缺少的语义由 plan 补齐。`Reader::adopt_plan(LoadPlan{semantics, derived})` 只接受 components、
+bindings、uses 与 computed objects：plan 若带 objects、derived views 或 files，就是在自带权重字节，
+那是 sidecar 的决定而不是 plan 的决定。`.ninfer` 入口拒绝 plan，因为它自己陈述这些。采纳是全部或
+没有：先按已打开的对象解析 plan 里的每个引用（Part 越界不能只看 `Binding::elements` 总和），再一次性
+写入目录与 Reader 的缓存，失败时入口保持原样。
+
+`DerivedObject` 说明入口算出的权重：产出的对象（id 为 `<tensor>#<transform>`，`contiguous_le_v1`，
+偏移 0）、源对象、以及按值命名的变换（`norm_centre`、`log_negate`、`untile_taps`、`tiled_columns`）。
+句柄由入口指派，plan 猜的数字不一致就拒绝——互换的两个句柄会把两个 norm 绑到对方的字节上，而 shape
+完全正确。源必须是入口打开过的对象，派生对象不链式派生。字节在 open 时就算好并留在内存：一个权重会被
+读多次。这类对象没有文件区间，materializer 像对待压缩对象那样走 `read_object_range`。
+
+前三个变换逐值读源对象的字节；`tiled_columns` 不是：它按宽度算出 `int32 [K]` 列排列（llama.cpp 把
+GDN 输出投影的输入列排成 tiled value head 顺序，矩阵本身不动），所以它只读源对象的**形状**。因此这类
+变换不比较源字节数、也不要求源是 F32 词（被gather 的矩阵可以是任意 ggml block 格式），Reader 也不
+读源字节——为了每列四字节把一个多兆投影拉过一遍 reader 是一种奇怪的加载。产出的对象作为 Use 的
+`input_columns` 辅助被引用（`format=int32`、`layout=contiguous_le_v1`、shape `[K]`，见 §8.2）；
+`adopt_plan` 按与 Binding 相同的规则校验 Use 的每个辅助：句柄必须落在已存或本 plan 将算出的对象上，
+区间不得越出那个对象的最后一个元素。
+
+### 11.6 sidecar：派生权重的可选缓存
+
+sidecar 只缓存 plan 算出的权重。已经以模型所需形式存放的权重直接从 release 读取，缓存它们等于再造
+一份模型去同步。
+
+一个对象一个文件：8 字节 magic、版本、key 长度、payload 跨度、对象字节数、payload 的 XXH3，然后是
+描述本身的文本；payload 从 4096 起，与续卷 header 之后的 payload 起点同构。因此**命中缓存的对象成为
+入口的一个文件**：`adopt_plan` 为它追加一条 FileRecord，对象获得 256 对齐的逻辑偏移和缓存声明的
+xxh3，`segments()` 给出单一区间，direct I/O、按偏移读取与既有校验和路径都适用于它——磁盘驻留的 Op
+需要的正是这些。`directory().files` 与 `file_bytes()` 记录的是**本次加载**读取的文件与字节，含所用缓存；
+未使用缓存的加载只列 release。每对象一个文件是为了写入原子：临时名写入后 rename，一次加载要么看到
+完整条目要么看不到。
+
+key 覆盖入口身份、源对象 id、变换身份（`identity()`，含 `untile_taps` 的三个宽度）与产出对象的 id、
+format、layout、shape、字节数。入口身份取自 artifact_id 的十六进制，而 GGUF 的 id 由内容导出：改名
+后缓存仍命中；两个 release 的 norm 数值完全相同也不会互读——缓存键携带的是身份，不是内容。
+
+| 模式 | 读取 | 写入 | 与自身不符的条目 |
+|---|---|---|---|
+| `off` | 不看 | 不写，也不创建目录 | — |
+| `auto` | 命中即用 | 缺失时填入 | 报错，指名文件与不符之处 |
+| `readonly` | 命中即用 | 从不写 | 同上 |
+| `refresh` | 仍然计算并比较 | 一律重写 | 替换并计数 |
+
+`auto` 按位置读取缓存，不重算哈希：payload 被改坏而 header 仍然自洽时，字节会被读进来，抓住它的是
+对象携带的 xxh3（`verify_object` 与启动时的整体校验），修好它的是 `refresh`。header 与自身不符（magic、
+版本、长度、key 不符）不是"缓存未命中"而是错误——除 `refresh` 外都报错，因为一个满是不可信条目的缓存
+是使用方应当知道的缺陷。写入失败（只读路径、路径被普通文件占据）从不使加载失败：字节仍以计算结果
+提供，`sidecar_stats()` 说明有多少副本没能留下。`refresh` 把"缓存过期"变成 `replaced` 计数而不是失败。
+
+GGUF 文件与 release 中任何既有文件都不被写入，也不在默认路径留下隐藏文件：缓存只写在调用方指定的
+directory 里，`off` 时连目录都不创建。
+
 ## 12. 具体例子
 
 ### 12.1 完整 Text-only 目录

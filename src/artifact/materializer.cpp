@@ -196,7 +196,9 @@ struct AlignedDelete {
 std::uint64_t read_host_bytes(const Reader& reader, std::span<const HostReadTarget> targets,
                               StartupPhaseScope& phase, std::uint64_t total) {
     std::vector<CopyRange> ranges;
-    std::vector<HostReadTarget> compressed_targets;
+    // Objects whose bytes the Reader produces rather than a positional read describes: a compressed
+    // object, and a computed one, which has no file range at all because no file holds it.
+    std::vector<HostReadTarget> indirect_targets;
     std::uint64_t expected_uncompressed = 0;
     std::uint64_t read_compressed       = 0;
     std::uint64_t copied_compressed     = 0;
@@ -204,8 +206,8 @@ std::uint64_t read_host_bytes(const Reader& reader, std::span<const HostReadTarg
 
     for (const auto& target : targets) {
         const auto& obj = reader.directory().object(target.handle);
-        if (object_compression(obj).has_value()) {
-            compressed_targets.push_back(target);
+        if (object_compression(obj).has_value() || reader.derived(target.handle)) {
+            indirect_targets.push_back(target);
             continue;
         }
         for (const auto& segment : reader.segments(target.offset, target.bytes)) {
@@ -216,7 +218,7 @@ std::uint64_t read_host_bytes(const Reader& reader, std::span<const HostReadTarg
         expected_uncompressed = checked_add(expected_uncompressed, target.bytes, "host bytes");
     }
 
-    for (const auto& target : compressed_targets) {
+    for (const auto& target : indirect_targets) {
         const auto& obj = reader.directory().object(target.handle);
         reader.read_object_range(target.handle, 0,
                                  std::span(target.destination, static_cast<std::size_t>(target.bytes)));
@@ -453,7 +455,7 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
             placement.source.value_or(placement.derived_source.value_or(placement.object));
         const auto& descriptor = reader.directory().tensor(src_obj);
         if (verify) { (void)reader.verify_object(src_obj); }
-        if (descriptor.compression.has_value()) {
+        if (descriptor.compression.has_value() || reader.derived(src_obj)) {
             compressed.push_back(&placement);
             continue;
         }
@@ -564,8 +566,12 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
         } else {
             reader.read_object_range(src_obj, 0, bytes);
         }
-        totals.read_bytes =
-            checked_add(totals.read_bytes, descriptor.compression->stored_bytes, "compressed read");
+        // A compressed object contributes its stored size to the read total; a computed one has no
+        // stored size, because nothing stores it.
+        totals.read_bytes = checked_add(
+            totals.read_bytes,
+            descriptor.compression ? descriptor.compression->stored_bytes : descriptor.bytes,
+            "indirect read");
         const ScopedRank bound(device, placement->rank);
         check_cuda(ninfer::copy_and_wait(bases[placement->rank] + placement->offset, bytes.data(),
                                          bytes.size(), cudaMemcpyHostToDevice),

@@ -5,6 +5,8 @@ add_library(ninfer_artifact STATIC
   schema.cpp
   formats.cpp
   layouts.cpp
+  derived.cpp
+  sidecar.cpp
   xxh3.cpp
   compression.cpp
   bundle.cpp

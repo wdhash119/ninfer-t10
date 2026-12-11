@@ -1,7 +1,9 @@
 #pragma once
 
+#include "artifact/derived.h"
 #include "artifact/file_io.h"
 #include "artifact/framing.h"
+#include "artifact/sidecar.h"
 #include "artifact/schema.h"
 #include "core/weight_view.h"
 
@@ -25,6 +27,12 @@ struct ReadSegment {
     std::uint64_t bytes              = 0;
 };
 
+// A model loader's plan for an entry that cannot state its own semantics: the directory parts it
+// supplies, and the objects whose bytes are computed from another object's instead of read.
+struct LoadPlan {
+    Directory semantics;
+    std::vector<DerivedObject> derived;
+};
 
 // Owns the cold directory and lazily opened files. Runtime views borrow materialized storage,
 // never this Reader. Encodings are interpreted only for requested objects.
@@ -34,8 +42,16 @@ struct ReadSegment {
 // hardware-prepacked derived views, and IO ReadSpan hints).
 class Reader {
 public:
+    // `sidecar` names a directory that may hold the weights a plan computes, and what to do about it. A
+    // cache is optional in every sense: an entry opened without one computes those weights on the spot,
+    // an entry opened with one that holds nothing computes them too and then leaves a copy behind, and an
+    // entry that computes nothing -- a `.ninfer` artifact, which states its own weights -- uses none of it
+    // whatever the mode says. A cached copy joins the entry as a file of the entry, in the list that
+    // `directory().files` reports and `segments()` resolves against: a weight may be read off disk rather
+    // than kept resident, and that is only true of something a file offset can name.
     explicit Reader(const std::filesystem::path& path,
-                    std::span<const std::filesystem::path> overlays = {});
+                    std::span<const std::filesystem::path> overlays = {},
+                    SidecarOptions sidecar = {});
     ~Reader();
     Reader(Reader&&) noexcept;
     Reader& operator=(Reader&&) noexcept;
@@ -56,10 +72,32 @@ public:
     // that have no object format and so are not objects.
     [[nodiscard]] const GgufCatalog* gguf() const noexcept;
 
+    // Semantics that the container cannot state, supplied by a model loader's plan: the component
+    // config, the logical parameters, and the Uses that say what multiplies each one. A `.ninfer`
+    // artifact states all three itself, so only an entry opened from a foreign container takes a
+    // plan, and the plan may bring components, bindings and uses -- and objects whose bytes are
+    // computed rather than stored, which is what a release that keeps a weight in another form needs.
+    // A plan that brings weight bytes of its own still needs storage for them, which is a sidecar's
+    // decision rather than a plan's.
+    //
+    // Every reference in a plan is resolved against the objects this Reader already holds: a Binding
+    // that names an absent object or a resource, or a Use whose parameter stays unbound, is refused
+    // here rather than at the first weight read. A derived object joins the entry's objects only once
+    // its source, its shape and the bytes its transform produces have all been checked.
+    void adopt_plan(const LoadPlan& plan);
+    void adopt_plan(const Directory& semantics) { adopt_plan(LoadPlan{semantics, {}}); }
 
 
 
+    // Whether the object's bytes are computed from another object's rather than read from a file, in
+    // which case it has no file range and cannot be mapped or read positionally. A weight the sidecar
+    // already holds is not computed: it sits in a file, and reads like any other weight of one.
+    [[nodiscard]] bool derived(ObjectHandle handle) const noexcept;
 
+    // What the sidecar is doing about this entry, and what it did. A cold cache and an unused one look
+    // the same from the model's side, and these are how the two are told apart.
+    [[nodiscard]] SidecarMode sidecar_mode() const noexcept;
+    [[nodiscard]] SidecarStats sidecar_stats() const noexcept;
 
     // Look up a pre-packed derived view attached to `source` for `target_arch` (also matches
     // `"any"`) and optional `usage` / `format` / `layout`.
@@ -99,6 +137,9 @@ public:
 private:
     struct Impl;
 
+    // The bytes of a computed object, produced once and kept: a materializer reads a weight more than
+    // once, and these objects are small by construction -- a norm, a control, a convolution.
+    [[nodiscard]] const Bytes& computed_bytes(ObjectHandle handle) const;
 
     std::unique_ptr<Impl> impl_;
 };

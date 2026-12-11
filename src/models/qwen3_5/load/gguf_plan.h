@@ -1,0 +1,65 @@
+#pragma once
+
+#include "artifact/reader.h"
+#include "artifact/schema.h"
+#include "artifact/sidecar.h"
+
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ninfer::models::qwen3_5::loading {
+
+using Directory      = artifact::Directory;
+using TensorObjects  = std::vector<std::string>;
+using DerivedObjects = std::vector<artifact::DerivedObject>;
+
+// What a GGUF release states and what an artifact states are different sets. A GGUF names tensors;
+// an artifact names the logical parameters a model reads, says which bytes of which object each one
+// covers, and records the activation each multiplies. Between the two sits everything llama.cpp's
+// exporter did to the rows -- query and gate interleaved per head, value heads tiled, a norm stored
+// as `1 + w` -- and the fields a GGUF's metadata never carried: the component config, and the
+// tokenizer the frontend needs.
+//
+// A plan is that missing half, built from the container the Reader already opened. Most of it adds no
+// bytes at all: every parameter it binds is covered by runs of objects the entry holds, so the Binder,
+// the materializer and the Ops read a GGUF through exactly the routes they use for an artifact. The
+// rest is computed -- an object whose values come from another object's, because the release stores
+// them in a form the model does not read -- and it is computed rather than written, which is what
+// keeps a release loadable without a preprocessed copy of it.
+struct GgufDensePlan {
+    // The parts of a directory a GGUF lacks: `components` (the text config), `bindings` and `uses`.
+    Directory directory;
+    // The objects the plan computes: each names the object it produces, the object it reads, and the
+    // transformation between them. They enter the entry as objects, so a parameter can be bound to one
+    // exactly as it would be to a stored object -- and a sidecar can later hold the same bytes, because
+    // an object that names its source and its transform states what a cached copy is a copy of.
+    DerivedObjects derived;
+    // Tensors the release holds that this plan cannot bind, each as `tensor: reason`. A plan reports
+    // them rather than binding them wrongly, and a caller that wants the whole model has to hear the
+    // list: it is the difference between serving this release and converting it.
+    TensorObjects deferred;
+};
+
+// The plan for a dense Qwen3.5 GGUF kept in its own ggml blocks (`tools/convert/gguf_blocks.py`'s
+// recipes): every projection copied row for row, with the exporter's row conventions undone by
+// selecting runs rather than by moving bytes.
+//
+// `hf_config_json` is the checkpoint's `config.json`, which the release does not replace: a GGUF's
+// metadata names widths and head counts, but the norm epsilon, the RoPE parameters, the layer types
+// and the tied-or-untied answer come from the config, and NInfer's text config is that same shape.
+// The two are checked against each other where both speak, so a config paired with the wrong release
+// fails here instead of producing a model that computes nonsense.
+//
+// Throws `artifact::ArtifactError` when the container is not a dense Qwen3.5 GGUF, or when a tensor
+// it needs is absent or shaped for another geometry. Parameters whose stored values are not the
+// values the model reads, and where no selection of rows can say them -- the `1 + w` norms, `ssm_a`'s
+// logarithm, a conv1d stored channel-last with its value heads tiled -- are bound to computed objects.
+// What is left in `deferred` is what no host computation at load time can supply: `ssm_out`'s tiled
+// input columns, which need an auxiliary the release does not contain; a control quantised where the
+// Engine wants BF16 words; and a condensed vocabulary padded past the file's last row.
+[[nodiscard]] GgufDensePlan plan_dense_gguf(const artifact::Reader& reader,
+                                            std::string_view hf_config_json);
+
+} // namespace ninfer::models::qwen3_5::loading

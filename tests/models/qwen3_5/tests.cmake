@@ -2,6 +2,15 @@ ninfer_add_test(ninfer_ngram_proposer_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_proposer.cpp"
   LIBRARIES ninfer_core)
 
+# A dense Qwen3.5 GGUF read without a conversion: the plan that supplies the components, logical
+# parameters and Uses the release cannot state, checked row by row against the release's own bytes.
+# STANDALONE, like the other CPU-only tests of this library: the plan touches no kernel, and its own
+# link line therefore does not carry the ggml-quants objects that a host without their ggml-cuda
+# side cannot link -- so the check runs wherever a `.ninfer` artifact can be read.
+ninfer_add_test(ninfer_qwen3_5_gguf_dense_plan_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_dense_plan.cpp"
+  LIBRARIES ninfer_model_loading)
+
 # Explicit native fixture executables keep focused layerwise validation outside
 # the all-model numerical bundle. Building one still requires scope inspection.
 foreach(fixture layerwise_attention layerwise_program_query layerwise_kv_transfer layerwise_kv_write layerwise_dflash_features layerwise_dflash_checkpoint)

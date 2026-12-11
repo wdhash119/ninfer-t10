@@ -1,0 +1,1243 @@
+// The plan that makes a dense Qwen3.5 GGUF loadable: the components, logical parameters and Uses a
+// converted artifact states and a release of ggml blocks does not.
+//
+// A GGUF says where bytes are. Everything the Engine asks for next -- which tensor (or which runs of
+// which tensor) a logical parameter is, what activation multiplies it, what shape the model has -- is
+// either absent or stated in a convention the model does not read. `plan_dense_gguf` supplies the
+// first kind from the release plus the checkpoint config, and names the second kind instead of
+// binding it wrongly. These checks hold it to both halves, and to the one property that makes the
+// first half worth trusting:
+//
+//   A planned Binding must select the rows the model's parameter actually is. The exporter interleaves
+//   query with gate inside `attn_q.weight`, and tiles `attn_qkv.weight`'s value rows by head in an
+//   order the Engine un-permutes into groups. Those are the same bytes in a different order, so a
+//   binding that covered one object straight through would read the right memory and compute the wrong
+//   thing -- the kind of error no shape check can see. Every row of the fixture release carries its
+//   own number, so a part list that named the wrong runs would be caught by the bytes it selected.
+//
+// Links ninfer_model_loading (which links ninfer_artifact and ninfer_core).
+
+#include "artifact/binder.h"
+#include "artifact/fixture.h"
+#include "artifact/gguf_fixture.h"
+#include "artifact/reader.h"
+#include "artifact/xxh3.h"
+#include "models/load_options.h"
+#include "models/qwen3_5/config.h"
+#include "models/qwen3_5/load/gguf_plan.h"
+#include "models/qwen3_5/load.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace ninfer;
+using namespace ninfer::artifact;
+using namespace ninfer::test::artifact_fixture;
+using namespace ninfer::test::artifact_gguf;
+using ninfer::models::qwen3_5::loading::plan_dense_gguf;
+
+// A dense Qwen3.5 small enough to write in milliseconds, with every distinction the plan has to make
+// present: GDN mixers and full attention in the same model, value heads that are a multiple of key
+// heads (so the tiling is a real permutation), quantized projections, and BF16 controls.
+constexpr std::uint64_t kHidden = 64, kVocab = 96, kLayers = 2, kIntermediate = 128;
+constexpr std::uint64_t kHeads = 2, kKvHeads = 1, kHeadDim = 16;
+constexpr std::uint64_t kKeyHeads = 2, kValueHeads = 4, kGdnHeadDim = 8, kTaps = 4;
+constexpr std::uint64_t kInterval = 2; // the last block of each pair runs full attention
+constexpr std::uint64_t kQueryRows = kHeads * kHeadDim;
+constexpr std::uint64_t kKvRows    = kKvHeads * kHeadDim;
+constexpr std::uint64_t kKeyDim    = kKeyHeads * kGdnHeadDim;
+constexpr std::uint64_t kValueDim  = kValueHeads * kGdnHeadDim;
+constexpr std::uint64_t kQkvRows   = 2 * kKeyDim + kValueDim;
+
+// A ggml block of 32 columns per 17 bytes, which is what makes a Q8_0 row's width a function of its
+// width alone -- the plan's row arithmetic is in elements, and the checks turn elements back into the
+// rows a reader can identify.
+constexpr std::uint64_t q8_row_bytes(std::uint64_t columns) noexcept {
+    return columns / 32 * 17;
+}
+
+// What a stored tensor's bytes mean to the checks. A row marker is enough for a projection -- those
+// checks ask which rows a Binding selected -- but not for a computed object, which is defined by its
+// values: two norms of the same width holding the same bytes would let a plan bind them swapped and
+// still add up. So the tensors a computed object is built from hold numbers instead.
+enum Values : std::uint32_t {
+    kRows   = 0, // every byte of a row is the row's number
+    kWords  = 1, // F32 word i is float(i + the tensor's ordinal), which is also `1 + w` for a norm
+    kNegExp = 2, // F32 word i is -exp(-(i + 1)), a real `ssm_a` whose logarithm the model reads
+};
+
+struct Matrix {
+    const char* name;
+    std::uint32_t type;
+    std::uint64_t rows, columns, row_bytes;
+    Values values = kRows;
+};
+
+// The stored matrix behind a parameter: `columns` in the exporter's convention (the model's input
+// width, or its output width for a down projection), and the row count that convention implies.
+constexpr Matrix kRelease[] = {
+    {"token_embd.weight", kQ8_0, kVocab, kHidden, q8_row_bytes(kHidden)},
+    {"blk.0.attn_qkv.weight", kQ8_0, kQkvRows, kHidden, q8_row_bytes(kHidden)},
+    {"blk.0.attn_gate.weight", kQ8_0, kValueDim, kHidden, q8_row_bytes(kHidden)},
+    {"blk.0.ssm_alpha.weight", kBF16, kValueHeads, kHidden, kHidden * 2},
+    {"blk.0.ssm_beta.weight", kBF16, kValueHeads, kHidden, kHidden * 2},
+    {"blk.0.ssm_dt.bias", kF32, kValueHeads, 1, kValueHeads * 4},
+    {"blk.0.ssm_a", kF32, kValueHeads, 1, kValueHeads * 4, kNegExp},
+    {"blk.0.ssm_conv1d.weight", kF32, kQkvRows, kTaps, kTaps * 4, kWords},
+    {"blk.0.ssm_norm.weight", kF32, kGdnHeadDim, 1, kGdnHeadDim * 4, kWords},
+    {"blk.0.ssm_out.weight", kQ8_0, kHidden, kValueDim, q8_row_bytes(kValueDim)},
+    {"blk.0.attn_norm.weight", kF32, kHidden, 1, kHidden * 4, kWords},
+    {"blk.0.post_attention_norm.weight", kF32, kHidden, 1, kHidden * 4, kWords},
+    {"blk.0.ffn_gate.weight", kQ8_0, kIntermediate, kHidden, q8_row_bytes(kHidden)},
+    {"blk.0.ffn_up.weight", kQ8_0, kIntermediate, kHidden, q8_row_bytes(kHidden)},
+    {"blk.0.ffn_down.weight", kQ8_0, kHidden, kIntermediate, q8_row_bytes(kIntermediate)},
+    {"blk.1.attn_q.weight", kQ8_0, 2 * kQueryRows, kHidden, q8_row_bytes(kHidden)},
+    {"blk.1.attn_k.weight", kQ8_0, kKvRows, kHidden, q8_row_bytes(kHidden)},
+    {"blk.1.attn_v.weight", kQ8_0, kKvRows, kHidden, q8_row_bytes(kHidden)},
+    {"blk.1.attn_output.weight", kQ8_0, kHidden, kQueryRows, q8_row_bytes(kQueryRows)},
+    {"blk.1.attn_q_norm.weight", kF32, kHeadDim, 1, kHeadDim * 4, kWords},
+    {"blk.1.attn_k_norm.weight", kF32, kHeadDim, 1, kHeadDim * 4, kWords},
+    {"blk.1.attn_norm.weight", kF32, kHidden, 1, kHidden * 4, kWords},
+    {"blk.1.post_attention_norm.weight", kF32, kHidden, 1, kHidden * 4, kWords},
+    {"blk.1.ffn_gate.weight", kQ8_0, kIntermediate, kHidden, q8_row_bytes(kHidden)},
+    {"blk.1.ffn_up.weight", kQ8_0, kIntermediate, kHidden, q8_row_bytes(kHidden)},
+    {"blk.1.ffn_down.weight", kQ8_0, kHidden, kIntermediate, q8_row_bytes(kIntermediate)},
+    {"output_norm.weight", kF32, kHidden, 1, kHidden * 4, kWords},
+};
+
+// Each stored row filled with its own number: a range of bytes decodes back to the rows it covers,
+// which is the whole point of the row-run checks below. (`% 251` so a row's number survives as a
+// distinct byte for every row this fixture writes.)
+std::vector<std::byte> identified_rows(std::uint64_t rows, std::uint64_t row_bytes) {
+    std::vector<std::byte> bytes(static_cast<std::size_t>(rows * row_bytes));
+    for (std::uint64_t row = 0; row < rows; ++row) {
+        std::fill_n(bytes.begin() + std::ptrdiff_t(row * row_bytes), row_bytes,
+                    std::byte(std::uint8_t(row % 251u)));
+    }
+    return bytes;
+}
+
+// Where a tensor sits in `kRelease`, which is the salt its words carry: two tensors of the same width
+// then hold different values, so a computed object built from the wrong one -- the two block norms,
+// or the query and key QK norms, which are the pairs that would otherwise be interchangeable -- fails
+// on bytes rather than on a count that still adds up.
+std::uint64_t ordinal_of(std::string_view name) {
+    for (std::size_t index = 0; index < std::size(kRelease); ++index) {
+        if (name == kRelease[index].name) { return index; }
+    }
+    throw std::runtime_error("the fixture holds no tensor named " + std::string(name));
+}
+
+// Words, each holding its own identity as a float: exact in BF16 for every width this fixture uses,
+// so a computed word can be compared with the value it is supposed to be and not with the expression
+// the transformation happened to use.
+std::vector<std::byte> identified_words(std::uint64_t words, Values kind, std::uint64_t ordinal) {
+    std::vector<std::byte> bytes(static_cast<std::size_t>(words * 4));
+    for (std::uint64_t word = 0; word < words; ++word) {
+        // A norm stores `1 + w`, and a value that is its own index plus a salt is one. A release
+        // stores `-exp(A_log)`, which is negative for every word -- a positive one and `log(-x)` has
+        // no answer, which is how the fixture keeps the A_log check honest.
+        const float value =
+            kind == kNegExp ? -std::exp(-float(word + 1)) : float(word + ordinal);
+        std::memcpy(bytes.data() + std::ptrdiff_t(word * 4), &value, 4);
+    }
+    return bytes;
+}
+
+void release_keys(Writer& writer) {
+    writer.key("general.architecture", Metadata::text("qwen35"));
+    writer.key("general.name", Metadata::text("NInfer Dense Fixture"));
+    writer.key("qwen35.block_count", Metadata::u32(std::uint32_t(kLayers)));
+    writer.key("qwen35.embedding_length", Metadata::u32(std::uint32_t(kHidden)));
+    writer.key("qwen35.feed_forward_length", Metadata::u32(std::uint32_t(kIntermediate)));
+    writer.key("qwen35.attention.head_count", Metadata::u32(std::uint32_t(kHeads)));
+    writer.key("qwen35.attention.head_count_kv", Metadata::u32(std::uint32_t(kKvHeads)));
+    writer.key("qwen35.attention.key_length", Metadata::u32(std::uint32_t(kHeadDim)));
+    writer.key("qwen35.attention.value_length", Metadata::u32(std::uint32_t(kHeadDim)));
+    writer.key("qwen35.ssm.group_count", Metadata::u32(std::uint32_t(kKeyHeads)));
+    writer.key("qwen35.ssm.time_step_rank", Metadata::u32(std::uint32_t(kValueHeads)));
+    writer.key("qwen35.ssm.state_size", Metadata::u32(std::uint32_t(kGdnHeadDim)));
+    writer.key("qwen35.ssm.inner_size", Metadata::u32(std::uint32_t(kValueDim)));
+    writer.key("qwen35.ssm.conv_kernel", Metadata::u32(std::uint32_t(kTaps)));
+    writer.key("qwen35.full_attention_interval", Metadata::u32(std::uint32_t(kInterval)));
+}
+
+// The release, optionally missing tensors -- which is how the checks ask what happens when the file
+// is not the kind of release the config describes -- and with a tensor's type and bytes-per-element
+// replaced, which is how they ask what happens when a tensor is there but stored in another convention
+// than the model reads it in.
+struct Retype {
+    const char* name;
+    std::uint32_t type;
+    std::uint64_t element_bytes; // per element, since an overridden tensor is read element by element
+};
+
+std::filesystem::path write_release(const Scratch& scratch, std::string_view name,
+                                    const std::vector<std::string>& omit = {},
+                                    const std::vector<Retype>& retype = {}) {
+    Writer writer(scratch / name, 3);
+    release_keys(writer);
+    for (std::size_t index = 0; index < std::size(kRelease); ++index) {
+        const auto& matrix = kRelease[index];
+        if (std::ranges::find(omit, matrix.name) != omit.end()) { continue; }
+        auto type       = matrix.type;
+        auto row_bytes  = matrix.row_bytes;
+        bool overridden = false;
+        for (const auto& override_type : retype) {
+            if (std::string_view(matrix.name) != override_type.name) { continue; }
+            type       = override_type.type;
+            row_bytes  = override_type.element_bytes;
+            overridden = true;
+        }
+        // A tensor's size is part of what it is: the writer takes the byte count from the type and the
+        // shape, and the Reader refuses a tensor whose bytes disagree with both -- which is how a
+        // retyped fixture tensor is caught here rather than as a plan that misreads it. So an override
+        // states the bytes per element and the fill follows it, one element per marker row.
+        const std::uint64_t elements = matrix.rows * std::max<std::uint64_t>(matrix.columns, 1);
+        writer.tensor(ninfer::test::artifact_gguf::Tensor{
+            .name  = matrix.name,
+            .type  = type,
+            .shape = matrix.columns == 1 ? Dims{matrix.rows} : Dims{matrix.rows, matrix.columns},
+            .rows  = (matrix.values == kRows || overridden)
+                         ? identified_rows(overridden ? elements : matrix.rows, row_bytes)
+                         : identified_words(elements, matrix.values, index),
+        });
+    }
+    writer.write();
+    return writer.path();
+}
+
+// What the checkpoint says, in the field names its own `config.json` uses. Every knob a check bends
+// is a field, so the refusal cases are configurations a user could really hand over.
+struct Checkpoint {
+    std::uint64_t hidden = kHidden, vocabulary = kVocab, value_heads = kValueHeads;
+    bool  typed = true, tied = true;
+    std::string layer_zero = "linear_attention", layer_one = "full_attention";
+};
+
+std::string dense_config(const Checkpoint& checkpoint) {
+    const auto& shape = checkpoint;
+    // An older checkpoint states no pattern at all, and the release's own interval has to carry it --
+    // the case the plan reads metadata for. The field is added or absent, never emptied.
+    const std::string layers =
+        shape.typed ? R"(,
+      "layer_types": [")" + shape.layer_zero + R"(",")" + shape.layer_one + R"("])"
+                    : std::string{};
+    return R"({
+      "architectures": ["Qwen3_5ForCausalLM"],
+      "model_type": "qwen3_5_text",
+      "hidden_size": )" + std::to_string(shape.hidden) + R"(,
+      "vocab_size": )" + std::to_string(shape.vocabulary) + R"(,
+      "num_hidden_layers": )" + std::to_string(kLayers) + R"(,
+      "intermediate_size": )" + std::to_string(kIntermediate) + R"(,
+      "num_attention_heads": )" + std::to_string(kHeads) + R"(,
+      "num_key_value_heads": )" + std::to_string(kKvHeads) + R"(,
+      "head_dim": )" + std::to_string(kHeadDim) + R"(,
+      "linear_num_key_heads": )" + std::to_string(kKeyHeads) + R"(,
+      "linear_num_value_heads": )" + std::to_string(shape.value_heads) + R"(,
+      "linear_key_head_dim": )" + std::to_string(kGdnHeadDim) + R"(,
+      "linear_value_head_dim": )" + std::to_string(kGdnHeadDim) + R"(,
+      "linear_conv_kernel_dim": )" + std::to_string(kTaps) + R"(,
+      "tie_word_embeddings": )" + std::string(shape.tied ? "true" : "false") + R"(,
+      "rms_norm_eps": 1e-6,
+      "max_position_embeddings": 4096,
+      "rope_parameters": {
+        "rope_theta": 1000000000.0,
+        "partial_rotary_factor": 1.0,
+        "mrope_section": [3, 3, 2]
+      })" + layers + R"(
+    })";
+}
+
+// The exporter's conventions, restated independently of the plan so the two can disagree.
+std::vector<std::pair<std::uint64_t, std::uint64_t>> query_head_rows() {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> rows;
+    for (std::uint64_t head = 0; head < kHeads; ++head) {
+        rows.emplace_back(head * 2 * kHeadDim, kHeadDim);
+    }
+    return rows;
+}
+std::vector<std::pair<std::uint64_t, std::uint64_t>> gate_head_rows() {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> rows;
+    for (std::uint64_t head = 0; head < kHeads; ++head) {
+        rows.emplace_back(head * 2 * kHeadDim + kHeadDim, kHeadDim);
+    }
+    return rows;
+}
+// Value head `head` sits at stored position `(head % per_key) * key_heads + head / per_key`, which is
+// the interleaving the llama.cpp exporter writes and the grouped order NInfer's GDN reads undoes.
+std::vector<std::pair<std::uint64_t, std::uint64_t>> grouped_value_rows(std::uint64_t first) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> rows;
+    const std::uint64_t per_key = kValueHeads / kKeyHeads;
+    for (std::uint64_t head = 0; head < kValueHeads; ++head) {
+        rows.emplace_back(first + ((head % per_key) * kKeyHeads + head / per_key) * kGdnHeadDim,
+                          kGdnHeadDim);
+    }
+    return rows;
+}
+
+struct Bound {
+    const char* parameter;
+    const char* tensor;
+    std::uint64_t columns; // the model's input width, which is also the fixture's row width
+    std::uint64_t row_bytes;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> rows; // in the order the parameter reads
+    bool whole_object;
+};
+
+// A planned Binding, checked against the file: the parts name runs of the tensor named, each part
+// begins and ends on a row, and the rows they select are the ones listed -- read back out of the
+// object's own bytes, where each row says which row it is.
+void check_binding(const Reader& reader, const Bound& want, const char* because) {
+    const auto& directory = reader.directory();
+    const auto found      = directory.bindings.find(want.parameter);
+    require(found != directory.bindings.end(), want.parameter);
+    const auto& binding = found->second;
+
+    std::uint64_t covered = 0;
+    for (const auto& row_run : want.rows) { covered += row_run.second; }
+    require(binding.elements == covered * want.columns, because);
+
+    require(binding.whole_object == want.whole_object, because);
+    require(binding.parts.size() == (want.whole_object ? std::size_t(1) : want.rows.size()),
+            because);
+
+    const auto handle = reader.find(want.tensor);
+    const auto& object = directory.tensor(handle);
+    const std::vector<std::byte> whole = reader.read_object(handle);
+    require(whole.size() == object.bytes, because);
+
+    // The parts in the order the Binding lists them, decoded back to rows.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> selected;
+    for (const auto& part : binding.parts) {
+        require(part.object == handle, because);
+        require(part.begin % want.columns == 0 && part.end % want.columns == 0,
+                "a planned Binding's parts begin and end on rows");
+        for (auto row = part.begin / want.columns; row < part.end / want.columns; ++row) {
+            selected.emplace_back(row, 1);
+        }
+    }
+    // Compare the rows the plan selected with the rows the parameter is. `selected` is the parameter's
+    // own order, so a permutation in the wrong direction is a failure even when the coverage is right.
+    std::vector<std::uint64_t> want_rows;
+    for (const auto [begin, count] : want.rows) {
+        for (std::uint64_t row = begin; row < begin + count; ++row) { want_rows.push_back(row); }
+    }
+    require(selected.size() == want_rows.size(), because);
+    for (std::size_t index = 0; index < want_rows.size(); ++index) {
+        require(selected[index].first == want_rows[index], because);
+        // ...and the bytes at that part really are that row's, which is what makes the check about
+        // the file rather than about the plan's own bookkeeping.
+        const auto row_begin = std::ptrdiff_t(selected[index].first * want.row_bytes);
+        const auto row_end   = row_begin + std::ptrdiff_t(want.row_bytes);
+        const auto marker    = std::byte(std::uint8_t(want_rows[index] % 251u));
+        require(std::all_of(whole.begin() + row_begin, whole.begin() + row_end,
+                            [&](std::byte byte) { return byte == marker; }),
+                "a planned Binding selects the rows it names, byte for byte");
+    }
+}
+
+bool named(const std::vector<std::string>& notes, std::string_view tensor, std::string_view phrase) {
+    return std::any_of(notes.begin(), notes.end(), [&](const std::string& note) {
+        return note.find(tensor) == 0 && note.find(phrase) != std::string::npos;
+    });
+}
+
+// The nearest BF16 to a float, which is what a stored BF16 word is. Stated here rather than borrowed so
+// a check compares a planned word with the value the model reads, not with the expression the artifact
+// layer happened to use to get there.
+float as_bf16(float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    bits += 0x7fffu + ((bits >> 16) & 1u); // round to nearest, ties to even
+    const std::uint32_t kept = bits & 0xffff0000u;
+    float rounded = 0.0f;
+    std::memcpy(&rounded, &kept, sizeof(rounded));
+    return rounded;
+}
+
+float bf16_at(std::span<const std::byte> bytes, std::size_t index) {
+    const std::uint32_t bits = std::uint32_t(std::uint8_t(bytes[index * 2])) |
+                               (std::uint32_t(std::uint8_t(bytes[index * 2 + 1])) << 8u);
+    const std::uint32_t widened = bits << 16u;
+    float value = 0.0f;
+    std::memcpy(&value, &widened, sizeof(value));
+    return value;
+}
+
+float f32_at(std::span<const std::byte> bytes, std::size_t index) {
+    float value = 0.0f;
+    std::memcpy(&value, bytes.data() + std::ptrdiff_t(index * 4), sizeof(value));
+    return value;
+}
+
+// The third word width an object of this layer carries: the INT32 indices of a gathered input. Read
+// little-endian, because that is how the artifact layer wrote every word above.
+std::int32_t i32_at(std::span<const std::byte> bytes, std::size_t index) {
+    std::uint32_t bits = 0;
+    for (std::size_t byte = 0; byte < 4; ++byte) {
+        bits |= static_cast<std::uint32_t>(bytes[index * 4 + byte]) << (byte * 8U);
+    }
+    return static_cast<std::int32_t>(bits);
+}
+
+void require_word(bool condition, std::uint64_t word, const char* because) {
+    if (condition) { return; }
+    throw std::runtime_error(std::string(because) + ", word " + std::to_string(word));
+}
+
+// The channel the release stores a grouped convolution channel at: the two key projections keep their
+// places, and the value channels come back from the tiling the exporter wrote. The plan says the same
+// thing for projections in its bindings; a computed object has no part list to inspect, so the channel
+// order is restated here and compared against bytes.
+std::uint64_t stored_channel(std::uint64_t channel) {
+    if (channel < 2 * kKeyDim) { return channel; }
+    const auto offset   = channel - 2 * kKeyDim;
+    const auto head     = offset / kGdnHeadDim;
+    const auto within   = offset % kGdnHeadDim;
+    const auto per_key  = kValueHeads / kKeyHeads;
+    const auto stored   = (head % per_key) * kKeyHeads + head / per_key;
+    return 2 * kKeyDim + stored * kGdnHeadDim + within;
+}
+
+// A parameter whose object the plan computes. That the binding names one whole object, that the entry
+// calls it computed, and that the object is in the format the model reads are shape; the words are the
+// weight. Each is decoded from the bytes the entry produced, and the tensor it came from is checked to
+// still be a file read: a computed object built from the wrong tensor of the same width would pass
+// every shape check there is.
+void check_computed(const Reader& reader, const Directory& plan, std::string_view parameter,
+                    std::string_view tensor, std::uint64_t words, std::string_view format,
+                    double tolerance, const std::function<float(std::uint64_t)>& want,
+                    const char* because) {
+    const auto found = plan.bindings.find(std::string(parameter));
+    require(found != plan.bindings.end(), because);
+    require(found->second.whole_object && found->second.parts.size() == 1,
+            "a computed parameter is bound to one whole computed object");
+    const auto handle = found->second.parts.front().object;
+    require(reader.derived(handle), "the entry says the parameter's object is computed");
+    const auto& object = reader.directory().tensor(handle);
+    require(object.format == format, because);
+    require(object.layout == "contiguous_le_v1", because);
+    require(object.bytes == words * (format == "bf16" ? 2 : 4),
+            "a computed object is as large as the shape the model reads, in the words the model reads");
+    require(object.id.rfind(std::string(tensor) + "#", 0) == 0,
+            "a computed object's id names the tensor it was computed from");
+    require(!reader.derived(reader.find(tensor)),
+            "and the tensor it was computed from stays a positional read of the release");
+
+    const auto bytes = reader.read_object(handle);
+    require(bytes.size() == object.bytes, because);
+    for (std::uint64_t word = 0; word < words; ++word) {
+        const float got = format == "bf16" ? bf16_at(bytes, word) : f32_at(bytes, word);
+        require_word(std::abs(got - want(word)) <= tolerance, word, because);
+    }
+}
+
+std::string throws(std::function<void()> run) {
+    try {
+        run();
+    } catch (const std::exception& error) {
+        return error.what();
+    }
+    return {};
+}
+
+// The plan a release and its checkpoint produce together, adopted by the Reader that opened the
+// release: after this the entry looks, to everything downstream, like an artifact that stated its own
+// semantics and stored the weights its parameters read.
+struct Loaded {
+    Scratch scratch;
+    Reader reader;
+    std::vector<std::string> deferred;
+    explicit Loaded(std::string_view name, const std::vector<std::string>& omit = {},
+                    const std::vector<Retype>& retype = {})
+        : reader(write_release(scratch, name, omit, retype)) {}
+};
+
+// What the plan can say without computing a byte: the FFN, the attention projections, the GDN
+// projections and controls, the table and the tied head. Each is a selection of rows the release
+// already holds in the order the model wants them, or a selection with the tiling undone.
+void binds_what_a_gguf_already_holds() {
+    Loaded loaded("dense.gguf");
+    const auto plan     = plan_dense_gguf(loaded.reader, dense_config({}));
+    loaded.reader.adopt_plan(LoadPlan{plan.directory, plan.derived});
+    const auto& reader = loaded.reader;
+
+    require(reader.directory().components.contains("text"),
+            "a plan supplies the component the model loads");
+    require(reader.directory().components.at("text").config["num_hidden_layers"] == kLayers,
+            "and its config is the checkpoint's own, which is the only statement of the model's "
+            "shape a GGUF does not have");
+
+    // The FFN and the table: parameters the release holds in one piece.
+    check_binding(reader, {"text/layers/0/mlp/gate", "blk.0.ffn_gate.weight", kHidden,
+                           q8_row_bytes(kHidden), {{0, kIntermediate}}, true},
+                  "a gate projection is its tensor, whole");
+    check_binding(reader, {"text/layers/0/mlp/down", "blk.0.ffn_down.weight", kIntermediate,
+                           q8_row_bytes(kIntermediate), {{0, kHidden}}, true},
+                  "a down projection is its tensor, whole");
+    check_binding(reader, {"text/token_embedding", "token_embd.weight", kHidden,
+                           q8_row_bytes(kHidden), {{0, kVocab}}, true},
+                  "an embedding table is its tensor, whole");
+    check_binding(reader, {"text/output_head", "token_embd.weight", kHidden, q8_row_bytes(kHidden),
+                           {{0, kVocab}}, true},
+                  "a tied head is the same coverage under the name the sampler reads");
+
+    // Attention: `attn_q.weight` alternates query and gate per head, so neither parameter is the
+    // tensor; each is the runs of it its heads occupy.
+    check_binding(reader, {"text/layers/1/attention/query", "blk.1.attn_q.weight", kHidden,
+                           q8_row_bytes(kHidden), query_head_rows(), false},
+                  "query is one run of each head's rows in the interleaved matrix");
+    check_binding(reader, {"text/layers/1/attention/gate", "blk.1.attn_q.weight", kHidden,
+                           q8_row_bytes(kHidden), gate_head_rows(), false},
+                  "gate is the other run of each head's rows");
+    check_binding(reader, {"text/layers/1/attention/key", "blk.1.attn_k.weight", kHidden,
+                           q8_row_bytes(kHidden), {{0, kKvRows}}, true},
+                  "a key projection is its tensor, whole");
+    check_binding(reader, {"text/layers/1/attention/output", "blk.1.attn_output.weight", kQueryRows,
+                           q8_row_bytes(kQueryRows), {{0, kHidden}}, true},
+                  "an output projection is its tensor, whole");
+
+    // GDN: the same interleaving argument, over a matrix whose value rows are tiled by head. The
+    // grouped order the Engine reads is a permutation of whole head runs, so it is expressible as a
+    // part list -- and the permutation is not the identity, which is the point.
+    check_binding(reader, {"text/layers/0/gdn/query", "blk.0.attn_qkv.weight", kHidden,
+                           q8_row_bytes(kHidden), {{0, kKeyDim}}, false},
+                  "a GDN query projection is the first key_dim rows of qkv");
+    check_binding(reader, {"text/layers/0/gdn/key", "blk.0.attn_qkv.weight", kHidden,
+                           q8_row_bytes(kHidden), {{kKeyDim, kKeyDim}}, false},
+                  "and a key projection the second");
+    check_binding(reader, {"text/layers/0/gdn/value", "blk.0.attn_qkv.weight", kHidden,
+                           q8_row_bytes(kHidden), grouped_value_rows(2 * kKeyDim), false},
+                  "a value projection is its value heads, gathered out of the tiled order");
+    check_binding(reader, {"text/layers/0/gdn/z", "blk.0.attn_gate.weight", kHidden,
+                           q8_row_bytes(kHidden), grouped_value_rows(0), false},
+                  "and z is gathered the same way, because it is tiled the same way");
+    check_binding(reader, {"text/layers/0/gdn/a_projection", "blk.0.ssm_alpha.weight", kHidden,
+                           kHidden * 2, {{0, kValueHeads}}, true},
+                  "a BF16 control projection is its tensor, whole");
+    check_binding(reader, {"text/layers/0/gdn/output", "blk.0.ssm_out.weight", kHidden,
+                           q8_row_bytes(kValueDim), {{0, kValueDim}}, true},
+                  "an output projection is its tensor whole, even though its columns are tiled heads: "
+                  "what moves is the activation's elements, declared by the Use, not the bytes");
+
+    // What the plan declines, and says why. Each remaining one needs bytes the release does not contain
+    // at all -- not a different arrangement of bytes it does, and not a value the entry can compute.
+    const auto& deferred = plan.deferred;
+    for (const std::string layer : {"0", "1"}) {
+        for (const char* suffix : {"ffn_gate", "ffn_up", "ffn_down", "attn_qkv"}) {
+            require(!named(deferred, "blk." + layer + '.' + suffix + ".weight", ":"),
+                    "a projection the release holds directly is not deferred");
+        }
+    }
+    // The weights whose values the release stores in another convention are bound too: the entry
+    // computes them, so they are no longer the reason a GGUF would need a preprocessed copy. Which
+    // values they compute to is the next check's business; here the claim is only that they are bound.
+    for (const char* tensor : {"output_norm.weight", "blk.0.attn_norm.weight",
+                               "blk.0.post_attention_norm.weight", "blk.0.ssm_a",
+                               "blk.0.ssm_conv1d.weight", "blk.0.ssm_norm.weight",
+                               "blk.1.attn_q_norm.weight", "blk.1.attn_k_norm.weight"}) {
+        require(!named(deferred, tensor, ":"),
+                "a weight the entry can compute from the release's own words is bound, not deferred");
+    }
+    require(!named(deferred, "blk.0.ssm_out.weight", ":"),
+            "and the projection whose gather the release cannot state is still bound: its gather is "
+            "computed, its bytes are not moved");
+    require(!named(deferred, "blk.0.ssm_dt.bias", ":"),
+            "an F32 control the model reads as F32 is bound, not deferred");
+    require(!named(deferred, "blk.0.ssm_alpha.weight", ":"),
+            "and a BF16 control the model reads as BF16 is bound");
+
+    // The audit property: nothing in the release is passed over. A weight that no parameter reads is
+    // a model that computed with a missing projection, so the plan either binds it or says where it
+    // stands -- and a tensor named only in the audit tail would mean the plan missed a parameter.
+    for (const auto& [name, tensor] : reader.gguf()->tensors()) {
+        const bool bound = std::any_of(reader.directory().bindings.begin(),
+                                       reader.directory().bindings.end(),
+                                       [&](const auto& entry) {
+                                           return std::any_of(entry.second.parts.begin(),
+                                                              entry.second.parts.end(),
+                                                              [&](const Part& part) {
+                                                                  const auto& id =
+                                                                      reader.directory()
+                                                                          .tensor(part.object)
+                                                                          .id;
+                                                                  // Either the parameter names the
+                                                                  // object, or it names one computed
+                                                                  // from it -- which is the same weight,
+                                                                  // reached by a value transformation
+                                                                  // instead of by a row selection.
+                                                                  return id == name ||
+                                                                         id.rfind(name + "#", 0) == 0;
+                                                              });
+                                       });
+        const bool reported =
+            std::any_of(deferred.begin(), deferred.end(),
+                        [&](const std::string& note) { return note.find(name + ":") == 0; });
+        require(bound || reported,
+                "every tensor of the release is bound by a parameter or named as deferred");
+    }
+
+    // The Uses the plan states, which is what decides the activation route. A ggml block's rows
+    // dequantize for A8, exactly as the converter's GGUF recipes record; a BF16 control does not.
+    Binder binder(reader);
+    const auto expect_policy = [&](std::string_view parameter, std::string_view input,
+                                   ActivationPolicy policy, const char* because) {
+        const auto& use = binder.use(parameter, input);
+        require(use.parameter == parameter && use.input == input, because);
+        require(use.activation_policy && *use.activation_policy == policy, because);
+    };
+    expect_policy("text/layers/1/attention/query", "text/layers/1/mixer_input",
+                  ActivationPolicy::AllowA8,
+                  "a quantized projection's activation may take the A8 route");
+    expect_policy("text/layers/0/mlp/down", "text/layers/0/mlp/product", ActivationPolicy::AllowA8,
+                  "and so does a down projection, over the FFN's product");
+    expect_policy("text/output_head", "text/final_hidden", ActivationPolicy::AllowA8,
+                  "including the head, over the final hidden");
+    expect_policy("text/layers/0/gdn/a_projection", "text/layers/0/mixer_input",
+                  ActivationPolicy::A16Only,
+                  "a BF16 control's activation may not: there is no A8 route for its rows");
+
+    // The gap this plan exists to close: the logical parameters the loader asks for by name. A GGUF
+    // entry alone has none, and `Binder::parameter` refused them; with a plan adopted they resolve to
+    // the rows above. The name is the loader's -- `bind_gdn` asks for `gdn/query`, not a longer form a
+    // plan generator might invent -- because a plan that renames a parameter binds nothing.
+    const auto reference =
+        binder.parameter("text/layers/0/gdn/query", Shape{kKeyDim, kHidden},
+                         Residency::PinnedOrFiles);
+    require(reference.name == "text/layers/0/gdn/query",
+            "a logical parameter resolves against a planned Binding");
+    require(reference.binding.elements == kKeyDim * kHidden, "at the shape the parameter declares");
+
+    // The config the plan carries is the checkpoint's, and the model's parser accepts it: which is how
+    // a plan is known to be speaking the loader's language rather than its own.
+    models::LoadOptions options;
+    const auto config = models::qwen3_5::parse_config(reader.directory(), options);
+    require(!config.mtp && !config.vision.has_value(),
+            "a dense text plan describes a text model, and nothing else");
+}
+
+// The other half of the plan: the weights a release stores in a form the model does not read. These
+// are the tensors that used to be the argument for a preprocessed copy of a GGUF, and a plan supplies
+// them at open instead. So the checks here are about values: a computed weight with the right shape and
+// the wrong values is exactly the mistake a sidecar would then cache forever, and it is the kind a
+// shape check cannot see.
+void computes_what_a_release_stores_in_another_form() {
+    Loaded loaded("computed.gguf");
+    const auto plan = plan_dense_gguf(loaded.reader, dense_config({}));
+    loaded.reader.adopt_plan(LoadPlan{plan.directory, plan.derived});
+    const auto& reader = loaded.reader;
+
+    // Two norms per block, the QK norms on each full-attention block, the convolution, A_log and the
+    // GDN norm on each GDN block, the column gather that block's output projection needs, and the final
+    // norm: two blocks with one of each mixer gives eleven.
+    require(plan.derived.size() == 2 * kLayers + 2 + 3 + 1 + 1,
+            "a plan states each weight it computes, and nothing else");
+
+    const auto norm = [](std::string_view tensor) {
+        const auto ordinal = ordinal_of(tensor);
+        return [=](std::uint64_t word) { return as_bf16(float(word + ordinal) - 1.0f); };
+    };
+    check_computed(reader, plan.directory, "text/final_norm", "output_norm.weight", kHidden, "bf16",
+                   0.0, norm("output_norm.weight"),
+                   "the final norm is the centred w the model reads, as BF16 words");
+    check_computed(reader, plan.directory, "text/layers/0/input_norm", "blk.0.attn_norm.weight",
+                   kHidden, "bf16", 0.0, norm("blk.0.attn_norm.weight"),
+                   "so is a block's input norm");
+    check_computed(reader, plan.directory, "text/layers/0/post_attention_norm",
+                   "blk.0.post_attention_norm.weight", kHidden, "bf16", 0.0,
+                   norm("blk.0.post_attention_norm.weight"),
+                   "and the norm after the mixer");
+    check_computed(reader, plan.directory, "text/layers/1/input_norm", "blk.1.attn_norm.weight",
+                   kHidden, "bf16", 0.0, norm("blk.1.attn_norm.weight"),
+                   "on every block, not only the first");
+    check_computed(reader, plan.directory, "text/layers/1/attention/query_norm",
+                   "blk.1.attn_q_norm.weight", kHeadDim, "bf16", 0.0,
+                   norm("blk.1.attn_q_norm.weight"),
+                   "a per-head QK norm is centred too, at the width of an attention head");
+    check_computed(reader, plan.directory, "text/layers/1/attention/key_norm",
+                   "blk.1.attn_k_norm.weight", kHeadDim, "bf16", 0.0,
+                   norm("blk.1.attn_k_norm.weight"),
+                   "and the key norm is the other tensor, not the query norm's bytes at a new name");
+    check_computed(reader, plan.directory, "text/layers/0/gdn/norm", "blk.0.ssm_norm.weight",
+                   kGdnHeadDim, "bf16", 0.0, norm("blk.0.ssm_norm.weight"),
+                   "and so is the GDN output norm, at the width of a value head");
+
+    // A_log: the release stores `-exp(A_log)` and the model reads the logarithm of the negation. The
+    // fixture's word i is -exp(-(i + 1)), so the value the model reads is the exact integer -(i + 1).
+    // A plan that dropped the negation would produce a NaN; one that dropped the logarithm, a value
+    // near -exp(-x); one that read another tensor, anything else.
+    check_computed(reader, plan.directory, "text/layers/0/gdn/a_log", "blk.0.ssm_a", kValueHeads,
+                   "fp32", 1e-5, [](std::uint64_t word) { return -float(word + 1); },
+                   "A_log is log(-x) in F32, which is the value the recurrence reads");
+
+    // The convolution: stored (channels, taps) in F32 with its value channels tiled by head, read as
+    // (taps, channels) in BF16 with them grouped. Each stored word says which word it is, so a
+    // transform that kept the tiling, untiled with the inverse permutation, or swapped the axes is
+    // caught by the word that lands at (tap, channel).
+    const auto conv_ordinal = ordinal_of("blk.0.ssm_conv1d.weight");
+    check_computed(reader, plan.directory, "text/layers/0/gdn/convolution",
+                   "blk.0.ssm_conv1d.weight", kTaps * kQkvRows, "bf16", 0.0,
+                   [&](std::uint64_t index) {
+                       const auto tap = index / kQkvRows, channel = index % kQkvRows;
+                       return as_bf16(float(stored_channel(channel) * kTaps + tap + conv_ordinal));
+                   },
+                   "a convolution is transposed and its value channels regrouped, word for word");
+
+    // The point of computing rather than converting: these are parameters the loader asks for by name,
+    // and the Binder sends them down the routes it already has.
+    Binder binder(reader);
+    const auto norm_demand = binder.parameter("text/final_norm", Shape{kHidden}, Residency::Device);
+    require(norm_demand.binding.whole_object && norm_demand.binding.parts.size() == 1,
+            "a computed norm is a logical parameter like any other");
+    require(reader.derived(norm_demand.binding.parts.front().object),
+            "and the object it names belongs to the entry, which holds the bytes");
+
+    // What that leaves deferred: nothing. The last thing a dense release stored that a plan could not
+    // say with row runs was the gather over the output projection's input columns, and its numbers follow
+    // from the head widths -- so the entry computes them and the matrix stays exactly as the exporter
+    // wrote it, neither reordered nor requantised.
+    require(plan.deferred.empty(), "a dense release now binds everything it holds");
+
+    // The gather, read back through the Use that names it. `prepare.cpp` takes this role as INT32 words
+    // and maps a piece of logical columns through it, so a wrong permutation is a wrong model with every
+    // shape intact. The values are restated from the exporter's own rule -- stored column `c` multiplies
+    // the grouped activation element its tiled head belongs to -- rather than taken from the code that
+    // produced them, and they must invert the row gather the bindings above use or one of the two is
+    // lying about the head order.
+    const auto& use = reader.directory().uses.at({"text/layers/0/gdn/output",
+                                                  "text/layers/0/gdn/gated_output"});
+    const auto columns = use.auxiliaries.find("input_columns");
+    require(columns != use.auxiliaries.end() && columns->second.whole_object &&
+                columns->second.parts.size() == 1 && columns->second.elements == kValueDim,
+            "the Use states its input gather as one whole object over the activation's elements");
+    const auto gather = columns->second.parts.front().object;
+    require(reader.derived(gather),
+            "and the entry computed it, because the release holds no such array");
+    const auto order = reader.read_object(gather);
+    require(order.size() == kValueDim * 4, "one INT32 word per stored column");
+
+    const auto per_key = kValueHeads / kKeyHeads;
+    std::vector<std::int32_t> seen;
+    for (std::uint64_t column = 0; column < kValueDim; ++column) {
+        const auto head = column / kGdnHeadDim, lane = column % kGdnHeadDim;
+        const auto grouped = (head % kKeyHeads) * per_key + head / kKeyHeads;
+        require(i32_at(order, static_cast<std::size_t>(column)) ==
+                    static_cast<std::int32_t>(grouped * kGdnHeadDim + lane),
+                "stored column c multiplies the element its head belongs to in the grouped order the "
+                "model reads");
+        seen.push_back(i32_at(order, static_cast<std::size_t>(column)));
+    }
+    std::ranges::sort(seen);
+    std::vector<std::int32_t> every(static_cast<std::size_t>(kValueDim));
+    for (std::size_t element = 0; element < every.size(); ++element) {
+        every[element] = static_cast<std::int32_t>(element);
+    }
+    require(seen == every,
+            "and the gather is a permutation of the activation's elements, not a repetition of part of "
+            "them -- which is what a head order restated as an identity would look like");
+}
+
+// The release on its own, with no `layer_types` to lean on: the interval the exporter recorded has to
+// decide which blocks are attention, and the plan has to get the same answer the checkpoint would.
+void the_release_states_the_layer_pattern() {
+    Loaded loaded("untyped.gguf");
+    const auto plan = plan_dense_gguf(loaded.reader, dense_config({.typed = false}));
+    loaded.reader.adopt_plan(LoadPlan{plan.directory, plan.derived});
+    check_binding(loaded.reader, {"text/layers/1/attention/key", "blk.1.attn_k.weight", kHidden,
+                                  q8_row_bytes(kHidden), {{0, kKvRows}}, true},
+                  "the last block of each pair runs full attention, from the release's interval");
+    check_binding(loaded.reader, {"text/layers/0/gdn/query", "blk.0.attn_qkv.weight", kHidden,
+                                  q8_row_bytes(kHidden), {{0, kKeyDim}}, false},
+                  "and the others run a GDN mixer");
+    require(plan.deferred.empty(),
+            "and deciding the pattern from the release's interval alone still leaves a plan that binds "
+            "every weight -- an unaccounted tensor would show up here, not only in the typed fixture");
+}
+
+// Where the checkpoint and the release disagree, the plan stops. These are the mismatches that would
+// otherwise read the right bytes as the wrong matrix -- a wrong width is not a wrong value, it is a
+// wrong model, and the reader of the message needs both numbers to fix it.
+void disagreements_are_refused() {
+    {
+        Loaded loaded("hidden.gguf");
+        const auto text = throws([&] {
+            (void) plan_dense_gguf(loaded.reader, dense_config({.hidden = 65}));
+            loaded.reader.adopt_plan(loaded.reader.directory());
+        });
+        require(text.find("qwen35.embedding_length") != std::string::npos &&
+                    text.find("64") != std::string::npos && text.find("65") != std::string::npos,
+                "a width the release and the config disagree about is named with both numbers");
+    }
+    {
+        Loaded loaded("pattern.gguf");
+        const auto text = throws([&] {
+            (void) plan_dense_gguf(loaded.reader, dense_config(Checkpoint{.layer_zero = "full_attention"}));
+        });
+        require(text.find("layer 0") != std::string::npos &&
+                    text.find("full_attention_interval") != std::string::npos,
+                "a checkpoint whose pattern contradicts the release's interval says which layer");
+    }
+    {
+        // A release that stored a norm in BF16 has a different convention, not a form the entry can
+        // compute from: the F32 words there to centre are absent, and centring BF16 words would read
+        // two norms out of one tensor's bytes.
+        Loaded loaded("bf16_norm.gguf", {}, {Retype{"output_norm.weight", kBF16, 2}});
+        const auto text = throws([&] { (void) plan_dense_gguf(loaded.reader, dense_config({})); });
+        require(text.find("output_norm.weight") != std::string::npos &&
+                    text.find("F32 words") != std::string::npos,
+                "a norm stored where there are no F32 words to compute from names the tensor and the "
+                "words it needed");
+    }
+    {
+        Loaded loaded("heads.gguf");
+        const auto text = throws([&] {
+            (void) plan_dense_gguf(loaded.reader, dense_config({.value_heads = 5}));
+        });
+        require(text.find("whole number of key heads") != std::string::npos,
+                "value heads that are not a multiple of key heads have no tiling to undo");
+    }
+    {
+        // A release that is not this model at all: the config describes a full-attention block, and
+        // the file has no query matrix for it.
+        Loaded loaded("sparse.gguf", {"blk.1.attn_q.weight"});
+        const auto text = throws([&] {
+            (void) plan_dense_gguf(loaded.reader, dense_config({}));
+        });
+        require(text.find("blk.1.attn_q.weight") != std::string::npos &&
+                    text.find("absent") != std::string::npos,
+                "a tensor the geometry requires and the file lacks is named");
+    }
+}
+
+// Two cases where the release is fine and only the model's expectation makes it not, and the answer is
+// to say so rather than bind a partial weight: a head that is tied but stored twice, and a vocabulary
+// the release condensed below what the model indexes.
+void partial_weights_are_named_not_bound() {
+    {
+        Loaded loaded("untied.gguf");
+        const auto plan = plan_dense_gguf(loaded.reader, dense_config({.tied = false}));
+        require(named(plan.deferred, "output.weight", "unties the head"),
+                "an untied head the release does not store is a missing weight, not a tied one");
+        require(!loaded.reader.directory().bindings.contains("text/output_head"),
+                "and it is not bound");
+    }
+    {
+        Loaded loaded("condensed.gguf");
+        const auto plan = plan_dense_gguf(loaded.reader, dense_config({.vocabulary = 128}));
+        require(named(plan.deferred, "token_embd.weight", "padding"),
+                "a release that condensed the vocabulary stores fewer rows than the model indexes, "
+                "and the rows between are not bytes of the file");
+        require(!loaded.reader.directory().bindings.contains("text/token_embedding"),
+                "so neither the table nor a tied head is bound");
+    }
+}
+
+// The Reader's side of the bargain: a plan brings semantics and no bytes, and every reference in it has
+// to resolve against the objects the entry opened. A plan that does not is a bug in a plan generator,
+// and it should surface as a refusal at open rather than as a wrong read at inference. (The other half
+// of the same rule -- that a `.ninfer` artifact, which states its own semantics, takes no plan at all --
+// is the same test with the entry kind as the condition, and is checked where a converted artifact is
+// at hand.)
+void a_plan_bringing_bytes_or_lies_is_refused() {
+    Loaded loaded("guards.gguf");
+    const auto plan = plan_dense_gguf(loaded.reader, dense_config({}));
+
+    {
+        auto bringing = plan.directory;
+        bringing.objects.emplace_back(TensorObject{.id = "computed", .bytes = 64});
+        require(throws([&] { loaded.reader.adopt_plan(bringing); })
+                    .find("somewhere to keep them") != std::string::npos,
+                "a plan that brings weight bytes needs storage, which a plan does not decide");
+    }
+    {
+        auto drifting   = plan.directory;
+        auto& binding   = drifting.bindings.at("text/layers/0/mlp/gate");
+        binding.parts   = {Part{ObjectHandle{binding.parts.front().object.index + 9999}, 0, 16}};
+        const auto text = throws([&] { loaded.reader.adopt_plan(drifting); });
+        require(text.find("does not hold") != std::string::npos,
+                "a Binding that names an object the entry does not open is refused at open");
+    }
+    {
+        auto unbound   = plan.directory;
+        unbound.uses.emplace(std::pair<std::string, std::string>{"text/absent", "text/final_hidden"},
+                             Use{.parameter          = "text/absent",
+                                  .input             = "text/final_hidden",
+                                  .activation_policy = ActivationPolicy::AllowA8});
+        const auto text = throws([&] { loaded.reader.adopt_plan(LoadPlan{unbound, plan.derived}); });
+        require(text.find("leaves unbound") != std::string::npos,
+                "a Use for a parameter nothing binds is a plan's typo, and is named as one");
+    }
+    {
+        // A computed object the entry cannot place: the plan numbered it as if it knew which handle it
+        // would get, and a swapped pair would bind two norms to each other's bytes at the right shapes.
+        auto misplaced    = plan.derived;
+        misplaced.front().handle = ObjectHandle{misplaced.front().handle.index + 7};
+        const auto text  = throws([&] { loaded.reader.adopt_plan(LoadPlan{plan.directory, misplaced}); });
+        require(text.find("numbers it object") != std::string::npos,
+                "a plan that guesses its own handles is refused rather than renumbered");
+    }
+    {
+        auto adrift    = plan.derived;
+        adrift.front().source = ObjectHandle{9000};
+        const auto text = throws([&] { loaded.reader.adopt_plan(LoadPlan{plan.directory, adrift}); });
+        require(text.find("not an object the entry opened") != std::string::npos,
+                "a computed object whose source the entry never opened is named");
+    }
+    {
+        // A Use's auxiliary is a Binding like any other, and is checked the same way: a column array
+        // naming an object nothing holds would be read as whatever bytes happened to be there, and then
+        // used as indices into an activation.
+        auto lying      = plan.directory;
+        auto& gather    = lying.uses.at({"text/layers/0/gdn/output",
+                                         "text/layers/0/gdn/gated_output"})
+                              .auxiliaries.at("input_columns");
+        gather.parts    = {Part{ObjectHandle{9000}, 0, kValueDim}};
+        const auto text = throws([&] { loaded.reader.adopt_plan(LoadPlan{lying, plan.derived}); });
+        require(text.find("input_columns") != std::string::npos &&
+                    text.find("does not hold") != std::string::npos,
+                "a planned gather that names no object is refused by role name, at open");
+    }
+    {
+        // And the range rule covers it -- against an object the plan itself computes, which is where a
+        // gather points: the entry has to resolve that handle before anything reads one word past it.
+        auto past       = plan.directory;
+        auto& gather    = past.uses.at({"text/layers/0/gdn/output",
+                                        "text/layers/0/gdn/gated_output"})
+                             .auxiliaries.at("input_columns");
+        gather.parts    = {Part{gather.parts.front().object, 0, kValueDim + 1}};
+        const auto text = throws([&] { loaded.reader.adopt_plan(LoadPlan{past, plan.derived}); });
+        require(text.find("cannot read past the tensor") != std::string::npos,
+                "a gather one word longer than its own array is caught, not read out of whatever object "
+                "happens to follow");
+    }
+    {
+        loaded.reader.adopt_plan(LoadPlan{plan.directory, plan.derived});
+        const auto text =
+            throws([&] { loaded.reader.adopt_plan(LoadPlan{plan.directory, plan.derived}); });
+        require(text.find("already") != std::string::npos,
+                "a plan is adopted once: a second copy would silently re-point the same parameters and "
+                "compute the same weights twice");
+    }
+}
+
+// The handles of every object the entry computes: the ones a parameter binds, and the ones a Use reads
+// as an auxiliary. Both are computed weights, and a cache that filled in one but not the other is not
+// warm -- which is why the sidecar checks count both. `#` is what separates a computed object's id from
+// the tensor it came from, so it is also what tells these apart from the weights the release holds.
+std::vector<ObjectHandle> computed_handles(const Reader& reader) {
+    std::vector<ObjectHandle> out;
+    const auto& directory = reader.directory();
+    const auto add        = [&](const Binding& binding) {
+        for (const auto& part : binding.parts) {
+            if (directory.tensor(part.object).id.find('#') != std::string::npos) {
+                out.push_back(part.object);
+            }
+        }
+    };
+    for (const auto& [parameter, binding] : directory.bindings) { add(binding); }
+    for (const auto& [key, use] : directory.uses) {
+        for (const auto& [role, auxiliary] : use.auxiliaries) { add(auxiliary); }
+    }
+    return out;
+}
+
+// Every weight the plan computes, spelled as bytes and keyed by the id the plan gave it. Two loads that
+// agree on these agree about the model; two that differ are caught here rather than in the first token
+// the sampler produces.
+std::map<std::string, Bytes> computed_weights(const Reader& reader) {
+    std::map<std::string, Bytes> out;
+    for (const auto handle : computed_handles(reader)) {
+        const auto& object = reader.directory().tensor(handle);
+        const auto bytes   = reader.read_object(handle);
+        require(bytes.size() == object.bytes, "a computed weight is as large as it declares");
+        if (const auto [it, inserted] = out.emplace(object.id, std::move(bytes)); !inserted) {
+            require(it->second == bytes,
+                    "two parameters bound to one computed weight read the same bytes");
+        }
+    }
+    return out;
+}
+
+std::vector<std::byte> file_bytes(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::vector<std::byte> bytes((std::size_t) std::filesystem::file_size(path));
+    in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return bytes;
+}
+
+std::size_t count_files(const std::filesystem::path& directory) {
+    if (!std::filesystem::is_directory(directory)) { return 0; }
+    return static_cast<std::size_t>(std::distance(std::filesystem::directory_iterator(directory),
+                                                 std::filesystem::directory_iterator{}));
+}
+
+// One load of the release, with the plan adopted and its computed weights read. Every mode is asked the
+// same question -- what are this model's weights -- and the checks below are that it gets the same answer
+// whichever way the bytes arrived.
+struct Cached {
+    Reader reader;
+    SidecarStats stats;
+    std::map<std::string, Bytes> weights;
+    std::vector<ObjectHandle> handles;
+};
+
+Cached load_with_cache(const std::filesystem::path& release, const std::filesystem::path& cache,
+                       SidecarMode mode) {
+    Cached loaded{Reader(release, {}, SidecarOptions{cache, mode}), {}, {}, {}};
+    const auto plan = plan_dense_gguf(loaded.reader, dense_config({}));
+    loaded.reader.adopt_plan(LoadPlan{plan.directory, plan.derived});
+    loaded.stats   = loaded.reader.sidecar_stats();
+    loaded.weights = computed_weights(loaded.reader);
+    loaded.handles = computed_handles(loaded.reader);
+    return loaded;
+}
+
+// The sidecar: the optional preprocessed copy of the weights a plan computes, and the four things it
+// must not do. It must not change the answer; it must not touch the release; it must not be trusted
+// beyond what its header proves; and it must not turn a cache problem into a load failure.
+void a_cached_weight_is_the_same_weight() {
+    Scratch scratch;
+    const auto release  = write_release(scratch, "cache.gguf");
+    const auto cache    = scratch / "cache";
+    const auto released = file_bytes(release);
+
+    // The cold load: nothing cached, so everything computed and left behind for the next one.
+    const auto cold = load_with_cache(release, cache, SidecarMode::Auto);
+    require(!cold.weights.empty(), "the plan computes weights to cache");
+    require(cold.stats.looked == cold.weights.size(), "and every one of them is looked for");
+    require(cold.stats.hits == 0 && cold.stats.writes == cold.weights.size(),
+            "a cold cache computes and leaves a copy of each weight behind");
+    require(count_files(cache) == cold.weights.size(),
+            "one cache file per computed weight, which is what makes a write atomic per weight");
+    for (const auto handle : cold.handles) {
+        require(cold.reader.derived(handle), "a computed weight is the Reader's, not a file's");
+    }
+
+    // The warm load: same release, same plan, bytes from the cache instead of from a computation.
+    const auto warm = load_with_cache(release, cache, SidecarMode::Auto);
+    require(warm.stats.hits == cold.weights.size() && warm.stats.writes == 0,
+            "a warm cache reads every weight and writes nothing");
+    require(warm.weights == cold.weights,
+            "a cached weight is byte for byte the weight the transform produces: this is the claim "
+            "that makes a preprocessed copy of a release optional rather than another model to keep "
+            "in step");
+    for (const auto handle : warm.handles) {
+        // A cached copy is in a file, so it stops being computed -- and gains what every other weight in
+        // a file has: one positional range, and a checksum that says the bytes are the bytes.
+        require(!warm.reader.derived(handle), "a cached weight is a weight in a file");
+        const auto& object = warm.reader.directory().tensor(handle);
+        require(object.xxh3.has_value(), "and a cached copy carries the hash its header declared");
+        const auto ranges = warm.reader.segments(object.offset, object.bytes);
+        require(ranges.size() == 1, "one positional read covers it, which is what a disk-resident "
+                                    "Op and a mapped parent both need");
+        const auto& record = warm.reader.directory().files[ranges.front().file_index];
+        require(record.path->find(cache.string()) == 0,
+                "and that range lies in the cache the caller named, not in the release");
+        require(warm.reader.verify_object(handle), "its checksum verifies");
+    }
+
+    // A cached copy joins the entry's file list, because that is where a positional read gets resolved:
+    // `segments()` answers with an index into it, and anything that reads a weight off disk has to be able
+    // to follow the answer. An uncached load lists only the release. Each list is the truth about the load
+    // that produced it, which is also why clearing the cache cannot leave a dangling entry.
+    require(cold.reader.directory().files.size() == 1, "a load that computes lists one file: the release");
+    require(warm.reader.directory().files.size() == 1 + cold.weights.size(),
+            "a load that reads the cache lists the release and one entry per cached weight");
+
+    // `readonly` reads what is there and adds nothing; `off` neither looks nor writes; both must produce
+    // the same weights, because the cache is a way of getting bytes and not a different set of them.
+    const auto read_only = load_with_cache(release, cache, SidecarMode::ReadOnly);
+    require(read_only.stats.hits == cold.weights.size() && read_only.stats.writes == 0,
+            "a read-only cache is read and never written");
+    require(read_only.weights == cold.weights, "and answers the same question the same way");
+
+    const auto elsewhere   = scratch / "no-cache";
+    const auto without     = load_with_cache(release, elsewhere, SidecarMode::Off);
+    require(without.stats.looked == 0 && without.stats.hits == 0 && without.stats.writes == 0,
+            "`off` does not look and does not write");
+    require(!std::filesystem::exists(elsewhere),
+            "and a load that is not caching does not create a cache directory -- opening a release "
+            "leaves no files behind is a promise about every mode, not only the default one");
+    require(without.weights == cold.weights, "the answer does not depend on the mode");
+
+    // `refresh` is the mode that proves a cache: it computes anyway and compares, so a cached copy whose
+    // bytes disagree with the plan is named instead of served.
+    const auto refreshed = load_with_cache(release, cache, SidecarMode::Refresh);
+    require(refreshed.stats.hits == cold.weights.size() && refreshed.stats.writes == cold.weights.size(),
+            "refresh computes, checks, and rewrites");
+    require(refreshed.weights == cold.weights, "and agrees with what the cold load computed");
+
+    // A payload corrupted behind a header that still says everything is fine. `auto` reads the file
+    // positionally -- it does not re-hash every byte on the way -- so what catches this is the checksum
+    // the cached copy carried, and what fixes it is `refresh`.
+    for (const auto& entry : std::filesystem::directory_iterator(cache)) {
+        auto bytes = file_bytes(entry.path());
+        bytes[kSidecarPayloadOffset] ^= std::byte{0x40};
+        std::ofstream out(entry.path(), std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    const auto poisoned   = load_with_cache(release, cache, SidecarMode::Auto);
+    require(poisoned.stats.hits == cold.weights.size(), "the headers still vouch for every copy");
+    require(poisoned.weights != cold.weights, "so a corrupted payload is read, which is what a "
+                                              "checksum is for rather than a cache's excuse");
+    bool checksum_refused = false;
+    try {
+        (void) poisoned.reader.verify_object(poisoned.handles.front());
+    } catch (const std::exception& error) {
+        checksum_refused = std::string(error.what()).find("XXH3") != std::string::npos;
+    }
+    require(checksum_refused, "and the cached copy's own hash refuses the bytes it vouched for");
+
+    const auto repaired = load_with_cache(release, cache, SidecarMode::Refresh);
+    require(repaired.weights == cold.weights, "refresh replaces what disagreed");
+    require(count_files(cache) == cold.weights.size(), "with the same number of entries, no stray "
+                                                      "temporary files left behind");
+    const auto after_repair = load_with_cache(release, cache, SidecarMode::Auto);
+    require(after_repair.weights == cold.weights && after_repair.stats.hits == cold.weights.size(),
+            "and the next ordinary load hits the repaired copies");
+
+    // A header that no longer describes its own file is a different case: it is not the bytes being
+    // wrong, it is the vouching. `auto` refuses rather than recomputing past it, because a cache full of
+    // entries nothing vouches for is a bug the user should hear about.
+    {
+        const auto victim = *std::filesystem::directory_iterator(cache);
+        std::filesystem::resize_file(victim.path(),
+                                     std::filesystem::file_size(victim.path()) - 256);
+        const auto text   = throws([&] { (void) load_with_cache(release, cache, SidecarMode::Auto); });
+        require(text.find("payload span") != std::string::npos &&
+                    text.find(victim.path().string()) != std::string::npos,
+                "a truncated cache entry names the file and both sizes, instead of being skipped");
+        const auto healed = load_with_cache(release, cache, SidecarMode::Refresh);
+        require(healed.weights == cold.weights,
+                "and refresh -- the mode a caller reaches for when the cache is the suspect -- replaces it");
+    }
+
+    // A copy that vouches for itself and is still wrong. The payload was changed *and* the header's hash
+    // rewritten to cover the change, so nothing the Reader consults disagrees: `auto` serves it, which is
+    // the honest limit of what a cache can promise about bytes it did not compute. The object's own
+    // checksum is what catches it, one entry at a time, and `refresh` is what fixes it -- and counts it.
+    {
+        const auto victim = *std::filesystem::directory_iterator(cache);
+        auto bytes        = file_bytes(victim.path());
+        bytes[kSidecarPayloadOffset] ^= std::byte{0x40};
+        const auto digest = xxh3_64bits(std::span(bytes).subspan(kSidecarPayloadOffset));
+        for (std::size_t byte = 0; byte < 8; ++byte) {
+            bytes[kSidecarPayloadHashOffset + byte] = std::byte((digest >> (byte * 8ULL)) & 0xFFULL);
+        }
+        {
+            std::ofstream out(victim.path(), std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+        }
+
+        const auto served = load_with_cache(release, cache, SidecarMode::Auto);
+        require(served.stats.hits == cold.weights.size(), "its own header still vouches for it");
+        require(served.weights != cold.weights, "so the Reader reads bytes the transform would not make");
+
+        std::size_t refused = 0;
+        for (const auto handle : served.handles) {
+            try {
+                (void) served.reader.verify_object(handle);
+            } catch (const std::exception& error) {
+                require(std::string(error.what()).find("XXH3") != std::string::npos,
+                        "and the hash the object carries refuses the bytes it was given");
+                ++refused;
+            }
+        }
+        require(refused == 1, "one entry per weight means one suspect, not a cache thrown into doubt "
+                              "wholesale -- which is why the entries are separate files");
+
+        const auto noticed = load_with_cache(release, cache, SidecarMode::Refresh);
+        require(noticed.stats.replaced == 1,
+                "refresh rebuilds the one copy whose bytes it would not have produced, and says how many "
+                "it had to -- a stale cache is a thing to report, not a reason to fail a load");
+        require(noticed.weights == cold.weights, "and the model gets the bytes the transform produces");
+        const auto after = load_with_cache(release, cache, SidecarMode::Auto);
+        require(after.weights == cold.weights && after.stats.replaced == 0,
+                "and the next ordinary load reads the repaired copy");
+    }
+
+    // Two releases, one directory. The entry's identity in the key is what keeps them apart, and these
+    // two are the case that makes it matter: their norms hold the same *values*, because the fixture
+    // derives every word from its position, so a key without the identity would hand one release the
+    // other's cached bytes and look entirely plausible. A rename is the other half of the same rule -- it
+    // changes the path and nothing else, so the cache still fits.
+    const auto again = load_with_cache(write_release(scratch, "again.gguf"), cache,
+                                       SidecarMode::ReadOnly);
+    require(again.stats.hits == cold.weights.size(),
+            "a release under another name is the same release, because its identity is of its bytes");
+    require(again.weights == cold.weights, "and it reads the weights it expects");
+
+    const auto other_model =
+        write_release(scratch, "f32_alpha.gguf", {}, {{"blk.0.ssm_alpha.weight", kF32, 4}});
+    const auto other = load_with_cache(other_model, cache, SidecarMode::Auto);
+    require(other.weights == cold.weights, "a second release whose norms hold identical values, by "
+                                          "value -- which is exactly why identity, not content, is what "
+                                          "a cache key has to carry");
+    require(other.stats.hits == 0 && other.stats.writes == other.weights.size(),
+            "still misses, because these bytes belong to a different entry, and fills in its own");
+    require(count_files(cache) == 2 * cold.weights.size(),
+            "the two releases keep separate entries in one directory");
+
+    // A cache that cannot be written is the cache's problem. A path occupied by a file rather than a
+    // directory says so in the only way a cold start can: by loading anyway, with the counts showing
+    // that nothing was kept.
+    const auto blocked = scratch / "blocked";
+    { 
+        std::ofstream occupied(blocked);
+        occupied << "not a directory";
+    }
+    const auto unwritten   = load_with_cache(release, blocked / "cache", SidecarMode::Auto);
+    require(unwritten.weights == cold.weights, "an unwritable cache still loads the right weights");
+    require(unwritten.stats.failure == cold.weights.size() && unwritten.stats.writes == 0,
+            "and says how many copies it could not keep");
+
+    // And the promise the whole direct-load path rests on: a sidecar writes next to the release, never
+    // into it.
+    require(file_bytes(release) == released, "a sidecar leaves every byte of the release untouched");
+}
+
+// The checkpoint's own files, in the shapes the frontend's parser accepts. Written by hand rather than
+// through a JSON library on purpose: the files a release sits beside are text somebody else exported,
+// and the loader has to read what it is given, not what a library would have emitted.
+//
+// The table is 55 single-character tokens -- printable ASCII from `#` up, so no quote or backslash has
+// to be escaped by hand -- with five Qwen delimiters added above them. Sixty tokens in all, which is
+// what keeps the public domain inside the fixture's 96 embedding rows.
+constexpr std::uint32_t kFixtureVocabTokens = 55, kFixtureFirstSpecial = 55, kFixtureTokenCount = 60;
+
+} // namespace
+
+
+int main() {
+    try {
+        binds_what_a_gguf_already_holds();
+        computes_what_a_release_stores_in_another_form();
+        a_cached_weight_is_the_same_weight();
+        the_release_states_the_layer_pattern();
+        disagreements_are_refused();
+        partial_weights_are_named_not_bound();
+        a_plan_bringing_bytes_or_lies_is_refused();
+        std::cout << "gguf dense plan checks passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

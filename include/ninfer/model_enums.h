@@ -78,6 +78,27 @@ enum class ExpertResidency : std::uint8_t {
     Disk,
 };
 
+// Where the engine may keep a preprocessed copy of the weights it computes as a model opens -- the ones
+// a GGUF release stores in the form its exporter chose (a norm as `1 + w`, `A_log` where the model reads
+// `log(-x)`, a convolution channel-last) and an artifact keeps in the form the model reads. Only those
+// live there: a weight a release already stores readably is read from the release, and a cache that
+// duplicated it would be a second copy of the model to keep in step. See docs/maintainer/
+// artifact-container.md section 11.6.
+enum class SidecarMode : std::uint8_t {
+    // Never look, never write: every load computes, and a load that is not caching leaves no files.
+    Off,
+    // Read a cached copy if one is there; on a miss compute and leave one. A hit is read positionally
+    // and is not re-hashed -- that is what the mode exists to avoid -- so a payload corrupted behind a
+    // valid header is caught by the object's own checksum, and repaired by Refresh.
+    Auto,
+    // Read a cached copy if one is there; compute otherwise; never write.
+    ReadOnly,
+    // Compute anyway, compare, and rewrite either way: the only mode that notices a cached copy whose
+    // payload was replaced together with the hash covering it, and it repairs that copy instead of
+    // failing the load.
+    Refresh,
+};
+
 // Whether decode replays CUDA Graphs.
 enum class CudaGraphMode : std::uint8_t {
     // Graphs, except where a device's copies queue behind one another (WDDM: Windows, WSL2) and

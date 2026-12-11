@@ -413,8 +413,18 @@ struct Reader::Impl {
     // Set when the entry was a GGUF rather than an artifact, which the plan layer reads to recover
     // what the container cannot state in objects.
     std::optional<GgufCatalog> gguf;
+    // The entry's computed objects, indexed like the directory's: set for an object whose bytes are
+    // produced from another object's, empty for one the files hold. `computed` holds the bytes once
+    // they have been produced, which adopt_plan does at open so a plan is refused before anything
+    // downstream can read a half-checked weight.
+    std::vector<std::optional<DerivedObject>> derived;
+    mutable std::vector<Bytes> computed;
+    // The cache of computed weights, when the caller named one. Only an entry that takes a plan has one,
+    // because only a plan computes: a `.ninfer` artifact states its own weights and has nothing to keep.
+    std::optional<Sidecar> sidecar;
 
-    Impl(const std::filesystem::path& path, std::span<const std::filesystem::path> overlays)
+    Impl(const std::filesystem::path& path, std::span<const std::filesystem::path> overlays,
+         const SidecarOptions& sidecar_options)
         : entry(path) {
         // The entry's first four bytes choose the container. A GGUF is weights that stay where their
         // release put them, so it opens without overlays: an overlay is a NInfer artifact, and
@@ -467,7 +477,25 @@ struct Reader::Impl {
             }
         }
         id = overlays.empty() ? entry_id : combined_id(entry_id, overlay_ids);
+        if (!sidecar_options.directory.empty() && sidecar_options.mode != SidecarMode::Off) {
+            // Only an entry that can take a plan has anything to keep, and a caller sets the mode once for
+            // a whole run: a `.ninfer` artifact in that run simply uses none of it, which `stats` shows
+            // as a cache that was never looked at.
+            if (gguf) {
+                // The key has to name the model whose bytes are cached, and the directory has to resolve
+                // the way a file record does -- absolutely, so that it is found from wherever the entry's
+                // own files are.
+                auto directory = sidecar_options.directory;
+                std::error_code error;
+                if (const auto absolute = std::filesystem::absolute(directory, error); !error) {
+                    directory = absolute;
+                }
+                sidecar.emplace(std::move(directory), id_text(id), sidecar_options.mode);
+            }
+        }
         geometries.resize(directory.objects.size());
+        derived.assign(directory.objects.size(), std::nullopt);
+        computed.resize(directory.objects.size());
     }
 
     InputFile& file(std::size_t index) const {
@@ -520,8 +548,9 @@ struct Reader::Impl {
     }
 };
 
-Reader::Reader(const std::filesystem::path& path, std::span<const std::filesystem::path> overlays)
-    : impl_(std::make_unique<Impl>(path, overlays)) {}
+Reader::Reader(const std::filesystem::path& path, std::span<const std::filesystem::path> overlays,
+               SidecarOptions sidecar)
+    : impl_(std::make_unique<Impl>(path, overlays, sidecar)) {}
 
 Reader::~Reader()                            = default;
 Reader::Reader(Reader&&) noexcept            = default;
@@ -532,6 +561,260 @@ const Directory& Reader::directory() const noexcept { return impl_->directory; }
 const ArtifactId& Reader::artifact_id() const noexcept { return impl_->id; }
 
 const GgufCatalog* Reader::gguf() const noexcept { return impl_->gguf ? &*impl_->gguf : nullptr; }
+
+// A plan says what a GGUF cannot: which tensor, or which runs of which tensor, each logical parameter
+// is; what activation multiplies it; and what the model's shape is. It is merged only after every
+// reference in it has been resolved against the objects this Reader already holds, so a plan that
+// mistypes a name or drifts from the release's geometry fails here, at open, where the message can
+// name the file -- not later, as an unbound parameter or a wrong-length read.
+void Reader::adopt_plan(const LoadPlan& incoming) {
+    if (!impl_->gguf) {
+        throw ArtifactError(impl_->entry.string() +
+                            ": only an entry that lacks its own semantics takes a plan, and a "
+                            "`.ninfer` artifact states its components, bindings and uses");
+    }
+    const Directory& plan = incoming.semantics;
+    auto& directory = impl_->directory;
+    std::vector<std::string> ids; // the computed ids already claimed, including within this plan
+    if (!plan.objects.empty() || !plan.derived_views.empty() || !plan.files.empty()) {
+        throw ArtifactError(impl_->entry.string() +
+                            ": a plan that brings weight bytes of its own needs somewhere to keep "
+                            "them, which is the sidecar's decision and not a plan's");
+    }
+    // A computed object's bytes are produced here, at open: that is what proves the object the plan
+    // declares is the object its source and transform produce, rather than a plausible weight whose
+    // values belong to someone else. Nothing lands in the entry until every reference in the plan has
+    // resolved, because a plan refused halfway would leave the entry holding a set of computed objects
+    // and half its parameters -- and the caller's next attempt would then fail with "an object with this
+    // id is already here" instead of the mistake it actually made.
+    const std::size_t stored_objects = directory.objects.size();
+    std::vector<TensorObject> prospective;
+    // One entry per derived object, in plan order -- so a hit's slot is empty, and the commit loop may
+    // index by the object rather than by the subset that happened to be computed.
+    std::vector<Bytes> produced;
+    // A cached copy stands in for computed bytes at the same index. It is kept apart from `produced`
+    // because the two join the entry differently: one is a weight in a file, the other is bytes the
+    // Reader holds.
+    std::vector<std::optional<SidecarHit>> kept;
+    prospective.reserve(incoming.derived.size());
+    produced.reserve(incoming.derived.size());
+    kept.reserve(incoming.derived.size());
+    for (std::size_t index = 0; index < incoming.derived.size(); ++index) {
+        const auto& spec    = incoming.derived[index];
+        const auto id       = std::string(spec.object.id);
+        const ObjectHandle handle{stored_objects + index};
+        if (directory.object_index.contains(id) ||
+            std::ranges::find(ids, id) != ids.end()) {
+            throw ArtifactError(id + ": the entry already holds an object with this id, or the plan "
+                                    "lists the same computed object twice");
+        }
+        ids.emplace_back(id);
+        if (spec.handle.index != handle.index) {
+            throw ArtifactError(id + ": the plan numbers it object " +
+                                std::to_string(spec.handle.index) + ", and the entry would give it " +
+                                std::to_string(handle.index) +
+                                ": a plan numbers its computed objects in the order it lists them");
+        }
+        if (spec.source.index >= stored_objects) {
+            throw ArtifactError(id + ": its source is not an object the entry opened");
+        }
+        if (!std::holds_alternative<TensorObject>(directory.object(spec.source))) {
+            throw ArtifactError(id + ": its source is a resource, not a tensor");
+        }
+        // A computed object's source is always an object the entry opened, which the range check above
+        // is what says: a plan cannot chain one computed object onto another, because the cache that
+        // held the first would then have to know what produced it.
+        const auto compute = [&] {
+            // A head-order gather follows from the widths, so its source is consulted for its shape and
+            // not read: pulling a multi-megabyte projection through the reader to produce four bytes per
+            // column would spend the load on values nothing looks at.
+            const auto values =
+                derived_reads_source(spec.transform) ? read_object(spec.source) : Bytes{};
+            auto fresh = derive_bytes(spec.object, directory.tensor(spec.source), values,
+                                      spec.transform, spec.channels);
+            if (fresh.size() != spec.object.bytes) {
+                throw ArtifactError(id + ": its transform produced " + std::to_string(fresh.size()) +
+                                    " bytes, and the plan declares " +
+                                    std::to_string(spec.object.bytes));
+            }
+            return fresh;
+        };
+
+        // The cache is asked first, because not computing is the whole point of it.
+        std::optional<SidecarKey> key;
+        if (impl_->sidecar) {
+            key = impl_->sidecar->key_for(spec, directory.tensor(spec.source).id);
+            if (const auto located = impl_->sidecar->locate(*key, spec.object.bytes)) {
+                if (impl_->sidecar->mode() != SidecarMode::Refresh) {
+                    prospective.emplace_back(spec.object);
+                    produced.emplace_back(); // parallel: these bytes come from a file, not from here
+                    kept.emplace_back(located);
+                    continue;
+                }
+                // `refresh` computes anyway, because it is the only mode that can tell a cached copy of
+                // what *this* entry computes from a cached copy of what some older rule computed.
+                const auto fresh  = compute();
+                const auto cached = impl_->sidecar->read(*located);
+                if (cached && *cached == fresh) {
+                    (void) impl_->sidecar->write(*key, fresh); // rewrite: that is what was asked for
+                    prospective.emplace_back(spec.object);
+                    produced.emplace_back();
+                    kept.emplace_back(located);
+                    continue;
+                }
+                // Either the payload could not be read, or it vouched for bytes this entry would not have
+                // produced -- the second being the case `refresh` exists for, since a payload consistent
+                // with a hash rewritten to cover it is a copy of an older rule and nothing else can tell.
+                // The answer is the bytes just computed, and the stale copy is replaced rather than served
+                // or made a failure: a cache the caller suspects is a cache they asked to be fixed.
+                impl_->sidecar->replaced_one();
+                (void) impl_->sidecar->write(*key, fresh);
+                prospective.emplace_back(spec.object);
+                produced.emplace_back(std::move(fresh));
+                kept.emplace_back(std::nullopt);
+                continue;
+            }
+        }
+        // Nothing usable was cached: compute it, and leave a copy for the next load if the mode writes.
+        auto bytes = compute();
+        if (impl_->sidecar) { (void) impl_->sidecar->write(*key, bytes); }
+        prospective.emplace_back(spec.object);
+        produced.emplace_back(std::move(bytes));
+        kept.emplace_back(std::nullopt);
+    }
+
+    // A planned Binding may name a computed object that is not in the entry yet, so a handle resolves
+    // against the stored objects and these prospective ones together. A null means the plan named a
+    // handle nothing fills, which is refused below.
+    const auto tensor_at = [&](std::size_t number) -> const TensorObject* {
+        if (number < stored_objects) {
+            const auto& object = directory.object(ObjectHandle{number});
+            return std::holds_alternative<TensorObject>(object)
+                       ? &std::get<TensorObject>(object)
+                       : nullptr;
+        }
+        const auto offset = number - stored_objects;
+        return offset < prospective.size() ? &prospective[offset] : nullptr;
+    };
+
+    // One Binding's parts, checked against the objects that will exist once the plan is adopted. The
+    // same rule covers a Use's auxiliaries: an `input_columns` array that ends past its tensor reads a
+    // neighbour's bytes as indices, and every element total still adds up.
+    const auto check_binding = [&](const Binding& binding, std::string_view what) {
+        if (binding.parts.empty() || binding.elements == 0) {
+            throw ArtifactError(std::string(what) + ": a planned Binding covers no elements");
+        }
+        for (const auto& part : binding.parts) {
+            const auto* tensor = tensor_at(part.object.index);
+            if (!tensor || part.begin >= part.end) {
+                throw ArtifactError(std::string(what) + ": its Binding names elements " +
+                                    std::to_string(part.begin) + ".." + std::to_string(part.end) +
+                                    " of object " + std::to_string(part.object.index) +
+                                    ", which the entry does not hold");
+            }
+            // The range has to lie inside the tensor it names. `elements` totals the whole Binding, so a
+            // part that ran past its tensor's last row would still add up, and would read the bytes of
+            // whatever follows -- an adjacent weight, and a value no shape check would question.
+            if (const auto elements = weight_element_count(tensor->shape); part.end > elements) {
+                throw ArtifactError(std::string(what) + ": its Binding ends at element " +
+                                    std::to_string(part.end) + " of " + tensor->id + ", which holds " +
+                                    std::to_string(elements) +
+                                    ": a plan cannot read past the tensor it names");
+            }
+        }
+    };
+
+    for (const auto& [name, binding] : plan.bindings) {
+        if (directory.bindings.contains(name)) {
+            throw ArtifactError(name + ": the entry already binds this parameter");
+        }
+        check_binding(binding, name);
+    }
+    for (const auto& [key, use] : plan.uses) {
+        const auto& [parameter, input] = key;
+        if (directory.uses.contains(key)) {
+            throw ArtifactError(parameter + "@" + input + ": the entry already states this Use");
+        }
+        if (!plan.bindings.contains(parameter)) {
+            throw ArtifactError(parameter + "@" + input +
+                                ": a Use names a parameter the plan leaves unbound");
+        }
+        if (!use.activation_policy) {
+            throw ArtifactError(parameter + "@" + input + ": a Use must state an activation policy");
+        }
+        for (const auto& [role, auxiliary] : use.auxiliaries) {
+            check_binding(auxiliary, parameter + "@" + input + "/" + role);
+        }
+    }
+    for (const auto& [name, component] : plan.components) {
+        if (directory.components.contains(name)) {
+            throw ArtifactError(name + ": the entry already states this component");
+        }
+        if (!component.config.is_object()) {
+            throw ArtifactError(name + ": a planned component config is not an object");
+        }
+        for (const auto& [role, object] : component.resources) {
+            if (!tensor_at(object.index)) {
+                throw ArtifactError(name + ": its resource " + role +
+                                    " names an object the entry does not hold");
+            }
+        }
+    }
+
+    // Every reference resolved, so the entry may change: the computed objects take the handles their
+    // plan numbered them with, and their bytes are kept because a weight is read more than once.
+    std::uint64_t window       = directory.payload_bytes;
+    std::uint64_t cached_bytes = 0;
+    for (std::size_t index = 0; index < incoming.derived.size(); ++index) {
+        auto& object = prospective[index];
+        if (kept[index]) {
+            // A cached copy is a weight in a file of its own, so it joins the entry the way the shards of
+            // a split release do: as a file record whose payload begins after that file's header, with the
+            // object placed where its window lies in the logical payload. It is not marked computed, so
+            // positional reads, mapping, and the checksum path all apply to it like they do to any other
+            // weight -- which is what a weight that a disk-resident Op may read needs.
+            const auto& hit = *kept[index];
+            window          = align_up(window, kObjectAlignment, "cached weight placement");
+            object.offset   = window;
+            object.xxh3     = hit.xxh3;
+            directory.files.push_back(FileRecord{.path          = hit.path.string(),
+                                                 .payload_bytes = hit.payload_bytes,
+                                                 .logical_begin = window});
+            impl_->payload_starts.push_back(kSidecarPayloadOffset);
+            impl_->files.push_back(nullptr); // opened on the first read of it
+            window       = checked_add(window, hit.payload_bytes, "cached weight window");
+            cached_bytes = checked_add(cached_bytes, hit.file_bytes, "cached weight bytes");
+            impl_->derived.emplace_back(std::nullopt);
+            impl_->computed.emplace_back();
+        } else {
+            object.offset = 0; // no file holds a computed weight: the Reader has its bytes
+            impl_->derived.emplace_back(incoming.derived[index]);
+            impl_->computed.emplace_back(std::move(produced[index]));
+        }
+        directory.objects.emplace_back(std::move(object));
+        directory.object_index.emplace(incoming.derived[index].object.id,
+                                       ObjectHandle{stored_objects + index});
+        impl_->allow_prepacked.push_back(false);
+        impl_->stored_alignments.push_back(kObjectAlignment);
+    }
+    if (!incoming.derived.empty()) {
+        impl_->geometries.resize(directory.objects.size());
+    }
+    if (cached_bytes != 0) {
+        directory.payload_bytes = window;
+        impl_->file_bytes =
+            checked_add(impl_->file_bytes, cached_bytes, "entry bytes with a sidecar");
+    }
+    for (const auto& [name, component] : plan.components) {
+        directory.components.emplace(name, component);
+    }
+    for (const auto& [name, binding] : plan.bindings) {
+        directory.bindings.emplace(name, binding);
+    }
+    for (const auto& [key, use] : plan.uses) {
+        directory.uses.emplace(key, use);
+    }
+}
 
 std::uint64_t Reader::file_bytes() const noexcept { return impl_->file_bytes; }
 
@@ -629,8 +912,46 @@ std::vector<std::byte> Reader::read_range(std::uint64_t offset, std::uint64_t by
     return result;
 }
 
+bool Reader::derived(ObjectHandle handle) const noexcept {
+    return handle.index < impl_->derived.size() && impl_->derived[handle.index].has_value();
+}
+
+SidecarMode Reader::sidecar_mode() const noexcept {
+    return impl_->sidecar ? impl_->sidecar->mode() : SidecarMode::Off;
+}
+
+SidecarStats Reader::sidecar_stats() const noexcept {
+    return impl_->sidecar ? impl_->sidecar->stats() : SidecarStats{};
+}
+
+// The bytes of a computed object. They are produced once and kept: a materializer reads a weight more
+// than once, and these objects are small by construction -- a norm, a control, a convolution.
+const Bytes& Reader::computed_bytes(ObjectHandle handle) const {
+    if (!derived(handle)) {
+        throw ArtifactError(std::to_string(handle.index) + ": the entry holds no computed object");
+    }
+    auto& cache = impl_->computed[handle.index];
+    if (cache.empty()) {
+        const auto& spec = *impl_->derived[handle.index];
+        cache            = derive_bytes(directory().tensor(handle), directory().tensor(spec.source),
+                             read_object(spec.source), spec.transform, spec.channels);
+    }
+    return cache;
+}
+
 void Reader::read_object_range(ObjectHandle handle, std::uint64_t logical_offset,
                                std::span<std::byte> destination) const {
+    if (derived(handle)) {
+        // A computed object has no file range, which is why the materializer routes it the way it
+        // routes a compressed one: the bytes come from the Reader, not from a positional read.
+        const auto& bytes = computed_bytes(handle);
+        if (logical_offset > bytes.size() || destination.size() > bytes.size() - logical_offset) {
+            throw ArtifactError(object_id(directory().object(handle)) +
+                                ": read range exceeds the computed object");
+        }
+        std::memcpy(destination.data(), bytes.data() + logical_offset, destination.size());
+        return;
+    }
     validate_object(handle);
     const auto& obj            = directory().object(handle);
     const std::uint64_t total  = object_bytes(obj);
