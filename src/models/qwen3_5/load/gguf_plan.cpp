@@ -80,6 +80,13 @@ struct Geometry {
         const auto per_key = gdn_value_heads / gdn_key_heads;
         return (head % per_key) * gdn_key_heads + head / per_key;
     }
+
+    // A Mixture-of-Experts release: the loader reads one parameter per expert, and the release holds
+    // each expert's rows in one bank, expert after expert.
+    bool moe = false;
+    std::uint64_t experts             = 0;
+    std::uint64_t expert_intermediate = 0;
+    std::uint64_t shared_intermediate = 0;
 };
 
 Geometry read_geometry(const Json& config, const GgufCatalog& catalog) {
@@ -87,7 +94,11 @@ Geometry read_geometry(const Json& config, const GgufCatalog& catalog) {
     geometry.hidden           = field(config, "hidden_size");
     geometry.vocabulary       = field(config, "vocab_size");
     geometry.layers           = field(config, "num_hidden_layers");
-    geometry.intermediate     = field(config, "intermediate_size");
+    // A MoE checkpoint states its FFN widths per expert and carries no Dense `intermediate_size` at
+    // all -- the loader's config parser refuses one -- so the field is read when it is there and is
+    // zero when it is not, rather than demanded of a checkpoint that has experts.
+    geometry.intermediate     = config.contains("intermediate_size") ? field(config, "intermediate_size")
+                                                                    : 0;
     geometry.attention_heads  = field(config, "num_attention_heads");
     geometry.kv_heads         = field(config, "num_key_value_heads");
     geometry.attention_dim    = field(config, "head_dim");
@@ -116,6 +127,28 @@ Geometry read_geometry(const Json& config, const GgufCatalog& catalog) {
     geometry.taps = field(config, "linear_conv_kernel_dim");
     if (geometry.gdn_value_heads % geometry.gdn_key_heads) {
         refuse("dense GGUF plan: GDN value heads must be a whole number of key heads");
+    }
+
+    // A MoE release differs from a dense one in one structural way: the FFN of a block is a bank per
+    // projection, each expert's rows following the previous expert's. The widths come from the config,
+    // as every width does. The release's own expert metadata is consulted in `check_against_release`,
+    // and only where it speaks: no exporter in this tree writes a `qwen35` MoE release, so a key
+    // spelling it never used is not a reason to refuse a real file.
+    if (config.contains("num_experts") && field(config, "num_experts") > 1) {
+        geometry.moe                 = true;
+        geometry.experts             = field(config, "num_experts");
+        geometry.expert_intermediate = field(config, "moe_intermediate_size");
+        if (!config.contains("shared_expert_intermediate_size")) {
+            refuse("dense GGUF plan: the config has experts but states no "
+                   "shared_expert_intermediate_size, and the loader binds a shared expert anyway");
+        }
+        geometry.shared_intermediate = field(config, "shared_expert_intermediate_size");
+        if (!geometry.expert_intermediate || !geometry.shared_intermediate) {
+            refuse("dense GGUF plan: an intermediate size of zero describes no expert");
+        }
+    } else if (!geometry.intermediate) {
+        refuse("dense GGUF plan: the config states no intermediate_size, and a release without experts "
+               "has a Dense FFN to bind");
     }
 
     // The layer pattern. The release states the interval its exporter used, so a config with no
@@ -176,11 +209,37 @@ void check_against_release(const Geometry& geometry, const GgufCatalog& catalog)
         {"qwen35.ssm.conv_kernel", geometry.taps},
     };
     for (const auto& want : expectations) {
+        if (geometry.moe && std::string_view{want.key} == "qwen35.feed_forward_length") {
+            // The Dense FFN width. A MoE release states its FFN width per expert instead, and a
+            // checkpoint of that shape has no field this key could be compared with -- while its
+            // expert widths are cross-checked below where the release states them.
+            continue;
+        }
         const auto stated = catalog.cardinal(want.key);
         if (!stated) { refuse("dense GGUF plan: the release states no " + std::string(want.key)); }
         if (*stated != want.want) {
             refuse(std::string("dense GGUF plan: ") + want.key + " is " + std::to_string(*stated) +
                    ", and the config says " + std::to_string(want.want));
+        }
+    }
+    if (geometry.moe) {
+        // Cross-checked only where the release speaks. `expert_count` and its two widths are names
+        // this tree's exporters have written under other architectures only (`qwen4exp.`,
+        // `deepseek41.`), so their absence here is a gap in this tree's vocabulary rather than a
+        // defect of the release -- while a stated number that disagrees with the config would bind an
+        // expert out of its bank, and that is worth refusing over.
+        const Expectation optional[] = {
+            {"qwen35.expert_count", geometry.experts},
+            {"qwen35.expert_feed_forward_length", geometry.expert_intermediate},
+            {"qwen35.expert_shared_feed_forward_length", geometry.shared_intermediate},
+        };
+        for (const auto& want : optional) {
+            const auto stated = catalog.cardinal(want.key);
+            if (stated && *stated != want.want) {
+                refuse(std::string("dense GGUF plan: ") + want.key + " is " +
+                       std::to_string(*stated) + ", and the config says " +
+                       std::to_string(want.want));
+            }
         }
     }
 }
@@ -597,6 +656,61 @@ void plan_gdn(Plan& plan, const Geometry& geometry, const std::string& gguf, con
     }
 }
 
+// A block's Mixture-of-Experts FFN. The release stores one bank per projection, each expert's rows
+// following the previous expert's -- which is the order `load/bindings.h` states for a bank matrix,
+// ascending expert ids, `rows` rows per expert, expert after expert. So an expert's gate is one
+// contiguous run of `moe_intermediate_size` rows of the gate bank, and its down one run of `hidden`
+// rows of the down bank: one region each, which is what `native_weight()` asks of a parameter and
+// what `Reader::segments()` can answer with a single positional range -- the route a host- or
+// disk-resident expert is read through. No fused parent, no computed object and no column gather are
+// needed here: an expert's `down` multiplies its own intermediate rows, which are contiguous and
+// untiled, unlike the tiled value heads `gdn/output` gathers. The router, the shared expert's score
+// and the shared expert itself are whole objects.
+void plan_moe(Plan& plan, const Geometry& geometry, const std::string& gguf, const std::string& p) {
+    const auto m      = p + "moe/";
+    const auto input  = p + "ffn_input";
+    const auto hidden = geometry.hidden;
+    const auto rows   = geometry.expert_intermediate;
+    const auto shared = geometry.shared_intermediate;
+    const auto count  = geometry.experts;
+
+    // The router and the shared expert's score: one row per expert, or one row at all.
+    plan.expect(gguf + "ffn_gate_inp.weight", count, hidden);
+    plan.whole(m + "router", gguf + "ffn_gate_inp.weight");
+    plan.read_by(m + "router", input, gguf + "ffn_gate_inp.weight");
+    plan.expect(gguf + "ffn_gate_inp_shexp.weight", 1, hidden);
+    plan.whole(m + "shared_score", gguf + "ffn_gate_inp_shexp.weight");
+    plan.read_by(m + "shared_score", input, gguf + "ffn_gate_inp_shexp.weight");
+
+    for (const auto& role : {std::pair{"ffn_gate_shexp.weight", "shared/gate"},
+                             std::pair{"ffn_up_shexp.weight", "shared/up"}}) {
+        plan.expect(gguf + role.first, shared, hidden);
+        plan.whole(m + role.second, gguf + role.first);
+        plan.read_by(m + role.second, input, gguf + role.first);
+    }
+    plan.expect(gguf + "ffn_down_shexp.weight", hidden, shared);
+    plan.whole(m + "shared/down", gguf + "ffn_down_shexp.weight");
+    plan.read_by(m + "shared/down", m + "shared/product", gguf + "ffn_down_shexp.weight");
+
+    // The banks. A rank-3 `[experts, rows, k]` tensor is flattened matrix-major by the catalogue,
+    // which is the order the export wrote, so expert `e` begins at row `e * rows` either way.
+    const std::string gate_bank = gguf + "ffn_gate_exps.weight";
+    const std::string up_bank   = gguf + "ffn_up_exps.weight";
+    const std::string down_bank = gguf + "ffn_down_exps.weight";
+    plan.expect(gate_bank, artifact::checked_mul(count, rows, "gate bank rows"), hidden);
+    plan.expect(up_bank, artifact::checked_mul(count, rows, "up bank rows"), hidden);
+    plan.expect(down_bank, artifact::checked_mul(count, hidden, "down bank rows"), rows);
+    for (std::uint64_t expert = 0; expert < count; ++expert) {
+        const auto ep = m + "experts/" + std::to_string(expert) + "/";
+        plan.row_runs(ep + "gate", gate_bank, {{expert * rows, rows}}, hidden);
+        plan.read_by(ep + "gate", input, gate_bank);
+        plan.row_runs(ep + "up", up_bank, {{expert * rows, rows}}, hidden);
+        plan.read_by(ep + "up", input, up_bank);
+        plan.row_runs(ep + "down", down_bank, {{expert * hidden, hidden}}, rows);
+        plan.read_by(ep + "down", ep + "product", down_bank);
+    }
+}
+
 void plan_layers(Plan& plan, const Geometry& geometry) {
     for (std::uint64_t layer = 0; layer < geometry.layers; ++layer) {
         const std::string gguf = "blk." + std::to_string(layer) + ".";
@@ -612,15 +726,19 @@ void plan_layers(Plan& plan, const Geometry& geometry) {
                           DerivedTransform::NormCentre);
         }
 
-        plan.expect(gguf + "ffn_gate.weight", geometry.intermediate, geometry.hidden);
-        plan.expect(gguf + "ffn_up.weight", geometry.intermediate, geometry.hidden);
-        plan.expect(gguf + "ffn_down.weight", geometry.hidden, geometry.intermediate);
-        plan.whole(p + "mlp/gate", gguf + "ffn_gate.weight");
-        plan.read_by(p + "mlp/gate", p + "ffn_input", gguf + "ffn_gate.weight");
-        plan.whole(p + "mlp/up", gguf + "ffn_up.weight");
-        plan.read_by(p + "mlp/up", p + "ffn_input", gguf + "ffn_up.weight");
-        plan.whole(p + "mlp/down", gguf + "ffn_down.weight");
-        plan.read_by(p + "mlp/down", p + "mlp/product", gguf + "ffn_down.weight");
+        if (geometry.moe) {
+            plan_moe(plan, geometry, gguf, p);
+        } else {
+            plan.expect(gguf + "ffn_gate.weight", geometry.intermediate, geometry.hidden);
+            plan.expect(gguf + "ffn_up.weight", geometry.intermediate, geometry.hidden);
+            plan.expect(gguf + "ffn_down.weight", geometry.hidden, geometry.intermediate);
+            plan.whole(p + "mlp/gate", gguf + "ffn_gate.weight");
+            plan.read_by(p + "mlp/gate", p + "ffn_input", gguf + "ffn_gate.weight");
+            plan.whole(p + "mlp/up", gguf + "ffn_up.weight");
+            plan.read_by(p + "mlp/up", p + "ffn_input", gguf + "ffn_up.weight");
+            plan.whole(p + "mlp/down", gguf + "ffn_down.weight");
+            plan.read_by(p + "mlp/down", p + "mlp/product", gguf + "ffn_down.weight");
+        }
 
         if (geometry.full_attention[layer]) {
             plan_attention(plan, geometry, gguf, p);

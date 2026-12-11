@@ -65,6 +65,12 @@ constexpr std::uint64_t kKeyDim    = kKeyHeads * kGdnHeadDim;
 constexpr std::uint64_t kValueDim  = kValueHeads * kGdnHeadDim;
 constexpr std::uint64_t kQkvRows   = 2 * kKeyDim + kValueDim;
 
+// A MoE release of the same shape family: two experts, so an expert whose rows are taken from the
+// wrong base is a different expert's bytes while every total still adds up. A quantized projection is
+// a whole number of 32-column blocks wide in both directions, which is what makes the shared expert's
+// down projection 32 columns rather than a smaller width that no block format could store.
+constexpr std::uint64_t kExperts = 2, kExpertIntermediate = 32, kSharedIntermediate = 32;
+
 // A ggml block of 32 columns per 17 bytes, which is what makes a Q8_0 row's width a function of its
 // width alone -- the plan's row arithmetic is in elements, and the checks turn elements back into the
 // rows a reader can identify.
@@ -188,13 +194,17 @@ struct Retype {
     std::uint64_t element_bytes; // per element, since an overridden tensor is read element by element
 };
 
-std::filesystem::path write_release(const Scratch& scratch, std::string_view name,
-                                    const std::vector<std::string>& omit = {},
-                                    const std::vector<Retype>& retype = {}) {
+// The same release, written from a caller's own matrix list. A MoE release carries the mixers and the
+// norms of this shape and a different FFN, so the plan has to be checked against a file that differs
+// in exactly that way and in nothing else.
+std::filesystem::path write_matrices(const Scratch& scratch, std::string_view name,
+                                     const std::vector<Matrix>& matrices,
+                                     const std::vector<std::string>& omit = {},
+                                     const std::vector<Retype>& retype = {}) {
     Writer writer(scratch / name, 3);
     release_keys(writer);
-    for (std::size_t index = 0; index < std::size(kRelease); ++index) {
-        const auto& matrix = kRelease[index];
+    for (std::size_t index = 0; index < matrices.size(); ++index) {
+        const auto& matrix = matrices[index];
         if (std::ranges::find(omit, matrix.name) != omit.end()) { continue; }
         auto type       = matrix.type;
         auto row_bytes  = matrix.row_bytes;
@@ -223,11 +233,59 @@ std::filesystem::path write_release(const Scratch& scratch, std::string_view nam
     return writer.path();
 }
 
+// The release every other check reads, from the dense matrix list.
+std::filesystem::path write_release(const Scratch& scratch, std::string_view name,
+                                    const std::vector<std::string>& omit = {},
+                                    const std::vector<Retype>& retype = {}) {
+    return write_matrices(scratch, name, {std::begin(kRelease), std::end(kRelease)}, omit, retype);
+}
+
+// The dense release with its FFN replaced by the MoE block a release of this shape carries: a bank per
+// projection with each expert's rows contiguous, the router and the shared expert's score, and the
+// shared expert itself. Every bank row holds its own row number, so a plan that takes expert 1's rows
+// from expert 0's base binds bytes the check can name.
+std::vector<Matrix> moe_matrices() {
+    std::vector<Matrix> matrices;
+    for (const auto& matrix : kRelease) {
+        if (std::string_view{matrix.name}.find(".ffn_") != std::string_view::npos) { continue; }
+        matrices.push_back(matrix);
+    }
+    matrices.insert(matrices.end(), {
+        {"blk.0.ffn_gate_inp.weight", kBF16, kExperts, kHidden, kHidden * 2},
+        {"blk.0.ffn_gate_inp_shexp.weight", kBF16, 1, kHidden, kHidden * 2},
+        {"blk.0.ffn_gate_shexp.weight", kQ8_0, kSharedIntermediate, kHidden,
+         q8_row_bytes(kHidden)},
+        {"blk.0.ffn_up_shexp.weight", kQ8_0, kSharedIntermediate, kHidden, q8_row_bytes(kHidden)},
+        {"blk.0.ffn_down_shexp.weight", kQ8_0, kHidden, kSharedIntermediate,
+         q8_row_bytes(kSharedIntermediate)},
+        {"blk.0.ffn_gate_exps.weight", kQ8_0, kExperts * kExpertIntermediate, kHidden,
+         q8_row_bytes(kHidden)},
+        {"blk.0.ffn_up_exps.weight", kQ8_0, kExperts * kExpertIntermediate, kHidden,
+         q8_row_bytes(kHidden)},
+        {"blk.0.ffn_down_exps.weight", kQ8_0, kExperts * kHidden, kExpertIntermediate,
+         q8_row_bytes(kExpertIntermediate)},
+        {"blk.1.ffn_gate_inp.weight", kBF16, kExperts, kHidden, kHidden * 2},
+        {"blk.1.ffn_gate_inp_shexp.weight", kBF16, 1, kHidden, kHidden * 2},
+        {"blk.1.ffn_gate_shexp.weight", kQ8_0, kSharedIntermediate, kHidden,
+         q8_row_bytes(kHidden)},
+        {"blk.1.ffn_up_shexp.weight", kQ8_0, kSharedIntermediate, kHidden, q8_row_bytes(kHidden)},
+        {"blk.1.ffn_down_shexp.weight", kQ8_0, kHidden, kSharedIntermediate,
+         q8_row_bytes(kSharedIntermediate)},
+        {"blk.1.ffn_gate_exps.weight", kQ8_0, kExperts * kExpertIntermediate, kHidden,
+         q8_row_bytes(kHidden)},
+        {"blk.1.ffn_up_exps.weight", kQ8_0, kExperts * kExpertIntermediate, kHidden,
+         q8_row_bytes(kHidden)},
+        {"blk.1.ffn_down_exps.weight", kQ8_0, kExperts * kHidden, kExpertIntermediate,
+         q8_row_bytes(kExpertIntermediate)},
+    });
+    return matrices;
+}
+
 // What the checkpoint says, in the field names its own `config.json` uses. Every knob a check bends
 // is a field, so the refusal cases are configurations a user could really hand over.
 struct Checkpoint {
     std::uint64_t hidden = kHidden, vocabulary = kVocab, value_heads = kValueHeads;
-    bool  typed = true, tied = true;
+    bool  typed = true, tied = true, moe = false;
     std::string layer_zero = "linear_attention", layer_one = "full_attention";
 };
 
@@ -239,13 +297,27 @@ std::string dense_config(const Checkpoint& checkpoint) {
         shape.typed ? R"(,
       "layer_types": [")" + shape.layer_zero + R"(",")" + shape.layer_one + R"("])"
                     : std::string{};
-    return R"({
-      "architectures": ["Qwen3_5ForCausalLM"],
-      "model_type": "qwen3_5_text",
+    // A MoE checkpoint names another architecture and states its FFN widths differently: the loader's
+    // config parser refuses a MoE config that carries a Dense `intermediate_size` at all, so the field
+    // is replaced rather than accompanied -- and `num_experts_per_tok` is one, because this fixture is
+    // about which rows each expert binds, not about how many of them a token takes.
+    const std::string identity =
+        shape.moe ? R"("architectures": ["Qwen3_5MoeForCausalLM"],
+      "model_type": "qwen3_5_moe_text",)"
+                  : R"("architectures": ["Qwen3_5ForCausalLM"],
+      "model_type": "qwen3_5_text",)";
+    const std::string ffn =
+        shape.moe ? R"(
+      "num_experts": )" + std::to_string(kExperts) + R"(,
+      "num_experts_per_tok": 1,
+      "moe_intermediate_size": )" + std::to_string(kExpertIntermediate) + R"(,
+      "shared_expert_intermediate_size": )" + std::to_string(kSharedIntermediate)
+                  : R"(
+      "intermediate_size": )" + std::to_string(kIntermediate);
+    return "{" + identity + R"(
       "hidden_size": )" + std::to_string(shape.hidden) + R"(,
       "vocab_size": )" + std::to_string(shape.vocabulary) + R"(,
-      "num_hidden_layers": )" + std::to_string(kLayers) + R"(,
-      "intermediate_size": )" + std::to_string(kIntermediate) + R"(,
+      "num_hidden_layers": )" + std::to_string(kLayers) + "," + ffn + R"(,
       "num_attention_heads": )" + std::to_string(kHeads) + R"(,
       "num_key_value_heads": )" + std::to_string(kKvHeads) + R"(,
       "head_dim": )" + std::to_string(kHeadDim) + R"(,
@@ -756,6 +828,87 @@ void computes_what_a_release_stores_in_another_form() {
 
 // The release on its own, with no `layer_types` to lean on: the interval the exporter recorded has to
 // decide which blocks are attention, and the plan has to get the same answer the checkpoint would.
+// The MoE half of the same claim. An expert's parameters are runs of a bank the release already
+// holds, in the order the loader states for a bank matrix: ascending expert ids, `rows` rows per
+// expert, expert after expert. Every bank row here carries its own row number, so an expert taken
+// from the wrong base binds another expert's bytes -- which is a byte difference in this check and no
+// difference at all in a shape check, because the bank's totals are the same either way.
+void a_moe_release_binds_each_expert_to_its_rows() {
+    Scratch scratch;
+    Reader  reader(write_matrices(scratch, "moe.gguf", moe_matrices()));
+    const auto plan = plan_dense_gguf(reader, dense_config(Checkpoint{.moe = true}));
+    reader.adopt_plan(LoadPlan{plan.directory, plan.derived});
+    require(plan.deferred.empty(),
+            "an expert bank is a selection of rows, so a MoE release is a release this plan can read "
+            "in place rather than one it needs converted");
+
+    // The router, the shared expert's score and the shared expert: one object each.
+    check_binding(reader, {"text/layers/0/moe/router", "blk.0.ffn_gate_inp.weight", kHidden,
+                           kHidden * 2, {{0, kExperts}}, true},
+                  "a router is its tensor, one row per expert");
+    check_binding(reader, {"text/layers/0/moe/shared_score", "blk.0.ffn_gate_inp_shexp.weight",
+                           kHidden, kHidden * 2, {{0, 1}}, true},
+                  "and the shared expert's score is the one row of it the loader reads");
+    check_binding(reader, {"text/layers/0/moe/shared/gate", "blk.0.ffn_gate_shexp.weight", kHidden,
+                           q8_row_bytes(kHidden), {{0, kSharedIntermediate}}, true},
+                  "a shared expert's gate is its tensor, whole");
+    check_binding(reader, {"text/layers/0/moe/shared/down", "blk.0.ffn_down_shexp.weight",
+                           kSharedIntermediate, q8_row_bytes(kSharedIntermediate), {{0, kHidden}},
+                           true},
+                  "and its down is the transposed convention: `hidden` rows of the intermediate width");
+
+    // The banks. Each expert is one contiguous run of each bank -- which is what lets a per-expert
+    // parameter be a Binding rather than a fused parent, and what `segments()` can answer with one
+    // positional range when the expert lives off the device.
+    for (std::uint64_t expert = 0; expert < kExperts; ++expert) {
+        const std::string ep = "text/layers/0/moe/experts/" + std::to_string(expert) + "/";
+        const std::string up = ep + "up";
+        const std::string dn = ep + "down";
+        check_binding(reader, {(ep + "gate").c_str(), "blk.0.ffn_gate_exps.weight", kHidden,
+                               q8_row_bytes(kHidden),
+                               {{expert * kExpertIntermediate, kExpertIntermediate}}, false},
+                      "an expert's gate is its rows of the gate bank, and no one else's");
+        check_binding(reader, {up.c_str(), "blk.0.ffn_up_exps.weight", kHidden,
+                               q8_row_bytes(kHidden),
+                               {{expert * kExpertIntermediate, kExpertIntermediate}}, false},
+                      "its up is the same rows of the up bank, a different object");
+        check_binding(reader, {dn.c_str(), "blk.0.ffn_down_exps.weight", kExpertIntermediate,
+                               q8_row_bytes(kExpertIntermediate), {{expert * kHidden, kHidden}},
+                               false},
+                      "and its down is `hidden` rows of the down bank, whose rows are `ir` wide");
+    }
+
+    // The second block reads its own banks, not block 0's: a plan that built one tensor name from the
+    // wrong prefix would still bind the right number of rows.
+    check_binding(reader, {"text/layers/1/moe/experts/0/gate", "blk.1.ffn_gate_exps.weight", kHidden,
+                           q8_row_bytes(kHidden), {{0, kExpertIntermediate}}, false},
+                  "each block's experts are selected from that block's bank");
+
+    // The Uses the loader's Program reads, and the route each stored format implies: the expert banks
+    // are quantized, so their activations may take A8 as the converter's own recipes record; the router
+    // is BF16 words, where no A8 route exists.
+    Binder binder(reader);
+    require(binder.use("text/layers/0/moe/experts/0/gate", "text/layers/0/ffn_input")
+                      .activation_policy == ActivationPolicy::AllowA8,
+            "a quantized expert projection's activation may take the A8 route");
+    require(binder.use("text/layers/0/moe/router", "text/layers/0/ffn_input")
+                      .activation_policy == ActivationPolicy::A16Only,
+            "a BF16 router's activation may not");
+    const auto head = binder.parameter("text/layers/1/moe/experts/1/down",
+                                       Shape{kHidden, kExpertIntermediate}, Residency::Device);
+    require(head.name == "text/layers/1/moe/experts/1/down" &&
+                head.binding.elements == kHidden * kExpertIntermediate,
+            "an expert's down resolves under the name the loader asks by, at the shape it declares, "
+            "and stays resident the way an expert may be asked to");
+
+    // And the config the plan carries is one the model's own parser accepts as a MoE model: which is
+    // how the plan is known to be speaking the loader's language about experts and not its own.
+    models::LoadOptions options;
+    const auto config = models::qwen3_5::parse_config(reader.directory(), options);
+    require(!config.mtp && !config.vision.has_value(),
+            "a MoE text plan describes a text model, and nothing else");
+}
+
 void the_release_states_the_layer_pattern() {
     Loaded loaded("untyped.gguf");
     const auto plan = plan_dense_gguf(loaded.reader, dense_config({.typed = false}));
@@ -1463,6 +1616,7 @@ int main() {
         binds_what_a_gguf_already_holds();
         computes_what_a_release_stores_in_another_form();
         a_cached_weight_is_the_same_weight();
+        a_moe_release_binds_each_expert_to_its_rows();
         the_loader_opens_a_release();
         a_release_with_its_files_becomes_a_model();
         the_release_states_the_layer_pattern();

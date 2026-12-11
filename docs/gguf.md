@@ -237,15 +237,18 @@ each, and the next load reads them instead of computing them
 An artifact is what a release lacks around its bytes, and the plan supplies both kinds: the parameters
 the Engine reads, and -- from the same `--gguf-hf-dir` directory -- the tokenizer, chat template and
 generation config, which enter as files of the entry and are read and checksummed like any other object
-of it. A dense text release therefore loads and starts: nothing of it is converted, and nothing of the
-checkpoint is copied.
+of it. A text release therefore loads and starts, dense or routed. A routed one needs nothing the
+release does not already carry: the loader reads one parameter per expert, and the release keeps an
+expert-major bank per projection, each expert's rows in one contiguous run of it -- so an expert's
+gate, up and down are selections of rows, read through the same positional ranges a host- or
+disk-resident expert is streamed through, while the router, the shared expert's score and the shared
+expert are whole objects. Nothing of a release is converted, and nothing of the checkpoint is copied.
 
 What is left is what no plan of ours can express, and it is refused by name rather than half-loaded --
-convert those with the matching recipe and `--model CHECKPOINT` (above). A MoE release, because routing
-needs expert banks and a residency the release does not describe; a control quantised where the Engine
-wants BF16 words; a vocabulary the exporter condensed below what the config indexes, whose missing rows
-are padding and not file bytes; and the components a release cannot carry at all: MTP, DFlash2, Vision,
-`dflash2`/`proposal`, n-gram tables, overlays.
+convert those with the matching recipe and `--model CHECKPOINT` (above). A control quantised where the
+Engine wants BF16 words; a vocabulary the exporter condensed below what the config indexes, whose missing
+rows are padding and not file bytes; and the components a release cannot carry at all: MTP, DFlash2,
+Vision, `dflash2`/`proposal`, n-gram tables, overlays.
 
 ## Measurements
 

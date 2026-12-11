@@ -43,9 +43,13 @@ struct GgufDensePlan {
     TensorObjects deferred;
 };
 
-// The plan for a dense Qwen3.5 GGUF kept in its own ggml blocks (`tools/convert/gguf_blocks.py`'s
-// recipes): every projection copied row for row, with the exporter's row conventions undone by
-// selecting runs rather than by moving bytes.
+// The plan for a Qwen3.5 GGUF kept in its own ggml blocks (`tools/convert/gguf_blocks.py`'s recipes):
+// every projection copied row for row, with the exporter's row conventions undone by selecting runs
+// rather than by moving bytes. The name is the dense recipe's; the plan reads a routed checkpoint as
+// well, where a block's FFN is one bank per projection and each expert's parameters are one contiguous
+// run of that bank -- the order `load/bindings.h` states for a bank matrix, and the reason routing needs
+// no fused parent, no computed object and no column gather: an expert's `down` multiplies its own
+// intermediate rows, which are contiguous and untiled.
 //
 // `hf_config_json` is the checkpoint's `config.json`, which the release does not replace: a GGUF's
 // metadata names widths and head counts, but the norm epsilon, the RoPE parameters, the layer types
@@ -53,8 +57,8 @@ struct GgufDensePlan {
 // The two are checked against each other where both speak, so a config paired with the wrong release
 // fails here instead of producing a model that computes nonsense.
 //
-// Throws `artifact::ArtifactError` when the container is not a dense Qwen3.5 GGUF, or when a tensor
-// it needs is absent or shaped for another geometry. Parameters whose stored values are not the
+// Throws `artifact::ArtifactError` when the container is not a Qwen3.5 GGUF, or when a tensor it needs
+// is absent or shaped for another geometry. Parameters whose stored values are not the
 // values the model reads, and where no selection of rows can say them -- the `1 + w` norms, `ssm_a`'s
 // logarithm, a conv1d stored channel-last with its value heads tiled -- are bound to computed objects.
 // What is left in `deferred` is what no host computation at load time can supply: `ssm_out`'s tiled
