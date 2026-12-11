@@ -5,6 +5,12 @@ ninfer_add_test(ninfer_artifact_reader_test
 ninfer_add_test(ninfer_artifact_selection_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_selection.cpp"
   LIBRARIES ninfer_artifact)
+ninfer_add_test(ninfer_artifact_gguf_catalog_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_catalog.cpp"
+  LIBRARIES ninfer_artifact)
+ninfer_add_test(ninfer_artifact_gguf_reader_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_reader.cpp"
+  LIBRARIES ninfer_artifact)
 ninfer_add_test(ninfer_artifact_ptq1_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ptq1.cpp"
   LIBRARIES ninfer_artifact)

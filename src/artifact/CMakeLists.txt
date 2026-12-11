@@ -10,6 +10,7 @@ add_library(ninfer_artifact STATIC
   bundle.cpp
   file_io.cpp
   gds_io.cpp
+  gguf_catalog.cpp
   reader.cpp
   binder.cpp
   materializer.cpp

@@ -14,12 +14,17 @@
 
 namespace ninfer::artifact {
 
+// Defined in artifact/gguf_catalog.h. Only a pointer crosses this header, so an includer that just
+// opens artifacts pays nothing for the GGUF container's types.
+struct GgufCatalog;
+
 struct ReadSegment {
     std::size_t file_index           = 0;
     std::uint64_t file_offset        = 0;
     std::uint64_t destination_offset = 0;
     std::uint64_t bytes              = 0;
 };
+
 
 // Owns the cold directory and lazily opened files. Runtime views borrow materialized storage,
 // never this Reader. Encodings are interpreted only for requested objects.
@@ -43,6 +48,18 @@ public:
     [[nodiscard]] ObjectHandle find(std::string_view id) const;
     [[nodiscard]] const WeightGeometry& geometry(ObjectHandle handle) const;
     void validate_object(ObjectHandle handle) const;
+
+    // The GGUF the entry was opened from, or nullptr for a `.ninfer` artifact. A GGUF states the
+    // weight bytes and nothing else: no component config, no bindings, no uses, no resources. What
+    // those are is the model loader's plan, and it reads them from here — the architecture and the
+    // counts a config would carry, and the stored tensor directory, which still holds the tensors
+    // that have no object format and so are not objects.
+    [[nodiscard]] const GgufCatalog* gguf() const noexcept;
+
+
+
+
+
 
     // Look up a pre-packed derived view attached to `source` for `target_arch` (also matches
     // `"any"`) and optional `usage` / `format` / `layout`.
@@ -81,6 +98,8 @@ public:
 
 private:
     struct Impl;
+
+
     std::unique_ptr<Impl> impl_;
 };
 

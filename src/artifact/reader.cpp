@@ -3,15 +3,20 @@
 #include "artifact/compression.h"
 #include "artifact/file_io.h"
 #include "artifact/formats.h"
+#include "artifact/gguf_catalog.h"
 #include "artifact/layouts.h"
 #include "artifact/xxh3.h"
+#include "core/weight_view.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <variant>
 #include <vector>
 
@@ -26,6 +31,16 @@ struct EntryFile {
     std::uint64_t payload_start     = 0;
     std::uint64_t payload_alignment = kPayloadAlignment;
     std::uint32_t format_version    = 3;
+    // The header every continuation part of this entry begins with, which is what a payload offset
+    // has to skip to become an offset in the file behind it. A GGUF shard has none: its window
+    // already spans the file from byte 0, so a payload offset is that shard's own byte offset.
+    std::uint64_t continuation_header = kPayloadAlignment;
+    // Set for a GGUF entry, which is not an artifact and so carries no artifact id, no components and
+    // no checksums. The plan that binds its tensors reads the metadata from here.
+    std::optional<GgufCatalog> gguf;
+    // The alignment a stored object's offset honors: `kObjectAlignment` for a `.ninfer` file's own
+    // objects, the file's `general.alignment` for weights that stay where GGUF put them.
+    std::uint64_t stored_alignment = kObjectAlignment;
 };
 
 EntryFile open_entry(const std::filesystem::path& path, DirectoryRole role) {
@@ -94,6 +109,7 @@ EntryFile open_entry(const std::filesystem::path& path, DirectoryRole role) {
         }
         out.id                = h.id;
         out.payload_alignment = h.payload_alignment;
+        out.continuation_header = h.payload_alignment;
         const auto min_payload =
             align_up(checked_add(kV4HeaderBytes, h.directory_stored_bytes, "v4 metadata end"),
                      h.payload_alignment, "v4 entry payload start");
@@ -139,6 +155,146 @@ EntryFile open_entry(const std::filesystem::path& path, DirectoryRole role) {
     if (expected != out.file->bytes()) {
         throw ArtifactError(path.string() + ": entry length differs from directory");
     }
+    return out;
+}
+
+// `gguf.h`'s magic. The entry's first four bytes decide which container opens: a GGUF is weights
+// that stay where they are, NInfer's magic is an artifact that carries its own directory.
+constexpr std::array<std::byte, 4> kGgufMagic{
+    std::byte{'G'}, std::byte{'G'}, std::byte{'U'}, std::byte{'F'},
+};
+
+bool opens_gguf(const std::filesystem::path& path) {
+    const InputFile file(path);
+    if (file.bytes() < kGgufMagic.size()) { return false; }
+    std::array<std::byte, kGgufMagic.size()> prefix{};
+    file.read_exact(0, prefix);
+    return std::equal(kGgufMagic.begin(), kGgufMagic.end(), prefix.begin());
+}
+
+// The 16 bytes a `.ninfer` writer stamps into its header as an artifact's identity, which models use
+// to key a loaded instance. A GGUF has no such field, so derive it from what a rewrite of one release
+// keeps and a different release does not: its architecture, tensor count, weight bytes and the shape
+// of each shard. Two GGUFs with the same architecture, size and shard layout are the same model as
+// far as the container can tell, which is the most an identity built without reading weight bytes
+// can honestly claim.
+// The entry's identity spelled out. A cache key has to say which model its bytes belong to, and sixteen
+// bytes are not something a file name or a header carries usefully.
+[[nodiscard]] std::string id_text(const ArtifactId& id) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(id.size() * 2);
+    for (const std::byte byte : id) {
+        out += kDigits[std::uint8_t(byte) >> 4U];
+        out += kDigits[std::uint8_t(byte) & 0xFU];
+    }
+    return out;
+}
+
+ArtifactId gguf_artifact_id(const GgufCatalog& catalog) {
+    std::string signature = catalog.architecture() + "|" +
+                            std::to_string(catalog.tensors().size()) + "|" +
+                            std::to_string(catalog.payload_bytes());
+    for (const auto& shard : catalog.shards()) {
+        signature += "|" + std::to_string(shard.bytes) + ":" + std::to_string(shard.tensor_count);
+    }
+    const std::uint64_t low = xxh3_64bits(signature);
+    // A second pass over a different message, so the two halves carry different bits rather than one
+    // value widened.
+    signature += "#";
+    const std::uint64_t high = xxh3_64bits(signature);
+    ArtifactId out{};
+    for (unsigned byte = 0; byte < 8; ++byte) {
+        out[byte]      = std::byte((low >> (8 * byte)) & 0xff);
+        out[8 + byte]  = std::byte((high >> (8 * byte)) & 0xff);
+    }
+    return out;
+}
+
+// The directory a GGUF supports being read as.
+//
+// It states what the file states and no more: one tensor object per stored tensor that has an object
+// format, at the payload offset the catalogue computed for it, ordered by payload offset the way a
+// writer orders the objects it lays out. Components, config, bindings, uses and resources name the
+// tensors as a model uses them, which a GGUF does not know; the loader's plan supplies those, and
+// tensors whose ggml type has no object format stay in `Reader::gguf()` for it to report.
+Directory gguf_directory(const GgufCatalog& catalog) {
+    std::vector<const GgufTensor*> stored;
+    stored.reserve(catalog.tensors().size());
+    for (const auto& [name, tensor] : catalog.tensors()) {
+        const auto naming = ggml_object_naming(tensor.type);
+        if (!naming) { continue; } // no object format: the plan's to name and explain
+        // A block layout puts each block inside one row, so it describes a matrix whose columns are a
+        // whole number of blocks. A release whose columns are shorter than a block, or not a whole
+        // number of them, has blocks straddling two rows, and no row geometry can say which row a
+        // block's bytes belong to -- which is what an Op addressing rows has to know. Padding the
+        // columns is the converter's job, and a GGUF row is copied without padding, so such a tensor
+        // stays in the catalogue where a plan can report it instead of becoming a wrong object.
+        if (naming->layout == "gguf_blocks_v1") {
+            const auto block = ggml_block_shape(tensor.type);
+            if (!block || tensor.shape.empty() || tensor.shape.back() % block->elements) { continue; }
+        }
+        stored.push_back(&tensor);
+    }
+    std::sort(stored.begin(), stored.end(),
+              [](const GgufTensor* left, const GgufTensor* right) {
+                  if (left->shard != right->shard) { return left->shard < right->shard; }
+                  return left->data_offset < right->data_offset;
+              });
+
+    Directory directory;
+    directory.format_version    = 3;
+    directory.payload_alignment = catalog.alignment();
+    directory.payload_bytes     = catalog.payload_bytes();
+    directory.files             = catalog.file_records();
+    for (const GgufTensor* tensor : stored) {
+        const auto naming = ggml_object_naming(tensor->type);
+        TensorObject object;
+        object.id     = tensor->name;
+        object.format = std::string(naming->format);
+        object.layout = std::string(naming->layout);
+        object.offset = catalog.payload_offset(tensor->name);
+        object.bytes  = tensor->bytes;
+        // A block layout describes a matrix, and a GGUF stack of them -- an expert bank -- is
+        // addressed by its flattened rows, matrix-major, exactly as the file holds them. Words and
+        // integers keep the rank the file states.
+        if (naming->layout == "gguf_blocks_v1" && tensor->shape.size() != 2) {
+            object.shape = Shape{tensor->rows(), tensor->shape.back()};
+        } else {
+            object.shape = Shape(tensor->shape.begin(), tensor->shape.end());
+        }
+        directory.object_index.emplace(object.id, ObjectHandle{directory.objects.size()});
+        directory.objects.push_back(std::move(object));
+    }
+    directory.metadata = Json{{"container", "gguf"},
+                              {"gguf_version", catalog.shards().front().version},
+                              {"architecture", catalog.architecture()},
+                              {"shards", catalog.shards().size()}};
+    return directory;
+}
+
+// Open a GGUF, or a llama.cpp split of them, as an artifact-shaped entry: the weight bytes are the
+// payload, the tensor directory becomes objects, and every read resolves to one contiguous range of
+// the shard that holds it. Nothing is copied, and nothing of the file is rewritten -- a release is
+// read where it lies.
+//
+// The alignment that holds is the file's `general.alignment` (32 unless the release raised it), not
+// the 256 a `.ninfer` writer keeps between objects. Reads that want O_DIRECT need 4096, so a tensor
+// whose rows begin inside a sector is read buffered; `segments()` says which file and where.
+EntryFile open_gguf(const std::filesystem::path& path) {
+    EntryFile out;
+    out.file               = std::make_unique<InputFile>(path);
+    out.gguf               = GgufCatalog(path);
+    const GgufCatalog& catalog = *out.gguf;
+    out.directory          = gguf_directory(catalog);
+    out.id                 = gguf_artifact_id(catalog);
+    // A GGUF file has no header of its own to step over: its payload window already covers it from
+    // byte 0, which is what makes a payload offset in one file equal that file's own byte offset.
+    out.payload_start      = 0;
+    out.continuation_header = 0;
+    out.payload_alignment  = catalog.alignment();
+    out.stored_alignment   = catalog.alignment();
+    out.format_version     = 3;
     return out;
 }
 
@@ -251,14 +407,29 @@ struct Reader::Impl {
     mutable std::vector<std::optional<WeightGeometry>> geometries;
     // Objects belonging to v4 entries/overlays or referenced as derived views allow pre-packed layouts.
     std::vector<bool> allow_prepacked;
+    // The alignment each object's stored offset honors, which is the container's, not the placement a
+    // materialized weight takes.
+    std::vector<std::uint64_t> stored_alignments;
+    // Set when the entry was a GGUF rather than an artifact, which the plan layer reads to recover
+    // what the container cannot state in objects.
+    std::optional<GgufCatalog> gguf;
 
     Impl(const std::filesystem::path& path, std::span<const std::filesystem::path> overlays)
         : entry(path) {
-        EntryFile base       = open_entry(entry, DirectoryRole::Artifact);
+        // The entry's first four bytes choose the container. A GGUF is weights that stay where their
+        // release put them, so it opens without overlays: an overlay is a NInfer artifact, and
+        // nothing in this tree writes one against a GGUF's tensor names yet.
+        const bool gguf_entry = opens_gguf(entry);
+        if (gguf_entry && !overlays.empty()) {
+            throw ArtifactError(entry.string() + ": a GGUF entry does not take overlays");
+        }
+        EntryFile base =
+            gguf_entry ? open_gguf(entry) : open_entry(entry, DirectoryRole::Artifact);
         directory            = std::move(base.directory);
+        gguf                 = std::move(base.gguf);
         entry_id             = base.id;
         entry_format_version = base.format_version;
-        part_payload_start   = base.payload_alignment;
+        part_payload_start   = base.continuation_header;
         file_bytes           = checked_add(base.payload_start, directory.payload_bytes, "file bytes");
         file_bytes           = checked_add(
             file_bytes,
@@ -269,18 +440,26 @@ struct Reader::Impl {
         payload_starts.assign(directory.files.size(), part_payload_start);
         payload_starts[0] = base.payload_start;
         allow_prepacked.assign(directory.objects.size(), base.format_version >= 4);
+        // A `.ninfer` writer starts every object at `kObjectAlignment`; a GGUF leaves each weight at
+        // the offset its release gave it, which is only `general.alignment`-aligned. Each object
+        // carries the alignment its container keeps, so neither is checked against the other.
+        stored_alignments.assign(directory.objects.size(), base.stored_alignment);
 
         std::vector<ArtifactId> overlay_ids;
         for (std::size_t i = 0; i < overlays.size(); ++i) {
             EntryFile layer             = open_entry(overlays[i], DirectoryRole::Overlay);
             const std::size_t added_cnt = layer.directory.objects.size();
             const bool layer_prepacked  = layer.format_version >= 4;
+            // An overlay is always a `.ninfer` artifact -- a GGUF entry refuses them -- so its
+            // objects carry the alignment that format's writer keeps, at the handles they join.
+            const std::uint64_t layer_stored = layer.stored_alignment;
             file_bytes                  = checked_add(file_bytes, layer.file->bytes(), "file bytes");
             merge_overlay(directory, std::move(layer.directory), overlays[i], i);
             files.push_back(std::move(layer.file));
             payload_starts.push_back(layer.payload_start);
             overlay_ids.push_back(layer.id);
             allow_prepacked.insert(allow_prepacked.end(), added_cnt, layer_prepacked);
+            stored_alignments.insert(stored_alignments.end(), added_cnt, layer_stored);
         }
         for (const auto& dv : directory.derived_views) {
             if (dv.object.index < allow_prepacked.size()) {
@@ -297,6 +476,13 @@ struct Reader::Impl {
         if (!files[index]) {
             const auto& record = directory.files[index];
             auto input         = std::make_unique<InputFile>(entry.parent_path() / *record.path);
+            // A GGUF shard is a whole file of another container, so none of the part-header checks
+            // below apply to it: it carries no NInfer header, and its payload begins at its own byte
+            // 0 -- which is what makes `payload_starts` the identity mapping the catalogue assumes.
+            if (gguf) {
+                files[index] = std::move(input);
+                return *files[index];
+            }
             if (entry_format_version == 3) {
                 std::array<std::byte, kHeaderBytes> header{};
                 input->read_exact(0, header);
@@ -345,6 +531,8 @@ const Directory& Reader::directory() const noexcept { return impl_->directory; }
 
 const ArtifactId& Reader::artifact_id() const noexcept { return impl_->id; }
 
+const GgufCatalog* Reader::gguf() const noexcept { return impl_->gguf ? &*impl_->gguf : nullptr; }
+
 std::uint64_t Reader::file_bytes() const noexcept { return impl_->file_bytes; }
 
 ObjectHandle Reader::find(std::string_view id) const {
@@ -358,7 +546,10 @@ ObjectHandle Reader::find(std::string_view id) const {
 const WeightGeometry& Reader::geometry(ObjectHandle handle) const {
     const auto& tensor = directory().tensor(handle);
     auto& result       = impl_->geometries[handle.index];
-    if (!result) { result = describe_tensor(tensor, impl_->allow_prepacked[handle.index]); }
+    if (!result) {
+        result = describe_tensor(tensor, impl_->allow_prepacked[handle.index],
+                                 impl_->stored_alignments[handle.index]);
+    }
     return *result;
 }
 
