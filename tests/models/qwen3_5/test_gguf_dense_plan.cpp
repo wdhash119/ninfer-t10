@@ -1661,6 +1661,58 @@ void a_moe_release_loads_as_a_model() {
     require(now == released, "loading a routed release leaves every byte of it where it was");
 }
 
+// The claim a residency other than `Device` rests on. A host- or disk-resident expert is not a weight
+// the entry copies, holds in memory or assembles from pieces: it is one positional read of one shard,
+// and if an expert's rows were two ranges -- or a range the catalogue did not name -- the streaming
+// path would be reading something else. So the range is asked of `segments()`, its offset is asked of
+// the catalogue's own row arithmetic, and its bytes are asked of the file, where every fixture row says
+// which row it is.
+void a_moe_expert_is_one_range_of_its_shard() {
+    Scratch scratch;
+    const auto release = write_matrices(scratch, "moe-ranges.gguf", moe_matrices());
+    Reader reader(release);
+    const auto plan = plan_dense_gguf(reader, dense_config(Checkpoint{.moe = true}));
+    reader.adopt_plan(LoadPlan{plan.directory, plan.derived});
+
+    const auto& directory = reader.directory();
+    const auto bound      = directory.bindings.find("text/layers/0/moe/experts/1/gate");
+    require(bound != directory.bindings.end(), "the second expert of the first block is bound");
+    const auto& parts = bound->second.parts;
+    require(parts.size() == 1,
+            "one expert is one run of the bank, so it is one part: two parts would mean two reads, or "
+            "a parent the release does not hold");
+
+    const auto& bank      = directory.tensor(parts.front().object);
+    const auto  row_bytes = q8_row_bytes(kHidden);
+    // Expert 1 begins where expert 0 ends, in rows and therefore in bytes.
+    const std::uint64_t base_row = kExpertIntermediate;
+    const std::uint64_t bytes    = kExpertIntermediate * row_bytes;
+    const auto ranges = reader.segments(artifact::object_offset(bank) + base_row * row_bytes, bytes);
+    require(ranges.size() == 1, "an expert's rows are one positional range of one file");
+    const auto& range = ranges.front();
+    require(range.bytes == bytes && range.destination_offset == 0,
+            "the range covers the expert from its first byte, with nothing split around it");
+    require(directory.files.at(range.file_index).path == release.filename().string(),
+            "and the file it names is the release, which the entry never copies");
+    require(range.file_offset ==
+                reader.gguf()->payload_row_offset("blk.0.ffn_gate_exps.weight", base_row, row_bytes),
+            "at the offset the catalogue's own row arithmetic gives that bank row -- a bank read from "
+            "the wrong expert base would bind the right number of rows and be one read too");
+
+    // The file behind that range, read as the residency would read it: positional, whole, and made of
+    // the rows this expert is.
+    const auto     on_disk = file_bytes(release);
+    const std::size_t at   = static_cast<std::size_t>(range.file_offset);
+    require(at + bytes <= on_disk.size(), "the range lies inside the file");
+    for (std::uint64_t row = 0; row < kExpertIntermediate; ++row) {
+        const auto marker = std::byte(std::uint8_t(base_row + row));
+        for (std::uint64_t byte = 0; byte < row_bytes; ++byte) {
+            require(on_disk[at + std::ptrdiff_t(row * row_bytes + byte)] == marker,
+                    "every byte of the range belongs to one of this expert's own rows");
+        }
+    }
+}
+
 } // namespace
 
 
@@ -1671,6 +1723,7 @@ int main() {
         a_cached_weight_is_the_same_weight();
         a_moe_release_binds_each_expert_to_its_rows();
         a_moe_release_loads_as_a_model();
+        a_moe_expert_is_one_range_of_its_shard();
         the_loader_opens_a_release();
         a_release_with_its_files_becomes_a_model();
         the_release_states_the_layer_pattern();
