@@ -49,6 +49,12 @@ constexpr std::uint64_t kNormWords = 8;
 constexpr std::uint64_t kMatrixRows = 8, kMatrixColumns = 32;
 constexpr std::uint64_t kQ8BlockBytes = 34; // 32 quants and one F16 scale, per the catalogue's Q8_0 block
 
+// A run of the matrix's rows, which is the shape a routed expert is: not an object of its own, but one
+// contiguous selection of a bank. Two rows in from a bank of eight, three rows long -- long enough that
+// a selection based on the wrong row is a different set of bytes, and short enough that the whole object
+// around it is still placed once.
+constexpr std::uint64_t kRunRow = 2, kRunRows = 3;
+
 // The same rounding `torch.Tensor.to(torch.bfloat16)` performs, restated here on purpose: the expectation
 // has to come from the rule and not from the code under test, or a transform that rounds differently
 // would be checked against itself.
@@ -127,6 +133,14 @@ LoadPlan build_plan(const Reader& reader) {
                                Binding{.whole_object = true,
                                        .parts        = {Part{matrix, 0, kMatrixRows * kMatrixColumns}},
                                        .elements     = kMatrixRows * kMatrixColumns});
+    // The expert-shaped parameter: rows [2, 5) of the same object. Nothing about it is a new weight --
+    // and that is the claim: it must be placed by way of the parent the release already provides, not
+    // assembled from pieces or uploaded a second time.
+    semantics.bindings.emplace(
+        "fixture/bank_rows",
+        Binding{.whole_object = false,
+                .parts        = {Part{matrix, kRunRow * kMatrixColumns, kRunRows * kMatrixColumns}},
+                .elements     = kRunRows * kMatrixColumns});
 
     TensorObject produced;
     produced.id      = "norm.weight#norm_centre";
@@ -148,7 +162,7 @@ LoadPlan build_plan(const Reader& reader) {
 struct Arranged {
     std::shared_ptr<Reader> reader;
     MaterializationPlan plan;
-    ObjectHandle norm, matrix;
+    ObjectHandle norm, matrix, rows;
 };
 
 Arranged arrange(const std::filesystem::path& release, const Residency residency,
@@ -161,8 +175,15 @@ Arranged arrange(const std::filesystem::path& release, const Residency residency
     const auto norm   = binder.parameter("fixture/norm", Shape{kNormWords}, residency);
     const auto matrix = binder.parameter("fixture/matrix",
                                          Shape{kMatrixRows, kMatrixColumns}, residency);
+    const auto rows   = binder.parameter("fixture/bank_rows",
+                                         Shape{kRunRows, kMatrixColumns}, residency);
+    require(rows.binding.parts.size() == 1,
+            "a run of a bank is one part, so it is one read of the release");
     arranged.norm   = norm.binding.parts.front().object;
     arranged.matrix = matrix.binding.parts.front().object;
+    arranged.rows   = rows.binding.parts.front().object;
+    require(arranged.rows == arranged.matrix,
+            "and the parameter names the object the release holds, not a copy of it");
     arranged.plan   = std::move(binder).finish();
     return arranged;
 }
@@ -220,6 +241,26 @@ void a_computed_weight_reaches_the_device(DeviceContext& device) {
     CUDA_CHECK(cudaMemcpy(on_device.data(), backing.device_parent(arranged.matrix).data,
                           on_device.size(), cudaMemcpyDeviceToHost));
     require(on_device == stored, "a release's own weight is still copied byte for byte");
+
+    // The run of those rows the expert-shaped parameter selects. Wherever it landed -- inside the
+    // parent's region, or in a region of exactly its own -- its bytes are the parent's rows from the row
+    // it claims to begin at, and it did not cause a second upload of what is already resident.
+    const auto run_at   = static_cast<std::size_t>(kRunRow) * kQ8BlockBytes;
+    const auto run_bytes = static_cast<std::size_t>(kRunRows) * kQ8BlockBytes;
+    const auto& parent  = backing.device_parent(arranged.rows);
+    std::vector<std::byte> selected(run_bytes);
+    if (parent.data == backing.device_parent(arranged.matrix).data) {
+        require(backing.stats().device_object_count == 2,
+                "a selection of a placed parent does not take an upload of its own");
+        CUDA_CHECK(cudaMemcpy(selected.data(),
+                              static_cast<const std::byte*>(parent.data) + run_at, run_bytes,
+                              cudaMemcpyDeviceToHost));
+    } else {
+        CUDA_CHECK(cudaMemcpy(selected.data(), parent.data, run_bytes, cudaMemcpyDeviceToHost));
+    }
+    require(std::equal(selected.begin(), selected.end(), stored.begin() + std::ptrdiff_t(run_at)),
+            "the selection is the release's own rows, based at the row the Binding names -- a bank read "
+            "from the wrong expert base binds the right number of wrong rows");
 
     // And the source is still the source: computing a weight does not move or rewrite what the release
     // holds, which is the promise the whole direct-load path rests on.
