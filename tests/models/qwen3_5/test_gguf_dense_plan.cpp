@@ -48,6 +48,8 @@ using namespace ninfer;
 using namespace ninfer::artifact;
 using namespace ninfer::test::artifact_fixture;
 using namespace ninfer::test::artifact_gguf;
+using ninfer::models::qwen3_5::loading::adopt_gguf_plan;
+using ninfer::models::qwen3_5::loading::gguf_sidecar_options;
 using ninfer::models::qwen3_5::loading::plan_dense_gguf;
 
 // A dense Qwen3.5 small enough to write in milliseconds, with every distinction the plan has to make
@@ -1222,6 +1224,237 @@ void a_cached_weight_is_the_same_weight() {
 // what keeps the public domain inside the fixture's 96 embedding rows.
 constexpr std::uint32_t kFixtureVocabTokens = 55, kFixtureFirstSpecial = 55, kFixtureTokenCount = 60;
 
+std::string frontend_tokenizer_json() {
+    // The members of one added-token record, braces left to the caller: `tokenizer.json` nests it under
+    // `added_tokens` with an `id` first, and `tokenizer_config.json`'s decoder under a key of its own.
+    const auto token = [](const std::string& content, bool special) {
+        return "\"content\":\"" + content + "\",\"special\":" + (special ? "true" : "false") +
+               ",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false";
+    };
+    std::string vocab;
+    for (std::uint32_t index = 0; index < kFixtureVocabTokens; ++index) {
+        if (!vocab.empty()) { vocab += ","; }
+        vocab += "\"" + std::string(1, char(35 + index)) + "\":" + std::to_string(index);
+    }
+    const std::array<const char*, 5> specials{"<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>",
+                                              "</think>"};
+    std::string added, decoder;
+    for (std::size_t index = 0; index < specials.size(); ++index) {
+        const auto id        = kFixtureFirstSpecial + index;
+        const std::string t  = token(specials[index], index != 3 && index != 4);
+        if (!added.empty()) { added += ","; decoder += ","; }
+        added += "{\"id\":" + std::to_string(id) + "," + t + "}";
+        decoder += "\"" + std::to_string(id) + "\":{" + t + "}";
+    }
+    return "{\"model\":{\"type\":\"BPE\",\"vocab\":{" + vocab + "},\"merges\":[]},\"added_tokens\":[" +
+           added + "]}";
+}
+
+std::string frontend_tokenizer_config_json() {
+    const std::array<const char*, 5> specials{"<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>",
+                                              "</think>"};
+    std::string decoder;
+    for (std::size_t index = 0; index < specials.size(); ++index) {
+        const auto id = kFixtureFirstSpecial + index;
+        if (!decoder.empty()) { decoder += ","; }
+        decoder += "\"" + std::to_string(id) + "\":{\"id\":" + std::to_string(id) + ",\"content\":\"" +
+                   specials[index] + "\",\"special\":" + (index != 3 && index != 4 ? "true" : "false") +
+                   ",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false}";
+    }
+    return "{\"added_tokens_decoder\":{" + decoder +
+           "},\"add_bos_token\":false,\"add_prefix_space\":false,\"pad_token\":\"<|endoftext|>\"}";
+}
+
+void write_frontend_files(const std::filesystem::path& directory) {
+    const std::array<std::pair<std::string, std::string>, 4> files{
+        std::pair{"tokenizer.json", frontend_tokenizer_json()},
+        std::pair{"tokenizer_config.json", frontend_tokenizer_config_json()},
+        std::pair{"generation_config.json",
+        std::string{"{\"eos_token_id\":[55,57],\"bos_token_id\":55}"}},
+        std::pair{"chat_template.jinja", "{% for message in messages %}{{ message.content }}{% endfor %}"}};
+    for (const auto& [name, text] : files) {
+        std::ofstream out(directory / name, std::ios::binary);
+        out << text;
+        require(out.good(), ("writing the checkpoint's " + name).c_str());
+    }
+}
+
+// The entry point a caller uses instead of assembling the plan itself: read the checkpoint's config,
+// plan, adopt. What is pinned is the promise the loader depends on -- a caller that gets a Reader back
+// has a loadable one, with its cache in the state it asked for -- and the refusals, which are what keep
+// a misconfiguration from becoming a model that quietly computes nonsense.
+void the_loader_opens_a_release() {
+    Scratch scratch;
+    const auto release  = write_release(scratch, "loader.gguf");
+    const auto hf       = scratch / "hf";
+    const auto cache    = scratch / "loader-cache";
+    const auto released = file_bytes(release);
+    std::filesystem::create_directories(hf);
+    {
+        std::ofstream out(hf / "config.json", std::ios::binary);
+        out << dense_config({});
+    }
+    // A release's plan is its parameters; its checkpoint's files are its tokenizer. `adopt_gguf_plan`
+    // takes both halves, so a checkpoint that supplies only the config is not yet a loadable model.
+    write_frontend_files(hf);
+
+    models::LoadOptions options;
+    options.gguf_hf_dir = hf;
+    options.sidecar_dir = cache;
+
+    const auto wanted = gguf_sidecar_options(options);
+    require(wanted.directory == cache, "the directory a caller names is the cache the Reader is handed");
+    require(wanted.mode == SidecarMode::Auto,
+            "and the promise that comes with it is the one nobody had to state: read what is there, "
+            "compute what is not");
+
+    {
+        Reader reader(release, {}, wanted);
+        adopt_gguf_plan(reader, options);
+        require(reader.sidecar_mode() == SidecarMode::Auto, "a named directory opens the cache");
+        require(!reader.directory().components.empty(),
+                "one call gives the release the components, bindings and uses a release cannot state");
+        require(reader.directory().bindings.contains("text/layers/0/gdn/query"),
+                "including the parameter whose rows the exporter tiled by head");
+        const auto weights = computed_weights(reader);
+        require(weights.size() == 2 * kLayers + 2 + 3 + 1 + 1,
+                "and every weight the plan computes is in the entry -- computed, or read from the cache");
+        require(count_files(cache) == weights.size(),
+                "a cold cache is filled as the entry opens, so the next load starts warm");
+        const auto statistics = reader.sidecar_stats();
+        require(statistics.writes == weights.size() && statistics.hits == 0,
+                "the cold load is the one that writes");
+    }
+
+    {
+        // The warm load, through the same call. That the cache is consulted before anything is computed
+        // is the reason the loader may hand a plan to the entry at open at all: otherwise every startup
+        // would pay for the transforms it just cached.
+        Reader reader(release, {}, gguf_sidecar_options(options));
+        adopt_gguf_plan(reader, options);
+        const auto statistics = reader.sidecar_stats();
+        require(statistics.looked == statistics.hits && statistics.writes == 0,
+                "a warm cache answers every weight and writes nothing");
+        for (const auto handle : computed_handles(reader)) {
+            require(!reader.derived(handle),
+                    "and the weight arrives as a weight in a file, not as bytes the Reader holds");
+        }
+    }
+
+    // A release without its checkpoint is a table of widths, not a model: the norm epsilon, the RoPE
+    // parameters, the layer pattern and the tied-or-untied answer come from the config, so a plan built
+    // over a guess would bind real bytes to parameters that were never theirs.
+    {
+        auto naked  = options;
+        naked.gguf_hf_dir.clear();
+        Reader reader(release);
+        require(throws([&] { adopt_gguf_plan(reader, naked); })
+                       .find("needs the checkpoint directory") != std::string::npos,
+                "a release whose checkpoint is unnamed says so, and names the flag that would supply it");
+    }
+    {
+        auto elsewhere  = options;
+        elsewhere.gguf_hf_dir = scratch / "not-a-checkpoint";
+        Reader reader(release);
+        const auto text = throws([&] { adopt_gguf_plan(reader, elsewhere); });
+        require(text.find("could not read") != std::string::npos &&
+                    text.find("config.json") != std::string::npos,
+                "a checkpoint with no config.json names the file it tried to read");
+    }
+
+    // A load that named no cache has none, whatever mode it asked for, and computes everything.
+    {
+        auto unassisted  = options;
+        unassisted.sidecar_dir.clear();
+        Reader reader(release, {}, gguf_sidecar_options(unassisted));
+        require(reader.sidecar_mode() == SidecarMode::Off,
+                "no directory means no cache, and the mode has nothing to be");
+        adopt_gguf_plan(reader, unassisted);
+        for (const auto handle : computed_handles(reader)) {
+            require(reader.derived(handle), "so every weight the plan computes is computed");
+        }
+    }
+
+    require(file_bytes(release) == released, "and a direct load leaves the release's bytes where they were");
+}
+
+// The two halves meeting: a release plus the checkpoint directory beside it becomes a model the ordinary
+// loader reads -- component config, resources, every parameter -- with no `.ninfer` in sight. A resource
+// arrives as a file of the entry, so the check is that it reads like one: one positional range, a
+// checksum that verifies, and bytes identical to the file's.
+void a_release_with_its_files_becomes_a_model() {
+    Scratch scratch;
+    const auto release  = write_release(scratch, "complete.gguf");
+    const auto hf       = scratch / "checkpoint";
+    const auto released = file_bytes(release);
+    std::filesystem::create_directories(hf);
+    {
+        std::ofstream out(hf / "config.json", std::ios::binary);
+        out << dense_config({});
+    }
+    write_frontend_files(hf);
+
+    models::LoadOptions options;
+    options.gguf_hf_dir = hf;
+
+    Reader reader(release, {}, gguf_sidecar_options(options));
+    adopt_gguf_plan(reader, options);
+
+    artifact::Binder binder(reader);
+    const auto tokenizer = binder.resource("text", "tokenizer.json");
+    const auto bytes     = binder.host_object(tokenizer);
+    const auto on_disk   = file_bytes(hf / "tokenizer.json");
+    require(bytes.size() == on_disk.size(), "the resource is as large as the file it came from");
+    require(std::equal(bytes.begin(), bytes.end(), on_disk.begin()),
+            "and a resource read through the Binder is the checkpoint's byte for byte");
+    require(reader.verify_object(tokenizer),
+            "a resource of the entry carries a checksum, and the startup verification checks it");
+    const auto& object = std::get<artifact::ResourceObject>(reader.directory().object(tokenizer));
+    require(object.encoding == "raw_bytes_v1", "a resource is declared by the encoding the schema allows");
+    const auto ranges = reader.segments(artifact::object_offset(object), artifact::object_bytes(object));
+    require(ranges.size() == 1, "a resource is read positionally, from one range of one file");
+    require(reader.directory().files.at(ranges.front().file_index).path ==
+                    (hf / "tokenizer.json").string(),
+            "and that range lies in the checkpoint's file, which the entry never copies or rewrites");
+
+    // The loader itself: what it parses is the plan's config and the release's files, and it has to get
+    // the model the fixture describes rather than a plausible one.
+    const auto plan = models::qwen3_5::plan_load(reader, options, release, {});
+    require(plan.config().text.hidden_size == kHidden && plan.config().text.vocab_size == kVocab,
+            "the checkpoint's config reaches the model's parser through the plan");
+    require(plan.weights().text.layers.size() == kLayers,
+            "and the loader binds a layer for every layer the release holds");
+    require(plan.resources().public_token_count == kFixtureTokenCount &&
+                plan.resources().tokenizer != nullptr,
+            "the release's tokenizer is parsed as the frontend's tokenizer, not as a blob");
+    require(!plan.config().mtp && !plan.config().vision.has_value(),
+            "a dense release loads as a dense text model");
+
+    // A checkpoint that lacks one of the frontend files is refused by name, before anything is built: a
+    // model that cannot tokenize its own prompts should not start to find that out.
+    {
+        auto short_hf = scratch / "short-checkpoint";
+        std::filesystem::create_directories(short_hf);
+        {
+            std::ofstream out(short_hf / "config.json", std::ios::binary);
+            out << dense_config({});
+        }
+        {
+            std::ofstream out(short_hf / "tokenizer.json", std::ios::binary);
+            out << frontend_tokenizer_json();
+        }
+        auto elsewhere  = options;
+        elsewhere.gguf_hf_dir = short_hf;
+        Reader another(release);
+        const auto text = throws([&] { adopt_gguf_plan(another, elsewhere); });
+        require(text.find("tokenizer_config.json") != std::string::npos &&
+                    text.find("chat_template.jinja") != std::string::npos,
+                "a checkpoint missing its frontend files names every one of them, not only the first");
+    }
+
+    require(file_bytes(release) == released, "and the release is byte for byte what it was before");
+}
+
 } // namespace
 
 
@@ -1230,6 +1463,8 @@ int main() {
         binds_what_a_gguf_already_holds();
         computes_what_a_release_stores_in_another_form();
         a_cached_weight_is_the_same_weight();
+        the_loader_opens_a_release();
+        a_release_with_its_files_becomes_a_model();
         the_release_states_the_layer_pattern();
         disagreements_are_refused();
         partial_weights_are_named_not_bound();

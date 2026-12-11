@@ -410,6 +410,9 @@ int main(int argc, char** argv) {
         ninfer::EngineOptions engine_options;
         engine_options.artifact_path            = cli.artifact_path;
         engine_options.chat_template_path       = cli.chat_template_path;
+        engine_options.gguf_hf_dir              = cli.gguf_hf_dir;
+        engine_options.sidecar_dir              = cli.sidecar_dir;
+        engine_options.sidecar_mode             = cli.sidecar_mode;
         engine_options.device                   = cli.device;
         engine_options.devices                  = cli.devices;
         engine_options.stage_layers             = cli.stage_layers;

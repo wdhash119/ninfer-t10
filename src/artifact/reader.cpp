@@ -816,6 +816,90 @@ void Reader::adopt_plan(const LoadPlan& incoming) {
     }
 }
 
+void Reader::adopt_resources(std::span<const ResourceFile> incoming) {
+    if (!impl_->gguf) {
+        throw ArtifactError(impl_->entry.string() +
+                            ": only an entry that lacks its own semantics takes files it did not choose, "
+                            "and a `.ninfer` artifact carries its resources beside its weights");
+    }
+    auto& directory = impl_->directory;
+    // Resources join the logical payload after everything already in it, in the order given, each at an
+    // aligned offset: the same placement rule a cached weight follows, and for the same reason -- an
+    // object that is going to be mapped or read with direct I/O has to sit where the alignment says.
+    std::uint64_t window       = directory.payload_bytes;
+    std::uint64_t added_bytes  = 0;
+    for (const auto& file : incoming) {
+        if (file.component.empty() || file.role.empty()) {
+            throw ArtifactError(file.path.string() +
+                                ": a resource names the component it belongs to and the role it fills, "
+                                "and this one names neither");
+        }
+        const auto component = directory.components.find(file.component);
+        if (component == directory.components.end()) {
+            throw ArtifactError(file.component + ": no component of this entry takes a resource, so "
+                                                "nothing would read " + file.role);
+        }
+        const auto id = "resource/" + file.component + "/" + file.role;
+        if (directory.object_index.contains(id)) {
+            throw ArtifactError(id + ": the entry already holds an object with this id");
+        }
+
+        std::error_code code;
+        const auto size = std::filesystem::file_size(file.path, code);
+        if (code) {
+            throw ArtifactError(file.path.string() + ": " + file.component + "/" + file.role +
+                                " is not there to be read: " + code.message());
+        }
+        if (size == 0) {
+            throw ArtifactError(file.path.string() + ": " + file.component + "/" + file.role +
+                                " is empty, and an empty tokenizer is not a smaller model");
+        }
+        // The checksum is taken by reading the file once, here. A resource is a tokenizer and not 20 GiB
+        // of weights, and the alternative -- an object with no `xxh3` -- is an object that the startup
+        // verification would skip.
+        std::ifstream in(file.path, std::ios::binary);
+        Bytes bytes(static_cast<std::size_t>(size));
+        in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size));
+        if (!in) {
+            throw ArtifactError(file.path.string() + ": could not be read whole, though it declares " +
+                                std::to_string(size) + " bytes");
+        }
+
+        window = align_up(window, kObjectAlignment, "resource placement");
+        ResourceObject object;
+        object.id      = id;
+        object.encoding = std::string(kRawBytesEncoding);
+        object.offset  = window;
+        object.bytes   = size;
+        object.xxh3    = xxh3_64bits(bytes);
+
+        // A tokenizer file has no header of its own, so its payload begins at byte 0 -- the same fact a
+        // GGUF shard states about itself, and what makes a segment's file offset the file's own offset.
+        directory.files.push_back(FileRecord{.path          = file.path.string(),
+                                             .payload_bytes = size,
+                                             .logical_begin = window});
+        impl_->payload_starts.push_back(0);
+        impl_->files.emplace_back(); // opened on the first read of it
+
+        const auto handle = ObjectHandle{directory.objects.size()};
+        directory.objects.emplace_back(std::move(object));
+        directory.object_index.emplace(id, handle);
+        impl_->allow_prepacked.push_back(false);
+        impl_->stored_alignments.push_back(kObjectAlignment);
+        impl_->derived.emplace_back(std::nullopt);
+        impl_->computed.emplace_back();
+        component->second.resources.emplace(file.role, handle);
+
+        window      = checked_add(window, size, "resource window");
+        added_bytes = checked_add(added_bytes, size, "resource bytes");
+    }
+    if (!incoming.empty()) {
+        impl_->geometries.resize(directory.objects.size());
+        directory.payload_bytes = window;
+        impl_->file_bytes       = checked_add(impl_->file_bytes, added_bytes, "entry bytes with resources");
+    }
+}
+
 std::uint64_t Reader::file_bytes() const noexcept { return impl_->file_bytes; }
 
 ObjectHandle Reader::find(std::string_view id) const {

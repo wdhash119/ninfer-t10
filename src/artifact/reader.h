@@ -87,7 +87,26 @@ public:
     void adopt_plan(const LoadPlan& plan);
     void adopt_plan(const Directory& semantics) { adopt_plan(LoadPlan{semantics, {}}); }
 
+    // A file of the entry that is not a weight: the tokenizer, the chat template and the generation
+    // config a frontend reads, and that a container of ggml blocks does not carry. Each becomes a
+    // resource object of the entry -- in a file of its own, at an aligned logical offset, under the
+    // checksum of the bytes it holds -- exactly as a cached computed weight does. That shape is not
+    // decoration: it is what lets a resource be mapped, read positionally and verified like every other
+    // object of the entry, and what keeps the bytes alive past the call that asked for them, since the
+    // frontend holds views into them for the life of the model.
+    struct ResourceFile {
+        std::string component; // the component that takes the resource ("text")
+        std::string role;      // the name the loader asks that resource by ("tokenizer.json")
+        std::filesystem::path path;
+    };
 
+    // Like `adopt_plan`, this is refused for a `.ninfer` artifact: an entry that carries its own
+    // semantics carries its resources with its weights, and a second copy of a tokenizer under a
+    // different path is two answers to one question. The component must already exist, because a resource
+    // belongs to a component and a plan is what states the components. A file that is absent, or empty, or
+    // not readable whole is refused by name -- a tokenizer that silently is not there is a model that
+    // starts and cannot read its own prompts.
+    void adopt_resources(std::span<const ResourceFile> files);
 
     // Whether the object's bytes are computed from another object's rather than read from a file, in
     // which case it has no file range and cannot be mapped or read positionally. A weight the sidecar

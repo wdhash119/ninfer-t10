@@ -223,6 +223,30 @@ converts with zero rows up to whole 128-row tiles and drafts with MTP or context
   --model-id qwen3.8-27b --kv-dtype rk8v4 --gdn-state-fp16 --spec mtp --draft-tokens 3
 ```
 
+### A release loaded in place
+
+An artifact is not the only way to serve a release. `--artifact models/Qwen3.8-27B-Q4_K.gguf
+--gguf-hf-dir models/Qwen3.8-27B` opens the release itself: the Reader maps each shard where it lies, a
+plan turns the release's tensors into the parameters the Engine reads -- query split from gate where the
+exporter interleaved them per head, the value heads gathered out of their tiled order -- and the weights
+the release stores in a form the model does not read are computed as the entry opens. No byte of the
+release is written, and no file appears beside it; `--sidecar DIR` keeps those computed weights, one file
+each, and the next load reads them instead of computing them
+([maintainer/artifact-container.md](maintainer/artifact-container.md)).
+
+An artifact is what a release lacks around its bytes, and the plan supplies both kinds: the parameters
+the Engine reads, and -- from the same `--gguf-hf-dir` directory -- the tokenizer, chat template and
+generation config, which enter as files of the entry and are read and checksummed like any other object
+of it. A dense text release therefore loads and starts: nothing of it is converted, and nothing of the
+checkpoint is copied.
+
+What is left is what no plan of ours can express, and it is refused by name rather than half-loaded --
+convert those with the matching recipe and `--model CHECKPOINT` (above). A MoE release, because routing
+needs expert banks and a residency the release does not describe; a control quantised where the Engine
+wants BF16 words; a vocabulary the exporter condensed below what the config indexes, whose missing rows
+are padding and not file bytes; and the components a release cannot carry at all: MTP, DFlash2, Vision,
+`dflash2`/`proposal`, n-gram tables, overlays.
+
 ## Measurements
 
 GSQ-RCO IQ3_S (3.5 bits per weight, 10.95 GiB of weights) against the official Qwen3.8-27B NInfer

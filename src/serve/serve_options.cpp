@@ -1958,6 +1958,37 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             }
             continue;
         }
+        if (arg == "--gguf-hf-dir") {
+            options.gguf_hf_dir = require_value("--gguf-hf-dir");
+            if (options.gguf_hf_dir.empty()) {
+                throw std::invalid_argument("--gguf-hf-dir must not be empty");
+            }
+            continue;
+        }
+        if (arg == "--sidecar") {
+            options.sidecar_dir = require_value("--sidecar");
+            if (options.sidecar_dir.empty()) {
+                throw std::invalid_argument("--sidecar must not be empty");
+            }
+            continue;
+        }
+        if (arg == "--sidecar-mode") {
+            // The mode is a promise about a cache, and the three differ in what a load does when a copy
+            // is there -- so a name nothing promises is refused rather than rounded to the default.
+            const std::string mode = require_value("--sidecar-mode");
+            if (mode == "off") {
+                options.sidecar_mode = ninfer::SidecarMode::Off;
+            } else if (mode == "auto") {
+                options.sidecar_mode = ninfer::SidecarMode::Auto;
+            } else if (mode == "readonly") {
+                options.sidecar_mode = ninfer::SidecarMode::ReadOnly;
+            } else if (mode == "refresh") {
+                options.sidecar_mode = ninfer::SidecarMode::Refresh;
+            } else {
+                throw std::invalid_argument("--sidecar-mode must be off, auto, readonly or refresh");
+            }
+            continue;
+        }
         if (product::switch_option(arg, "thinking", [&](bool on) { options.enable_thinking = on; })) {
             continue;
         }
@@ -2684,6 +2715,9 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     ninfer::EngineOptions engine_options;
     engine_options.artifact_path            = options.artifact_path;
     engine_options.chat_template_path       = options.chat_template_path;
+    engine_options.gguf_hf_dir              = options.gguf_hf_dir;
+    engine_options.sidecar_dir              = options.sidecar_dir;
+    engine_options.sidecar_mode             = options.sidecar_mode;
     engine_options.device                   = options.device;
     engine_options.max_context              = options.max_context;
     engine_options.kv_capacity              = options.kv_capacity;

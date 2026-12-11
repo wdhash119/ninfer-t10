@@ -7,6 +7,7 @@
 #include "core/mapped_host_copy.h"
 #include "core/host_memory.h"
 #include "artifact/materializer.h"
+#include "models/qwen3_5/load/gguf_plan.h"
 #include "calibration/device_calibration.h"
 #include "calibration/route_catalog.h"
 #include "core/arena.h"
@@ -1124,8 +1125,15 @@ static ConstructedModel construct_model_impl(const EngineOptions& requested, Dev
     // Shared so a suspendable model can keep its files open and upload the weights again on resume.
     // A loop adapter overlay joins the artifact's directory: its components replace the
     // artifact's of the same names (artifact::Reader).
-    const auto retained_reader =
-        std::make_shared<artifact::Reader>(options.artifact_path, all_artifact_overlays(options));
+    const auto load_options = models::load_options(options);
+    const auto retained_reader = std::make_shared<artifact::Reader>(
+        options.artifact_path, all_artifact_overlays(options),
+        models::qwen3_5::loading::gguf_sidecar_options(load_options));
+    // A `.gguf` names tensors and states widths; the parameters, the config and the computed weights
+    // come from the plan, and they enter the entry here so that every reader of the directory -- this
+    // function's stage sizing, the Bindings, the materializer, the residency paths -- sees one set of
+    // semantics rather than two. A `.ninfer` artifact states its own and is left alone.
+    models::qwen3_5::loading::adopt_gguf_plan(*retained_reader, load_options);
     const artifact::Reader& reader = *retained_reader;
     inspect.complete();
     // An automatic draft head is the artifact's optimized proposal head when it stores one: it

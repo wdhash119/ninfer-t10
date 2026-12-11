@@ -38,6 +38,13 @@ struct ServeOptions {
     std::string build_toolchain;
     std::string artifact_path;
     std::filesystem::path chat_template_path;
+    // A `.gguf` model: the checkpoint directory whose config.json is the model's config. Required for a
+    // release, which states widths and head counts and nothing else about the model.
+    std::filesystem::path gguf_hf_dir;
+    // Where the weights a release load computes are kept between loads (--sidecar, --sidecar-mode).
+    // See ninfer::SidecarMode.
+    std::filesystem::path sidecar_dir;
+    ninfer::SidecarMode sidecar_mode = ninfer::SidecarMode::Auto;
     std::string host = "127.0.0.1";
     int port         = 8080;
     // --stats-port: also serve /health, /stats, /v1/load and /metrics on this port with one

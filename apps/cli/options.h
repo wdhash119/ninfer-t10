@@ -24,6 +24,12 @@ struct Options {
 
     std::filesystem::path artifact_path;
     std::filesystem::path chat_template_path;
+    // A `.gguf` --artifact: the checkpoint directory whose config.json is the model's config (--gguf-hf-dir).
+    std::filesystem::path gguf_hf_dir;
+    // Where the weights a `.gguf` load computes are kept, and what to do with what is there (--sidecar,
+    // --sidecar-mode). See ninfer::SidecarMode.
+    std::filesystem::path sidecar_dir;
+    ninfer::SidecarMode sidecar_mode = ninfer::SidecarMode::Auto;
     std::string prompt;
     std::filesystem::path messages_path;
 

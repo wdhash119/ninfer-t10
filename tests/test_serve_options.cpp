@@ -1899,11 +1899,24 @@ int run_serve_option_tests() {
                           parse({"ninfer-serve", "model.ninfer", "--release-diverged-checkpoints"})
                               .context_cache.release_diverged_checkpoints,
                       "--release-diverged-checkpoints did not reach serving options");
+    // A `.gguf` model loads with the checkpoint that explains it, and the weights that load computes
+    // can be kept between loads. The mode says what a load promises about the copies it finds, so it
+    // reaches the Engine beside the directory that makes a release loadable at all.
+    const auto release_engine = make_engine_options(
+        parse({"ninfer-serve", "models/qwen.gguf", "--gguf-hf-dir", "/models/qwen", "--sidecar",
+               "/var/cache/ninfer", "--sidecar-mode", "readonly"}));
+    failures += check(release_engine.gguf_hf_dir == "/models/qwen" &&
+                          release_engine.sidecar_dir == "/var/cache/ninfer" &&
+                          release_engine.sidecar_mode == ninfer::SidecarMode::ReadOnly,
+                      "--gguf-hf-dir, --sidecar and --sidecar-mode did not reach the Engine");
     for (const auto& invalid : std::vector<std::vector<std::string>>{
              {"--context-cache-policy", "lru"},
              {"--context-cache-policy", "rolling", "--no-prefix-reuse"},
              {"--release-diverged-checkpoints", "--no-prefix-reuse"},
              {"--chat-template", ""},
+             {"--gguf-hf-dir", ""},
+             {"--sidecar", ""},
+             {"--sidecar-mode", "always"},
              {"--disk-kv-restore"},
              {"--disk-kv-directstorage"},
              {"--disk-kv-gib", "8"},

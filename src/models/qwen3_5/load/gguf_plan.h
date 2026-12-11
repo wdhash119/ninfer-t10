@@ -3,6 +3,7 @@
 #include "artifact/reader.h"
 #include "artifact/schema.h"
 #include "artifact/sidecar.h"
+#include "models/load_options.h"
 
 #include <filesystem>
 #include <string>
@@ -61,5 +62,19 @@ struct GgufDensePlan {
 // Engine wants BF16 words; and a condensed vocabulary padded past the file's last row.
 [[nodiscard]] GgufDensePlan plan_dense_gguf(const artifact::Reader& reader,
                                             std::string_view hf_config_json);
+
+// The sidecar a Reader should open for these options. An unset directory is no cache at all, which is
+// also what a `SidecarMode::Off` run means, so a load that is not caching leaves no files behind.
+[[nodiscard]] artifact::SidecarOptions gguf_sidecar_options(const models::LoadOptions& options);
+
+// Give a GGUF entry the semantics its container cannot state, so that the ordinary loading path -- the
+// component config, the resources, the Bindings a Program reads -- sees the same Directory it would see
+// for a NInfer artifact. A `.ninfer` entry is left alone: it states its own semantics, and imposing a
+// plan on it would be a second claim about what its bytes mean, made from a weaker source.
+//
+// Reads the checkpoint's `config.json` from `options.gguf_hf_dir`, which is therefore required. Throws
+// when the release holds a weight no binding and no computation covers -- the difference between serving
+// this release and converting it is a list of tensor names, so the list is the message.
+void adopt_gguf_plan(artifact::Reader& reader, const models::LoadOptions& options);
 
 } // namespace ninfer::models::qwen3_5::loading

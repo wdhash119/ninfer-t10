@@ -13,6 +13,7 @@
 #include "core/stage_plan.h"
 #include "core/tensor_split.h"
 #include "models/qwen3_5/load/bindings.h"
+#include "models/qwen3_5/load/gguf_plan.h"
 #include "models/qwen3_5/load/vision_cpu_cache.h"
 
 #include <algorithm>
@@ -95,8 +96,24 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->artifact_path = std::move(artifact_path);
+    if (reader.gguf() && reader.directory().components.empty()) {
+        throw artifact::ArtifactError(
+            "a GGUF entry holds no components yet: it takes its model plan "
+            "(loading::adopt_gguf_plan) before anything can be loaded from it, because the release "
+            "names tensors and the loader reads parameters");
+    }
     out->config  = parse_config(reader.directory(), options);
     artifact::Binder binder(reader);
+    if (reader.gguf() && !reader.directory().component("text").resources.contains("tokenizer.json")) {
+        // A release takes its frontend files from the checkpoint directory beside it, and
+        // `adopt_gguf_plan` reads them into the entry. Reaching here without them means the entry was
+        // opened without that step -- which is a caller's mistake, and one that would otherwise surface
+        // as a frontend that cannot tokenize.
+        throw artifact::ArtifactError(
+            "a GGUF entry holds no tokenizer resources: it takes its plan, and with it its "
+            "tokenizer.json, tokenizer_config.json, chat template and generation config, from "
+            "loading::adopt_gguf_plan at open");
+    }
     out->resources = loading::bind_resources(binder, out->config);
     loading::Bindings bindings(binder, options);
     const auto& text = out->config.text;
@@ -973,7 +990,11 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
 
 std::unique_ptr<Model> load_model(const std::filesystem::path& path, LoadOptions options,
                                   DeviceContext& device, const StartupObserver* observer) {
-    artifact::Reader reader(path);
+    // A GGUF entry answers the plan's questions before the loader asks its own: the release names
+    // tensors, and everything the loader reads is a parameter. A NInfer artifact needs no plan, and
+    // `adopt_gguf_plan` leaves it alone.
+    artifact::Reader reader(path, {}, loading::gguf_sidecar_options(options));
+    loading::adopt_gguf_plan(reader, options);
     return materialize_model(plan_load(reader, options, path, rank_tiers(device)), device,
                              observer);
 }

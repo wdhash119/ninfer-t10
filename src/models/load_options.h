@@ -14,6 +14,11 @@ namespace ninfer::models {
 
 struct LoadOptions {
     EnginePurpose purpose          = EnginePurpose::Generation;
+    // What a GGUF release lacks and where its computed weights may be kept: see EngineOptions. Unused
+    // for a NInfer artifact, which states its own components, bindings and uses.
+    std::filesystem::path gguf_hf_dir;
+    std::filesystem::path sidecar_dir;
+    SidecarMode sidecar_mode = SidecarMode::Auto;
     bool vision                    = false;
     SpeculativeBackend speculative = SpeculativeBackend::None;
     // --spec dspine: the standalone drafter artifact, loaded beside the model's own.
@@ -174,6 +179,9 @@ struct LoadOptions {
 
 [[nodiscard]] inline LoadOptions load_options(const EngineOptions& options) noexcept {
     return {.purpose        = options.purpose,
+            .gguf_hf_dir    = options.gguf_hf_dir,
+            .sidecar_dir    = options.sidecar_dir,
+            .sidecar_mode   = options.sidecar_mode,
             .vision         = options.enable_vision,
             .speculative    = options.speculative.backend,
             .draft_model    = options.speculative.draft_model,

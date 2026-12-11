@@ -894,6 +894,7 @@ int run_tests() {
                                         "--frequency-penalty",
                                         "--full-draft-head",
                                         "--gdn-state-fp16",
+                                        "--gguf-hf-dir",
                                         "--gpu-clock-floor",
                                         "--greedy",
                                         "--gumbel-sampling",
@@ -939,6 +940,8 @@ int run_tests() {
                                         "--rope-yarn",
                                         "--rope-yarn-factor",
                                         "--seed",
+                                        "--sidecar",
+                                        "--sidecar-mode",
                                         "--spec",
                                         "--stage-layers",
                                         "--stop",
@@ -977,6 +980,34 @@ int run_tests() {
                           route.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
                           route.speculative.draft_tokens == 3,
                       "CLI did not parse the cuBLAS prefill and context-lookup controls");
+    // A `.gguf` is loadable only with the checkpoint that explains it, and its computed weights are
+    // computed at every load unless a copy is kept somewhere. A mode name nothing promises must not be
+    // taken silently: `readonly` and `refresh` differ exactly in whether a stale copy gets noticed.
+    const ninfer::cli::Options release =
+        parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--gguf-hf-dir", "/models/qwen",
+               "--sidecar", "/var/cache/ninfer", "--sidecar-mode", "refresh"});
+    failures += check(release.gguf_hf_dir == "/models/qwen" &&
+                          release.sidecar_dir == "/var/cache/ninfer" &&
+                          release.sidecar_mode == ninfer::SidecarMode::Refresh,
+                      "CLI did not parse the release checkpoint directory or the sidecar");
+    const ninfer::cli::Options defaults =
+        parse({"ninfer-cli", "model.ninfer", "--prompt", "hello"});
+    failures += check(defaults.gguf_hf_dir.empty() && defaults.sidecar_dir.empty() &&
+                          defaults.sidecar_mode == ninfer::SidecarMode::Auto,
+                      "a load that names no cache must not be asked to guess a mode");
+    for (const char* mode : {"off", "auto", "readonly", "refresh"}) {
+        const std::string message = std::string("--sidecar-mode ") + mode + " was refused";
+        failures += check(!rejects([&] {
+                              (void) parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                            "--sidecar-mode", mode});
+                          }),
+                          message.c_str());
+    }
+    failures += check(rejects([&] {
+                          (void) parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                        "--sidecar-mode", "always"});
+                      }),
+                      "an unknown --sidecar-mode was accepted");
     // A context lookup's rounds take a width of their own; --draft-tokens is a drafter's.
     const ninfer::cli::Options lookup_only =
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--lookup-ngram", "4",

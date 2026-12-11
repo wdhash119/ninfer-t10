@@ -627,6 +627,16 @@ struct KvmemOptions {
 struct EngineOptions {
     std::filesystem::path artifact_path;
     std::filesystem::path chat_template_path;
+    // The Hugging Face checkpoint directory that belongs to `artifact_path`. A GGUF release names
+    // tensors and states widths: the norm epsilon, the RoPE parameters, the layer pattern and the
+    // tied-or-untied answer are its checkpoint's `config.json`, and `--artifact`-style NInfer artifacts
+    // carry their own. Required when the artifact is a `.gguf`; ignored for the others.
+    std::filesystem::path gguf_hf_dir;
+    // Where a preprocessed copy of the weights a GGUF load computes may live; empty means no copy, so
+    // every load computes them (see EngineOptions::gguf_hf_dir and SidecarMode). Unused by a NInfer
+    // artifact, which stores the weights in the form the model reads them.
+    std::filesystem::path sidecar_dir;
+    SidecarMode sidecar_mode = SidecarMode::Auto;
     // Message the model receives when it hits its thinking budget, before the canonical
     // </think> close the frontend appends when the message lacks it. Empty preserves the
     // model's built-in end-of-thinking control suffix.

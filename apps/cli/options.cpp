@@ -196,6 +196,12 @@ std::string usage_text(const char* argv0) {
            "                                whose sources may be local paths, HTTP(S) URLs\n"
            "                                or base64 data URIs\n"
            "  --chat-template FILE          replace the artifact's chat template\n"
+           "  --gguf-hf-dir DIR             a .gguf artifact's checkpoint directory: its config.json\n"
+           "                                is the model's config, and its tokenizer is still needed\n"
+           "  --sidecar DIR                 keep the weights a .gguf load computes in DIR, and read\n"
+           "                                them from there on the next load instead of computing\n"
+           "  --sidecar-mode MODE           off, auto (the default: read, else compute and write),\n"
+           "                                readonly, or refresh (compute anyway and repair the copy)\n"
            "\n"
            "CONTEXT\n"
            "  --kvmem / --no-kvmem          sparse native history (default off)\n"
@@ -559,6 +565,23 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             options.prompt = value(arg);
         } else if (arg == "--chat-template") {
             options.chat_template_path = value(arg);
+        } else if (arg == "--gguf-hf-dir") {
+            options.gguf_hf_dir = value(arg);
+        } else if (arg == "--sidecar") {
+            options.sidecar_dir = value(arg);
+        } else if (arg == "--sidecar-mode") {
+            const std::string mode = value(arg);
+            if (mode == "off") {
+                options.sidecar_mode = ninfer::SidecarMode::Off;
+            } else if (mode == "auto") {
+                options.sidecar_mode = ninfer::SidecarMode::Auto;
+            } else if (mode == "readonly") {
+                options.sidecar_mode = ninfer::SidecarMode::ReadOnly;
+            } else if (mode == "refresh") {
+                options.sidecar_mode = ninfer::SidecarMode::Refresh;
+            } else {
+                throw std::invalid_argument("--sidecar-mode must be off, auto, readonly or refresh");
+            }
         } else if (arg == "--messages") {
             options.messages_path = value(arg);
         } else if (arg == "--max-new") {

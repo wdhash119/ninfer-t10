@@ -700,6 +700,29 @@ format、layout、shape、字节数。入口身份取自 artifact_id 的十六�
 GGUF 文件与 release 中任何既有文件都不被写入，也不在默认路径留下隐藏文件：缓存只写在调用方指定的
 directory 里，`off` 时连目录都不创建。
 
+### 11.7 GGUF 入口的资源
+
+release 带权重和宽度，不带 frontend 要读的东西：`tokenizer.json`、`tokenizer_config.json`、
+`chat_template.jinja`、`generation_config.json` 都在它旁边的 checkpoint 目录里。
+`Reader::adopt_resources({component, role, path})` 把这些**文件**变成入口的对象：每个文件一条
+FileRecord（`payload_bytes` 是文件长度，`payload_starts` 为 0——tokenizer 文件没有自己的 header），
+对象是 `ResourceObject`，id 为 `resource/<component>/<role>`，`encoding` 是 `raw_bytes_v1`，偏移是按
+256 对齐的逻辑窗口，xxh3 在这里读一遍文件算出——资源是一个 tokenizer 而不是 20 GiB 权重，而不带 xxh3
+的对象会被启动校验跳过。component 必须已存在：资源属于组件，而组件是 plan 陈述的。`.ninfer` 入口拒绝
+它，理由与拒绝 plan 相同——artifact 把资源和权重放在一起，在别处再放一份 tokenizer 就是一个问题有两个
+答案。
+
+为什么不是"loader 自己读几个字符串"：`FrontendResources` 的字段是 `string_view`，指向模型的 Host
+backing，frontend 在模型的整个生命周期里持有它们；而 loader 按 role 向 Binder 要资源，与 artifact 走
+同一条路。成为入口的文件之后，资源可以被映射、按偏移读、被 checksum 检查，并且活得比请求它的那次调用
+长。资源也不进 sidecar：它们不是算出来的权重，缓存一份 tokenizer 只是多一份要同步的副本。
+
+加载侧的入口是 `loading::adopt_gguf_plan`：读 checkpoint 的 `config.json`、`plan_dense_gguf`、
+`adopt_plan`，然后 `adopt_resources`。缺哪个文件就在一条错误里全列出——缺 tokenizer 的模型不是小一号的
+模型，而是读不懂自己 prompt 的模型，而缺一个往往就缺另一个。`SidecarMode` 拼写在公共头
+`include/ninfer/model_enums.h`，artifact 层以别名引用它：CLI 的开关与这一层的承诺是同一个决定，两个
+enum 就是两次可以各走各的方向的机会。
+
 ## 12. 具体例子
 
 ### 12.1 完整 Text-only 目录

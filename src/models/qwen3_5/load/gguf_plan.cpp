@@ -696,4 +696,75 @@ GgufDensePlan plan_dense_gguf(const artifact::Reader& reader, std::string_view h
     return plan.finish();
 }
 
+// The files a frontend reads, under the roles the loader asks them by. A release carries none of them:
+// its tokenizer, its chat template and its sampling defaults are the checkpoint's, and the checkpoint
+// directory is the only place a direct load can look for them.
+constexpr std::array<std::string_view, 4> kFrontendFiles = {
+    "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json"};
+
+artifact::SidecarOptions gguf_sidecar_options(const models::LoadOptions& options) {
+    return {.directory = options.sidecar_dir, .mode = options.sidecar_mode};
+}
+
+void adopt_gguf_plan(artifact::Reader& reader, const models::LoadOptions& options) {
+    if (!reader.gguf()) {
+        return;
+    }
+    if (options.gguf_hf_dir.empty()) {
+        throw ArtifactError("loading a GGUF release needs the checkpoint directory that belongs to it "
+                            "(--gguf-hf-dir): the release states widths and head counts, and the norm "
+                            "epsilon, the RoPE parameters, the layer pattern and the tied-or-untied "
+                            "answer are its config.json's");
+    }
+    const auto path = options.gguf_hf_dir / "config.json";
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        throw ArtifactError("a GGUF release's checkpoint config: could not read " + path.string());
+    }
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+
+    auto plan = plan_dense_gguf(reader, buffer.str());
+    if (!plan.deferred.empty()) {
+        // A weight that no binding and no computation covers is not a smaller model: it is a model that
+        // computes nonsense in one place and reports no error. Better to name the tensors here, where
+        // the answer is the converter.
+        std::string names;
+        for (const auto& entry : plan.deferred) {
+            if (!names.empty()) { names += ", "; }
+            names += entry;
+        }
+        throw ArtifactError("this release holds weights no binding or computation of ours covers: " +
+                            names);
+    }
+    reader.adopt_plan(artifact::LoadPlan{std::move(plan.directory), std::move(plan.derived)});
+
+    // The plan gives the release its parameters; these give it the files that turn a request into tokens.
+    // They enter as files of the entry rather than as strings the loader happens to hold, because the
+    // frontend keeps views into them for the life of the model, and because the loader asks for a
+    // resource by role and reads it through the Binder -- for a release as for an artifact.
+    std::vector<artifact::Reader::ResourceFile> resources;
+    std::string missing;
+    resources.reserve(kFrontendFiles.size());
+    for (const auto role : kFrontendFiles) {
+        auto path = options.gguf_hf_dir / std::filesystem::path(role);
+        if (!std::filesystem::is_regular_file(path)) {
+            if (!missing.empty()) { missing += ", "; }
+            missing += path.string();
+            continue;
+        }
+        resources.push_back({.component = "text", .role = std::string(role), .path = std::move(path)});
+    }
+    if (!missing.empty()) {
+        // A release without its tokenizer is not a smaller model: it is one that cannot read its own
+        // prompts, and it would say so only once the frontend was built. Every absent file is named at
+        // once, because a directory that lacks one of these usually lacks another.
+        throw ArtifactError("the checkpoint directory of this release lacks " + missing +
+                            ". A GGUF release carries weights and widths and nothing else a frontend "
+                            "needs: its tokenizer, chat template and generation config belong beside the "
+                            "config.json the release was named with");
+    }
+    reader.adopt_resources(resources);
+}
+
 } // namespace ninfer::models::qwen3_5::loading
