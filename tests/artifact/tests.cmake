@@ -11,6 +11,13 @@ ninfer_add_test(ninfer_artifact_gguf_catalog_test
 ninfer_add_test(ninfer_artifact_gguf_reader_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_reader.cpp"
   LIBRARIES ninfer_artifact)
+# A computed or cached weight has no range in a file of the release, so the materializer routes it the way
+# it routes a compressed one. These checks place such a weight on a device, in pinned memory and in host
+# bytes, and compare the bytes: that is the only way to tell "right length, wrong weight" apart from a
+# load that went fine.
+ninfer_add_test(ninfer_artifact_gguf_materialization_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_materialization.cpp"
+  LIBRARIES ninfer_artifact)
 ninfer_add_test(ninfer_artifact_ptq1_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ptq1.cpp"
   LIBRARIES ninfer_artifact)
@@ -21,6 +28,7 @@ ninfer_add_test(ninfer_artifact_permute_row_split_test
 
 set_tests_properties(
   ninfer_artifact_permute_row_split_test
+  ninfer_artifact_gguf_materialization_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
 # Standalone: writer_interop.py runs it as an executable path, and the symbol wrapping below must not
