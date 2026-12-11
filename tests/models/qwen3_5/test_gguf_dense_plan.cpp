@@ -994,11 +994,18 @@ void partial_weights_are_named_not_bound() {
     {
         Loaded loaded("condensed.gguf");
         const auto plan = plan_dense_gguf(loaded.reader, dense_config({.vocabulary = 128}));
-        require(named(plan.deferred, "token_embd.weight", "padding"),
-                "a release that condensed the vocabulary stores fewer rows than the model indexes, "
-                "and the rows between are not bytes of the file");
-        require(!loaded.reader.directory().bindings.contains("text/token_embedding"),
-                "so neither the table nor a tied head is bound");
+        require(plan.deferred.empty(),
+                "a release that condensed the vocabulary is padded to the rows the model indexes: the "
+                "rows between are zeros the file never holds, which is a row count the entry can supply "
+                "rather than a different model");
+        require(plan.directory.bindings.contains("text/token_embedding"),
+                "so the table is bound after all, as a padded copy of the release's own rows");
+        require(std::ranges::any_of(plan.derived, [](const artifact::DerivedObject& object) {
+                    return object.transform == artifact::DerivedTransform::PadRows &&
+                           object.object.shape == artifact::Shape{128, kHidden};
+                }),
+                "and the padding is stated as the rows the model indexes, at the row width the release's "
+                "rows have");
     }
 }
 
@@ -1342,13 +1349,25 @@ void a_cached_weight_is_the_same_weight() {
     const auto other_model =
         write_release(scratch, "f32_alpha.gguf", {}, {{"blk.0.ssm_alpha.weight", kF32, 4}});
     const auto other = load_with_cache(other_model, cache, SidecarMode::Auto);
-    require(other.weights == cold.weights, "a second release whose norms hold identical values, by "
-                                          "value -- which is exactly why identity, not content, is what "
-                                          "a cache key has to carry");
+    // This release differs from the first by one control's width, so it computes one weight the first one
+    // read as it stood. The norms they share must still be byte-identical across the two, which is the
+    // whole point of the key: those norms hold the same *values*, and a key built from content rather than
+    // identity would hand one release the other's cached copy and look entirely plausible.
+    require(other.weights.size() == cold.weights.size() + 1,
+            "a release that stores a control in F32 computes one weight more than the first: the cast, "
+            "which the first release read as it stood");
+    require(std::ranges::all_of(cold.weights, [&](const auto& weight) {
+                const auto found = other.weights.find(weight.first);
+                return found != other.weights.end() && found->second == weight.second;
+            }),
+            "a second release whose norms hold identical values, by "
+            "value -- which is exactly why identity, not content, is what "
+            "a cache key has to carry");
     require(other.stats.hits == 0 && other.stats.writes == other.weights.size(),
             "still misses, because these bytes belong to a different entry, and fills in its own");
-    require(count_files(cache) == 2 * cold.weights.size(),
-            "the two releases keep separate entries in one directory");
+    require(count_files(cache) == cold.weights.size() + other.weights.size(),
+            "the two releases keep separate entries in one directory, one file per computed weight and "
+            "as many files as each of them computes");
 
     // A cache that cannot be written is the cache's problem. A path occupied by a file rather than a
     // directory says so in the only way a cold start can: by loading anyway, with the counts showing
@@ -1713,6 +1732,44 @@ void a_moe_expert_is_one_range_of_its_shard() {
     }
 }
 
+// A control the exporter left in F32 words is the same scale in another width, which is the one
+// difference a host computation undoes exactly. It used to be refused by name.
+void a_control_in_another_width_arrives_as_the_words_the_engine_reads() {
+    Scratch scratch;
+    const auto release = write_release(scratch, "another-width.gguf", {},
+                                       {Retype{"blk.0.ssm_alpha.weight", kF32, 4}});
+    Reader reader(release);
+    const auto plan = plan_dense_gguf(reader, dense_config(Checkpoint{}));
+    require(plan.deferred.empty(),
+            "a control stored in another width of words is computed rather than refused -- only a "
+            "quantised control has no words to cast");
+    reader.adopt_plan(LoadPlan{plan.directory, plan.derived});
+
+    const auto& directory = reader.directory();
+    const auto bound      = directory.bindings.find("text/layers/0/gdn/a_projection");
+    require(bound != directory.bindings.end(), "the control is bound under the name the loader reads");
+    require(bound->second.parts.size() == 1, "and it is one whole object to the Binder");
+    const auto handle = bound->second.parts.front().object;
+    require(reader.derived(handle), "which is the entry's own computation, not a byte of the release");
+
+    // Every F32 word of the release, rounded the way torch rounds to BF16 -- restated here rather than
+    // reused from the artifact layer, because a computed weight with the right shape and someone else's
+    // values passes every shape check there is.
+    const auto source   = reader.read_object(reader.find("blk.0.ssm_alpha.weight"));
+    const auto produced = reader.read_object(handle);
+    require(produced.size() == source.size() / 2, "a BF16 control is half the bytes of an F32 one");
+    for (std::size_t element = 0; element * 2 < produced.size(); ++element) {
+        float stored = 0.0f;
+        std::memcpy(&stored, source.data() + std::ptrdiff_t(element * 4), sizeof(stored));
+        require(bf16_at(produced, element) == as_bf16(stored),
+                "the cast preserves the value and changes only its width");
+    }
+    // The release keeps the width it came with: nothing here touched a byte of it.
+    const auto kept = reader.read_object(reader.find("blk.0.ssm_alpha.weight"));
+    require(kept == source, "and the release still holds its F32 words");
+}
+
+
 } // namespace
 
 
@@ -1724,6 +1781,7 @@ int main() {
         a_moe_release_binds_each_expert_to_its_rows();
         a_moe_release_loads_as_a_model();
         a_moe_expert_is_one_range_of_its_shard();
+        a_control_in_another_width_arrives_as_the_words_the_engine_reads();
         the_loader_opens_a_release();
         a_release_with_its_files_becomes_a_model();
         the_release_states_the_layer_pattern();

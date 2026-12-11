@@ -36,6 +36,37 @@ void put_f32(std::span<std::byte> bytes, std::size_t index, float value) {
     std::memcpy(bytes.data() + index * 4, &value, sizeof(value));
 }
 
+// The words of an F16 object, decoded exactly: a control stored in half precision is what `CastWidth`
+// undoes, and its small values are where a half-precision table stops being normal, so a decode that
+// handled only normals would quietly zero them. Subnormals are renormalised by shifting the mantissa to
+// the implicit-bit position and lowering the exponent with it; the smallest subnormal comes out at 2^-24.
+float f16_at(std::span<const std::byte> bytes, std::size_t index) {
+    std::uint16_t bits = 0;
+    std::memcpy(&bits, bytes.data() + index * 2, sizeof(bits));
+    const std::uint32_t sign = std::uint32_t(bits & 0x8000u) << 16u;
+    auto exponent              = std::uint32_t((bits >> 10) & 0x1fu);
+    auto mantissa              = std::uint32_t(bits & 0x03ffu);
+    std::uint32_t widened      = sign;
+    if (exponent == 0u) {
+        if (mantissa != 0u) {
+            exponent = 113u; // 127 - 15 + 1, the biased exponent of the smallest half normal
+            while ((mantissa & 0x0400u) == 0u) {
+                mantissa <<= 1;
+                exponent -= 1u;
+            }
+            mantissa &= 0x03ffu;
+            widened    = sign | (exponent << 23u) | (mantissa << 13u);
+        }
+    } else if (exponent == 31u) {
+        widened = sign | 0x7f800000u | (mantissa << 13u); // infinity, or a NaN with its payload
+    } else {
+        widened = sign | ((exponent + 112u) << 23u) | (mantissa << 13u);
+    }
+    float value = 0.0f;
+    std::memcpy(&value, &widened, sizeof(value));
+    return value;
+}
+
 void put_bf16(std::span<std::byte> bytes, std::size_t index, float value) {
     const auto bits = bf16_bits(value);
     bytes[index * 2]     = std::byte(bits & 0xffu);
@@ -73,6 +104,7 @@ void put_i32(std::span<std::byte> bytes, std::size_t index, std::int32_t value) 
 [[nodiscard]] std::string_view words_name(QType format) noexcept {
     switch (format) {
     case QType::FP32:  return "F32";
+    case QType::FP16:  return "F16";
     case QType::BF16:  return "BF16";
     case QType::INT32: return "INT32";
     default:           return "word";
@@ -98,6 +130,8 @@ std::string_view derived_transform_name(DerivedTransform transform) noexcept {
     case DerivedTransform::LogNegate:    return "log_negate";
     case DerivedTransform::UntileTaps:   return "untile_taps";
     case DerivedTransform::TiledColumns: return "tiled_columns";
+    case DerivedTransform::CastWidth:    return "cast_width";
+    case DerivedTransform::PadRows:      return "pad_rows";
     }
     return "unknown";
 }
@@ -122,6 +156,49 @@ Bytes derive_bytes(const TensorObject& object, const TensorObject& source,
                    std::span<const std::byte> source_bytes, DerivedTransform transform,
                    const DerivedChannels& widths) {
     const auto name = derived_transform_name(transform);
+
+    // `PadRows` appends rows the release does not hold. What it copies is already in the form the model
+    // reads -- a condensed vocabulary table is a table, quantised however its exporter chose -- so the
+    // produced object keeps the source's format and layout and only the row count differs. That is why
+    // this branch sits above the produced-format decision every other transform shares, and why the byte
+    // arithmetic here is in rows rather than in words: for a block format, words are not a thing.
+    if (transform == DerivedTransform::PadRows) {
+        const auto from = describe_tensor(source, false, 1);
+        const auto to   = describe_tensor(object, false, 1);
+        if (object.format != source.format || object.layout != source.layout) {
+            refuse(std::string(object.id) + ": padding a table's rows does not change what its rows are, "
+                   "and this object declares " + object.format + " in " + object.layout + " while " +
+                   std::string(source.id) + " is stored as " + source.format + " in " + source.layout);
+        }
+        if (from.shape.size() != 2 || to.shape.size() != 2 || to.shape[1] != from.shape[1]) {
+            refuse(std::string(object.id) + ": pad_rows appends rows to a matrix, and these two objects "
+                   "are not the same width");
+        }
+        if (to.shape[0] <= from.shape[0]) {
+            refuse(std::string(object.id) + ": pad_rows appends rows, and " + std::string(source.id) +
+                   " already holds " + std::to_string(from.shape[0]) + ", where this object declares " +
+                   std::to_string(to.shape[0]));
+        }
+        if (from.bytes % from.shape[0]) {
+            refuse(std::string(source.id) + ": its " + std::to_string(from.bytes) +
+                   " bytes are not a whole number of its " + std::to_string(from.shape[0]) + " rows");
+        }
+        const auto row_bytes = from.bytes / from.shape[0];
+        const auto want      = from.bytes + (to.shape[0] - from.shape[0]) * row_bytes;
+        if (to.bytes != want) {
+            refuse(std::string(object.id) + ": " + std::to_string(from.shape[0]) + " rows of " +
+                   std::string(source.id) + " plus " +
+                   std::to_string(to.shape[0] - from.shape[0]) + " padding rows of " +
+                   std::to_string(row_bytes) + " bytes each make " + std::to_string(want) +
+                   " bytes, and this object declares " + std::to_string(to.bytes));
+        }
+        // Zero bytes are enough for either form: an all-zero block of every ggml format this layer stores
+        // decodes to zero, and so does a zero word.
+        Bytes out(static_cast<std::size_t>(to.bytes));
+        std::memcpy(out.data(), source_bytes.data(), from.bytes);
+        return out;
+    }
+
     const auto produced_format =
         transform == DerivedTransform::LogNegate    ? QType::FP32
         : transform == DerivedTransform::TiledColumns ? QType::INT32
@@ -131,11 +208,26 @@ Bytes derive_bytes(const TensorObject& object, const TensorObject& source,
     // and its storage form does not have to be words: the matrix whose columns are gathered may be
     // quantised in any of the ggml block formats.
     const bool reads_values = derived_reads_source(transform);
-    const WeightGeometry from = reads_values ? require_f32(source, name)
-                                             : describe_tensor(source, false, 1);
+    // The element-wise transforms read F32 words. `CastWidth` is the exception by construction: the width
+    // a release chose for a control is what it undoes, so F16 is as valid a source as F32.
+    const WeightGeometry from =
+        !reads_values ? describe_tensor(source, false, 1)
+        : transform == DerivedTransform::CastWidth ? describe_tensor(source, false, 1)
+                                                   : require_f32(source, name);
     if (reads_values && source_bytes.size() != from.bytes) {
         refuse(std::string(source.id) + ": " + std::to_string(source_bytes.size()) +
                " bytes were read, and the object declares " + std::to_string(from.bytes));
+    }
+    if (transform == DerivedTransform::CastWidth) {
+        if (from.format != QType::FP32 && from.format != QType::FP16) {
+            refuse(std::string(source.id) + ": cast_width reads F32 or F16 words in a straight layout, "
+                   "and this object is stored as " + source.format + " in " + source.layout);
+        }
+        if (source_bytes.size() != from.elements * (from.format == QType::FP32 ? 4 : 2)) {
+            refuse(std::string(source.id) + ": " + std::to_string(from.elements) +
+                   " words of the width it stores do not fit its " + std::to_string(from.bytes) +
+                   " declared bytes");
+        }
     }
 
     // `TiledColumns` states where a stored matrix's columns belong in the activation it multiplies. The
@@ -236,7 +328,16 @@ Bytes derive_bytes(const TensorObject& object, const TensorObject& source,
     }
     Bytes out(static_cast<std::size_t>(target.bytes));
     for (std::size_t index = 0; index < target.elements; ++index) {
-        const auto value = f32_at(source_bytes, index);
+        const auto value = transform == DerivedTransform::CastWidth && from.format == QType::FP16
+                               ? f16_at(source_bytes, index)
+                               : f32_at(source_bytes, index);
+        if (transform == DerivedTransform::CastWidth) {
+            // The same rule torch's `to(torch.bfloat16)` uses, applied to a value that was exact in the
+            // release's own width. A control is a scale, not a quantised weight, so nothing here needs the
+            // source's block scales to be read first.
+            put_bf16(out, index, value);
+            continue;
+        }
         if (transform == DerivedTransform::NormCentre) {
             // llama.cpp stores a zero-centred gamma as `1 + w`, exact in F32 for every BF16 `w`, so
             // subtracting one recovers the value the model reads and the cast is exact.

@@ -324,7 +324,9 @@ public:
     // because the caller attaches it to the Use it just stated.
     [[nodiscard]] ObjectHandle computed_object(std::string_view tensor, const artifact::Shape& shape,
                                                std::string_view format, DerivedTransform transform,
-                                               const DerivedChannels& channels = {}) {
+                                               const DerivedChannels& channels = {},
+                                               std::string_view layout = "contiguous_le_v1",
+                                               std::uint64_t bytes = 0) {
         const auto source   = object(tensor);
         const auto elements = weight_element_count(shape);
         // A plan numbers its computed objects in listing order, which is the order the entry will
@@ -336,17 +338,53 @@ public:
         produced.id    = std::string(tensor) + "#" + std::string(derived_transform_name(transform));
         produced.shape = shape;
         produced.format.assign(format);
-        produced.layout.assign("contiguous_le_v1");
+        produced.layout.assign(layout);
         // No file holds it, so it has no offset into one: zero is where a computed object begins, and
         // it satisfies the entry's object alignment the way an empty prefix does.
         produced.bytes =
-            artifact::checked_mul(elements, word_bytes(format), "computed object bytes");
+            bytes != 0 ? bytes
+                       : artifact::checked_mul(elements, word_bytes(format), "computed object bytes");
         derived_.push_back(DerivedObject{.object    = std::move(produced),
                                         .handle    = handle,
                                         .source    = source,
                                         .transform = transform,
                                         .channels  = channels});
         return handle;
+    }
+
+    // A table the release holds fewer rows of than the model indexes. The rows between are zeros the file
+    // does not hold, so no selection of stored elements can state them: the entry computes a padded copy.
+    // It keeps the source's format and layout, which means every row the release does hold stays one
+    // positional read of the shard and only the padding is computed. The row width comes from the source's
+    // own declared byte count -- exact, because the entry opened it as an object, whose rows are whole
+    // blocks or whole words by construction. Word arithmetic would be the wrong tool here: for a block
+    // format there is no such thing as a word.
+    void computed_table(std::string parameter, std::string_view tensor, std::uint64_t rows) {
+        const auto source  = object(tensor);
+        const auto& stored = entry_.tensor(source);
+        if (stored.shape.size() != 2) {
+            refuse("dense GGUF plan: " + std::string(tensor) +
+                   " is not a matrix, so it has no rows to pad");
+        }
+        if (stored.bytes % stored.shape[0] || stored.shape[0] >= rows) {
+            refuse("dense GGUF plan: " + std::string(tensor) + " stores " +
+                   std::to_string(stored.shape[0]) + " rows in " + std::to_string(stored.bytes) +
+                   " bytes, which does not leave whole padding rows to append for a model that indexes " +
+                   std::to_string(rows));
+        }
+        const auto row_bytes = stored.bytes / stored.shape[0];
+        const auto columns   = stored.shape[1];
+        const auto handle    = computed_object(tensor, artifact::Shape{rows, columns}, stored.format,
+                                              DerivedTransform::PadRows, {}, stored.layout,
+                                              artifact::checked_mul(rows, row_bytes, "padded table bytes"));
+        if (plan_.bindings.contains(parameter)) {
+            refuse("dense GGUF plan: " + parameter + " is bound twice");
+        }
+        const auto elements = weight_element_count(artifact::Shape{rows, columns});
+        plan_.bindings.emplace(std::move(parameter),
+                               Binding{.whole_object = true,
+                                       .parts        = {Part{handle, 0, elements}},
+                                       .elements     = elements});
     }
 
     // The gather a Use reads its activation through. `prepare.cpp` recognizes the role by name and
@@ -613,9 +651,18 @@ void plan_gdn(Plan& plan, const Geometry& geometry, const std::string& gguf, con
         if (plan.type_of(tensor) == GgmlType::BF16) {
             plan.whole(p + "gdn/" + role, tensor);
             plan.read_by(p + "gdn/" + role, p + "mixer_input", tensor);
+        } else if (plan.type_of(tensor) == GgmlType::F32 || plan.type_of(tensor) == GgmlType::F16) {
+            // The same control in another width of words. The numbers are unchanged and the conversion uses
+            // the same rounding torch applies, so the entry recomputes the BF16 words the Engine reads and
+            // the release keeps the bytes it has.
+            plan.computed(p + "gdn/" + role, tensor,
+                          artifact::Shape{geometry.gdn_value_heads, geometry.hidden}, "bf16",
+                          DerivedTransform::CastWidth);
+            plan.read_by(p + "gdn/" + role, p + "mixer_input", tensor);
         } else {
             plan.deferred(tensor, std::string(artifact::ggml_type_name(plan.type_of(tensor))) +
-                                      " rows where the Engine reads BF16 words");
+                                      " rows where the Engine reads BF16 words -- a quantised control has "
+                                      "no words to cast");
         }
     }
 
@@ -768,18 +815,24 @@ GgufDensePlan plan_dense_gguf(const artifact::Reader& reader, std::string_view h
     // The table and the head. A condensed vocabulary stores fewer rows than the model indexes, and the
     // rows between are zero rather than bytes of the release, so the parameter is not the object.
     const bool table = plan.holds("token_embd.weight");
-    const bool table_bound =
-        table && plan.rows_of("token_embd.weight") == geometry.vocabulary;
+    const auto table_rows  = table ? plan.rows_of("token_embd.weight") : 0;
+    const bool table_bound = table && table_rows == geometry.vocabulary;
+    // A head tied to the table reads it whether it arrived as itself or with its padding computed: what the
+    // alias needs is a table that covers the model's index space, and a condensed one does once the entry
+    // appends the rows the release never stored.
+    const bool table_covers = table && table_rows < geometry.vocabulary;
     if (table) {
         if (table_bound) {
             plan.expect("token_embd.weight", geometry.vocabulary, geometry.hidden);
             plan.whole("text/token_embedding", "token_embd.weight");
+        } else if (table_covers) {
+            plan.computed_table("text/token_embedding", "token_embd.weight", geometry.vocabulary);
         } else {
             plan.deferred("token_embd.weight",
-                          "the release stores " + std::to_string(plan.rows_of("token_embd.weight")) +
+                          "the release stores " + std::to_string(table_rows) +
                               " token rows and the model indexes " +
-                              std::to_string(geometry.vocabulary) + ": the rows between are padding, "
-                              "not bytes of the file");
+                              std::to_string(geometry.vocabulary) + ": a release with more rows than the "
+                              "model indexes is a different index space, not a table missing padding");
         }
     } else {
         plan.deferred("token_embd.weight", "absent from the release");
@@ -790,12 +843,15 @@ GgufDensePlan plan_dense_gguf(const artifact::Reader& reader, std::string_view h
             plan.deferred("output.weight",
                           "the config ties the head to the table, and the release stores both");
         }
-        if (table_bound) {
+        if (table_bound || table_covers) {
             plan.alias("text/output_head", "text/token_embedding");
             plan.read_by("text/output_head", "text/final_hidden", "token_embd.weight");
         }
     } else if (!plan.holds("output.weight")) {
         plan.deferred("output.weight", "absent from the release, and the config unties the head");
+    } else if (plan.rows_of("output.weight") < geometry.vocabulary) {
+        plan.computed_table("text/output_head", "output.weight", geometry.vocabulary);
+        plan.read_by("text/output_head", "text/final_hidden", "output.weight");
     } else if (plan.rows_of("output.weight") != geometry.vocabulary) {
         plan.deferred("output.weight",
                       "the release stores " + std::to_string(plan.rows_of("output.weight")) +

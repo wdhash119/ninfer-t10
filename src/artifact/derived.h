@@ -15,7 +15,7 @@ namespace ninfer::artifact {
 // about the release changes: the source object stays a positional read of the file, and the derived
 // object is the same values the converter would have stored.
 //
-// Four transformations cover what a dense Qwen3.5 release needs, and they are spelled as operations
+// Six transformations cover what a Qwen3.5 release needs, and they are spelled as operations
 // on values rather than as model names, so the artifact layer can compute them and a sidecar can later
 // recognize the bytes it cached: it stores what one of these produces from a named source object, and a
 // cache hit is only valid while both still agree.
@@ -29,6 +29,16 @@ enum class DerivedTransform : std::uint32_t {
     // input's `input_columns` auxiliary holds. Its source states whose columns these are; the numbers
     // themselves follow from the widths, so this transform reads the source's shape and not its bytes.
     TiledColumns,
+    // F32 or F16 words -> BF16 words, same shape. A release is free to store a control in the width its
+    // exporter chose, while the Engine reads that control as BF16 words; the numbers are the same and
+    // only their storage differs, which is the one difference a host computation can undo exactly.
+    CastWidth,
+    // The source's rows, followed by whole rows the release does not hold at all. A condensed vocabulary
+    // stores the tokens that exist; the rows between its last row and the model's index space are zeros,
+    // and no selection of stored elements can say them. The produced object keeps the source's format and
+    // layout -- it is the one transform whose produced format the transform itself does not name -- so
+    // every row the release does hold stays one positional read of the file.
+    PadRows,
 };
 
 [[nodiscard]] std::string_view derived_transform_name(DerivedTransform transform) noexcept;
@@ -68,6 +78,11 @@ using Bytes = std::vector<std::byte>;
 // source's *shape*, so reading a multi-megabyte projection to throw its values away would be a strange
 // way to produce four bytes per column -- and an entry that opens a release lazily would pay for it.
 [[nodiscard]] bool derived_reads_source(DerivedTransform transform) noexcept;
+
+// The formats a transform accepts as its source, when the transform is not the F32-words case the other
+// four read. `CastWidth` is the reason this question exists: the width a release chose for a control is
+// exactly what the transform undoes, so F16 is as valid a source as F32, and a check hardcoded to F32
+// would refuse the case the transform was written for.
 
 // The bytes `object` describes, computed from the source object's bytes. `source` is passed for its
 // shape and format, not read again: `source_bytes` is what was read from it. Refuses when the source
