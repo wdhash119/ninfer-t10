@@ -356,7 +356,9 @@ Recent T10 reports live in `docs/performance/`:
 - `tesla-t10-qwen4-tp2pp2-2026-12-06.md`: Qwen4-35B-A3B 2TP+2PP mesh evaluation
 - `tesla-t10-qwen4-concurrency-2026-12-05.md` / `tesla-t10-qwen4-2026-12-04.md`: initial Qwen4-35B-A3B bring-up & concurrency curves
 - `tesla-t10-upstream-merge-2026-12-11.md`: 2026-12-11 upstream merge (69 commits), the 144-key T10
-  profile, and the launcher rewrite that moved the live tier to `balanced`
+  profile, the launcher rewrite that moved the live tier to `balanced`, that tier's first gate rows
+  (88.7 / 141.0 / 237.6 tok/s at 1 / 2 / 4 clients, and a 409 ms C4 first token) and the idle-card
+  sweep (456/486)
 - `tesla-t10-upstream-merge-2026-12-07.md`: 2026-12-07 upstream merge and T10 profile recalibration
   (125 routed keys, catalog `b6194792580e7d69`)
 - `tesla-t10-2026-11-14.md`: the first pass at SM75 TP prefill optimization

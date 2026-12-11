@@ -238,31 +238,22 @@ report's `mesh-long` ran `rk4v4` at 768K. Do not read this row against that tabl
 
 ## Tests
 
-Not run in this window, beyond what the merge required:
+Only the Responses guard ran in the merge window itself:
 
 * `ninfer_openai_responses_test` and `ninfer_openai_responses_store_test`, rebuilt against the fixed
   tree: **2/2 pass** in 0.18 s. These are the guard for the reasoning-summary resolution above, and
   they are CPU-only, so they cost nothing next to a loaded line.
 * `cmake --build build --target ninfer_tests -j12` now succeeds (the operator's own build of that
   target had stopped at the GGUF MMQ objects it deleted and rebuilt).
-* **The full `ctest` sweep is outstanding.** The 2026-12-07 baseline was 382/409 with production
-  live, and its 27 failures were classified into contention, `sm_75` refusals, one missing `jinja2`
-  and one unbuilt target ([then](tesla-t10-upstream-merge-2026-12-07.md#tests)). This batch touches
-  the same `gguf_moe_columns` kernels the eight device-memory cases exercise, so a re-run is the
-  cheap way to see whether the merge moved anything; it wants the cards idle, and it did not get
-  them.
+
+The full sweep came later, in the idle window below: see [Tests, on idle cards](#tests-on-idle-cards).
 
 ## Not measured
 
-* **The mesh gate rows are still outstanding, and stale.** The gate the
-  [mesh report](tesla-t10-qwen4-tp2pp2-2026-12-06.md) carries — steady 85.7 / 141.4 / 197.3 tok/s at
-  1 / 2 / 4 clients — was last taken on a 512K / `20,20` / chunk-4096 line, and the launcher has
-  since been rewritten twice. It needs 20-30 idle minutes and an auth-less instance on `:8094`
-  (`tools/bench/serve_load.py` cannot drive the keyed production port). Until then this line has no
-  throughput baseline at all, only startup and capacity lines.
 * **No control start.** The control binary exists (`build/ninfer-serve.premerge`) but starting it
   would have needed the cards, another profile swap, and a second window; the table above therefore
-  claims only what a single start can support.
+  claims only what a single start can support. The idle window went to the gate and the test sweep
+  instead, so the pre-merge build has still never been started in this window.
 * Prefill and decode rates, lane behaviour, the Vision grid fixes, the Responses path beyond its unit
   tests, answer quality beyond the fixed prompt, every family but Qwen4-35B-A3B, and every
   architecture but `75`.
@@ -278,9 +269,11 @@ Not run in this window, beyond what the merge required:
   `profiles/bench/t10-upstream-merge-20261211/device-profiles.pre-merge-132-keys-233549f6dff80811.json`
   over `~/.cache/ninfer/device-profiles.json`: an entry is keyed to the route-catalog digest of the
   build that measured it, so the old binary would refuse `be91e7e60c67d763` and time routes inside
-  every start (~4 min). The pair was never run together in this window — the control's 132-key entry
-  was measured against the *pre-merge* tree, which is what the rollback binary is, so the pairing is
-  right; it is simply unverified.
+  every start (~4 min). The pairing is digest-correct but not proven equal to what the line ran on:
+  the saved file records `calibration.ninfer_build = 2026-12-07.2-98-gf45c82cfd-dirty`, and
+  `gf45c82cfd` is **not in master's history** — it is a KVMem-port worktree build — and its
+  `q8_ksplit` values sit ~4% off the idle re-measurement later made at `-107-ga90590722`. The
+  rollback would land on timings close to, but not identical to, the control line's.
 * **Check the digest before spending a calibration**, the same one-start probe as ever
   (`build/apps/ninfer-serve /path/does-not-exist.ninfer --devices 0`, read the first lines for
   `device profile …` against `was calibrated against route catalog …; it is ignored`). It is the only
@@ -293,3 +286,97 @@ Not run in this window, beyond what the merge required:
   let the engine write the entry in-process while production loads the cards — it stores the timings
   it measured between other people's kernels (that is how the 2026-12-08 entry got contaminated, see
   [the opt report](tesla-t10-qwen4-opt-2026-12-08.md)).
+
+## The line's first throughput gate: 88.7 / 141.0 / 237.6 tok/s
+
+The merged line served two days without its own `serve_load` numbers, so it finally got them in an
+idle window, against itself: production stopped, its own argv replayed on `:8094` with `--api-key`
+dropped (the harness sends no `Authorization` header and cannot drive `:8123` —
+the note `.memory/serve-load-cannot-drive-the-keyed-production-port.md`; and two TP4
+instances of this artifact do not fit at once), then production restored. One script end to end:
+`profiles/bench/t10-upstream-merge-20261211/gate_then_tests.sh`; rows in
+`profiles/bench/t10-upstream-merge-20261211/chat.jsonl`, twin startup in
+`…/gate-balanced-20261211/twin-startup.log` (same build, 144 keys, `total 29.8s`, `free 1.85 GiB`).
+
+Warm with the `document` profile, 1,491 prompt tokens, no cache: TTFT p50 793.8 ms, aggregate
+42.4 tok/s → **~1,879 tok/s prefill on one row**. Then `chat`, 256 tokens per client:
+
+| clients | steady t/s | round t(N), ms | TTFT p50, ms | ITL p50, ms | aggregate t/s |
+|---|---|---|---|---|---|
+| 1 | 88.7 | 11.3 | 106.5 | 11.2 | 85.8 |
+| 2 | 141.0 | 14.2 | 103.8 | 14.2 | 133.0 |
+| 4 | 237.6 | 16.8 | **409.1** | 16.8 | 209.6 |
+
+Against the gate this line replaced — 85.7 / 141.4 / 197.3 t/s at TTFT 95.3 / 111.4 / 111.5 ms and
+ITL 11.3 / 13.8 / 19.2 ms, taken on the *previous* line (`512K / 20,20 / chunk 4096 / rk4v4`,
+`5894379`, the note `.memory/t10-qwen4-launch-performance-gate.md`):
+
+* **C4 decode is 20% faster** (237.6 against 197.3 aggregate) and the per-row round time at C4 is
+  16.8 ms against 19.2 ms. That is what the `21,19` rebalance and the opt branch's 2-wave pipelined
+  decode (245.95 t/s on `21,19` against 201.64 on `22,18`,
+  [the opt report](tesla-t10-qwen4-opt-2026-12-08.md)) were for; rk8v4, whose KV reads are 1.33x
+  wider than rk4v4, is the price paid for the context.
+* **C4 first token is 3.7x slower** (409.1 against 111.5 ms). With four rows arriving together and
+  chunks of 2,048 instead of 4,096, each row queues behind more prefill rounds. If anyone reports the
+  line feeling slow to *start* an answer under load, look here first.
+* C1 and C2 decode are unchanged within noise (88.7 against 85.7, 141.0 against 141.4): at two rows
+  the pipeline is not the limit.
+
+Not a clean A/B — stage split, KV format, chunk, topology and build all moved together — but it is the
+line's own baseline, and from here deltas become attributable one variable at a time.
+
+## Tests, on idle cards
+
+`profiles/bench/t10-upstream-merge-20261211/ctest-idle.log`, run in that same window right after the
+gate: **456 of 486 pass (94%)**. The suite grew from 409 on 2026-12-07 because the KVMem port and this
+batch added programs. The 30 failures fall into five groups with different stories:
+
+| group | count | what it is |
+|---|---|---|
+| harness programs that cannot run as registered | 15 | thirteen print their usage line and exit (`p4_*`, `memory_*`, `prompt_page_lse`, `migration_concurrency`, `active_kv_ssd`) — ctest starts them without the artifact argument they expect; `kvmem_checkpoint_pool_test` and `nvfp4_native_scale_test` report `unknown program '…'; --list shows them`: registered, not compiled into `ninfer_tests` |
+| environment / arch | 4 | `chat_templates_test`: `No module named 'jinja2'`; `ssd_failure`: Windows-only fault injection (Linux coverage lives in `spill_io_test`); `tma_shared_card_test`: FP8 A8 needs sm_100a/sm_120a; `hy4_flash_cached_experts_real_test`: `Not Run` |
+| fork-side KVMem / layerwise option validation | 5 | `kv_capacity_test` ("mixed accepted an invalid concurrency"), `serve_options_test` ("layerwise startup K must be a block multiple of at least two blocks"), `qwen3_5_layerwise_program_query_test` ("loaded components do not match the requested execution options"), `layerwise_multiowner_test` ("active request feedback entitlement exceeds the shared metadata limit"), `p1_options` ("unsupported KVMem combination accepted: case=1 storage=0"). The merge touched **no** KVMem or layerwise file (zero hits in the 258-file diff): pre-existing on the KVMem line, consistent with `.memory/kvmem-layerwise-cannot-run-on-the-tp4-production-route.md` |
+| pre-existing on the deployed control | 3 | `hadamard_transform_test` (`embedding_rotated: table must be a supported ternary`), `sliding_window_attention_test` (`invalid envelope or token interval`), `artifact_writer_interop_test` (`C++ reading differs from known Python writer input bytes`): none of these files moved after the KVMem replay and the v4 interop landed on 2026-12-07/08, so none of them moved with this merge |
+| needs attention | 3 | below |
+
+1. **`moe_route_test` — tolerance, not routing.** `T=300 bf16 E=512 update R=16 gated weights:
+   max_abs=7.33e-06 max_rel=2.72e-05` on a value of 0.502, about one bf16 ulp. Upstream's `61ecf28f4`
+   added the `moe_route/bf16/{2048,2560}` catalog keys **and** these forced-`two_columns` cases in the
+   same commit. Re-run with `NINFER_DEVICE_PROFILES=/nonexistent-profile.json` the numbers are
+   byte-identical, so the measured entry is not implicated: it is the kernel and its tolerance on
+   Turing. Nothing visible at 2.7e-5 relative — the fixed prompt answers identically — but the
+   tolerance deserves a `sm_75` re-audit.
+2. **`device_profile_test` — the fork's own tripwire, firing as designed.** `FAIL: catalog migration
+   changes only the new MXFP8 namespace`, `FAIL: the unsupported Turing catalog remains unchanged`,
+   `FAIL: catalog compatibility must be re-audited after any further key/candidate change`. The batch
+   added keys, so the audit lists must be extended by hand; the test exists precisely so that a human
+   looks at what new keys mean for a pre-Turing card. Small follow-up.
+3. **`gdn_replay_fold_test` — unresolved, and the one to watch.** Fails on idle cards with `fold
+   modified recurrent source` and `fold recurrent state differs from Nth snapshot` at `L=48/30 Hv=48
+   T=32`. The only merged change in that kernel is `__grid_constant__` → `NINFER_GRID_CONSTANT` in
+   `src/ops/linear_attention/gated_delta_net/recurrent.cuh`, and `src/ops/common/grid_constant.cuh:5-9`
+   expands that to `__grid_constant__` at `__CUDA_ARCH__ >= 700`: a no-op on `sm_75`. The test arrived
+   with the KVMem converter replay (`95373aac7`, 2026-12-07) and has never run here on idle cards — on
+   2026-12-07/08 the whole KVMem group was skipped, and under live production it fails differently
+   (`cudaMalloc failed: out of memory`). Probably not from this merge, but folded GDN state replay is
+   exactly what shows up as silent drift over a long context, and the line's only numeric evidence for
+   this merge is the fixed-prompt greedy pair, which it passes. Settle it with an idle A/B against
+   `e6cca440a`, or a bit-exactness probe between `build/ninfer-serve.premerge` and the merged binary on
+   the same artifact and prompts.
+
+Everything else is in the condition the 2026-12-07 sweep left it.
+
+## What this merge leaves open
+
+1. **`gdn_replay_fold_test`,** for the reason above: the one failure whose cause is not established,
+   on the one kernel whose correctness the fixed prompt cannot see.
+2. **The `device_profile_test` audit lists,** which need the new keys before the next merge buries the
+   tripwire under a known failure.
+3. **C4 first-token latency.** 409 ms p50 against 111 ms on the previous line. It has an explanation
+   (chunk 2048, four rows, more queued prefill rounds) and no measurement of the alternative: the
+   `long` tier's chunk 1024 and the old chunk 4096 are both unmeasured on this topology, and one idle
+   afternoon could answer whether the tier is right.
+4. **The 44 `gguf_moe_columns` bands re-timed on cards busy with a live server** (2026-12-08), and no
+   control start in this window at all: every claim here is about the merged line alone.
+5. **The Responses path beyond its unit tests,** the Vision grid fixes, mesh and lane behaviour under
+   real traffic, every family but Qwen4-35B-A3B, and every architecture but `75`.
