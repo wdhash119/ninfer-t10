@@ -55,6 +55,18 @@ constexpr std::uint64_t kQ8BlockBytes = 34; // 32 quants and one F16 scale, per 
 // around it is still placed once.
 constexpr std::uint64_t kRunRow = 2, kRunRows = 3;
 
+// A control the release stored in half precision, which is the one decode in the artifact layer written
+// by hand -- including the subnormal case, where a half's mantissa has to be renormalised before its
+// exponent can be biased. The six words below are chosen so each value is exact in BF16 as well, so the
+// expectation is a bit pattern and not a second rounding: 1, -2, 0.5, the smallest subnormal half
+// (2^-24), +0 and -0. The zero pair is not filler -- a decode that computed through subtraction would
+// erase the sign of -0, and a decode that only handled normals would turn 2^-24 into zero.
+constexpr std::uint32_t kControlWords = 6;
+constexpr std::uint16_t kControlHalves[kControlWords] = {0x3c00u, 0xc000u, 0x3800u, 0x0001u, 0x0000u,
+                                                         0x8000u};
+constexpr std::uint16_t kControlBf16[kControlWords]   = {0x3f80u, 0xc000u, 0x3f00u, 0x3380u, 0x0000u,
+                                                        0x8000u};
+
 // The same rounding `torch.Tensor.to(torch.bfloat16)` performs, restated here on purpose: the expectation
 // has to come from the rule and not from the code under test, or a transform that rounds differently
 // would be checked against itself.
@@ -106,6 +118,20 @@ std::filesystem::path write_release(const Scratch& scratch, std::string_view nam
         .shape = Dims{kMatrixRows, kMatrixColumns},
         .rows  = std::move(matrix),
     });
+    // Hand-written half patterns rather than a generated fill: what is under test is the decode of a
+    // particular bit pattern, and producing the halves from floats with a helper would be the code under
+    // test written twice. F16 is 1 in the ggml type table, one two-byte word per element.
+    std::vector<std::byte> control(kControlWords * 2);
+    for (std::size_t word = 0; word < kControlWords; ++word) {
+        control[word * 2]     = std::byte(kControlHalves[word] & 0xffu);
+        control[word * 2 + 1] = std::byte(kControlHalves[word] >> 8);
+    }
+    writer.tensor(ninfer::test::artifact_gguf::Tensor{
+        .name  = "control.weight",
+        .type  = 1,
+        .shape = Dims{kControlWords},
+        .rows  = std::move(control),
+    });
     writer.write();
     return writer.path();
 }
@@ -121,7 +147,7 @@ LoadPlan build_plan(const Reader& reader) {
     // a shape check: the entry refuses a plan that numbers its objects wrongly, precisely because a
     // swapped pair would bind two weights to each other's bytes at the right shapes.
     const auto stored = reader.directory().objects.size();
-    require(stored == 2, "both fixture tensors became objects of the entry");
+    require(stored == 3, "every fixture tensor became an object of the entry");
     const auto handle = ObjectHandle{stored};
 
     Directory semantics;
@@ -141,6 +167,12 @@ LoadPlan build_plan(const Reader& reader) {
         Binding{.whole_object = false,
                 .parts        = {Part{matrix, kRunRow * kMatrixColumns, kRunRows * kMatrixColumns}},
                 .elements     = kRunRows * kMatrixColumns});
+    // The control the entry recomputes from half precision, bound to the second of the two computed
+    // objects -- which is the handle the entry assigns, because handles follow listing order.
+    semantics.bindings.emplace("fixture/control",
+                               Binding{.whole_object = true,
+                                       .parts        = {Part{ObjectHandle{stored + 1}, 0, kControlWords}},
+                                       .elements     = kControlWords});
 
     TensorObject produced;
     produced.id      = "norm.weight#norm_centre";
@@ -149,11 +181,26 @@ LoadPlan build_plan(const Reader& reader) {
     produced.layout  = "contiguous_le_v1";
     produced.bytes   = kNormWords * 2;
     produced.offset  = 0;
-    return LoadPlan{.semantics = std::move(semantics),
-                    .derived   = {DerivedObject{.object    = std::move(produced),
-                                                .handle    = handle,
-                                                .source    = norm,
-                                                .transform = DerivedTransform::NormCentre}}};
+
+    // The control's computed twin, listed second because the entry assigns handles in listing order and
+    // refuses a plan that numbers them otherwise.
+    TensorObject cast;
+    cast.id      = "control.weight#cast_width";
+    cast.shape   = {kControlWords};
+    cast.format  = "bf16";
+    cast.layout  = "contiguous_le_v1";
+    cast.bytes   = kControlWords * 2;
+    cast.offset  = 0;
+    return LoadPlan{
+        .semantics = std::move(semantics),
+        .derived   = {DerivedObject{.object    = std::move(produced),
+                                    .handle    = handle,
+                                    .source    = norm,
+                                    .transform = DerivedTransform::NormCentre},
+                      DerivedObject{.object    = std::move(cast),
+                                    .handle    = ObjectHandle{stored + 1},
+                                    .source    = reader.find("control.weight"),
+                                    .transform = DerivedTransform::CastWidth}}};
 }
 
 // One loaded entry, with the plan adopted and both parameters demanded. The residency is the caller's:
@@ -162,7 +209,7 @@ LoadPlan build_plan(const Reader& reader) {
 struct Arranged {
     std::shared_ptr<Reader> reader;
     MaterializationPlan plan;
-    ObjectHandle norm, matrix, rows;
+    ObjectHandle norm, matrix, rows, control;
 };
 
 Arranged arrange(const std::filesystem::path& release, const Residency residency,
@@ -182,6 +229,8 @@ Arranged arrange(const std::filesystem::path& release, const Residency residency
     arranged.norm   = norm.binding.parts.front().object;
     arranged.matrix = matrix.binding.parts.front().object;
     arranged.rows   = rows.binding.parts.front().object;
+    const auto control = binder.parameter("fixture/control", Shape{kControlWords}, residency);
+    arranged.control   = control.binding.parts.front().object;
     require(arranged.rows == arranged.matrix,
             "and the parameter names the object the release holds, not a copy of it");
     arranged.plan   = std::move(binder).finish();
@@ -225,13 +274,13 @@ void a_computed_weight_reaches_the_device(DeviceContext& device) {
     Scratch scratch;
     const auto release  = write_release(scratch, "computed.gguf");
     auto arranged = arrange(release, Residency::Device);
-    require(arranged.plan.device_objects.size() == 2,
-            "the Binder places both weights, the computed one among them");
+    require(arranged.plan.device_objects.size() == 3,
+            "the Binder places every weight, the computed ones among them");
     require(arranged.reader->derived(arranged.norm),
             "and the one it computes has no file range to be read by");
 
     auto backing = materialize(*arranged.reader, std::move(arranged.plan), device);
-    require(backing.stats().device_object_count == 2, "both are uploaded");
+    require(backing.stats().device_object_count == 3, "all three are uploaded");
     require_norm_bytes(backing, *arranged.reader, arranged.norm,
                        "a computed weight arrives as the centred w the model reads");
 
@@ -242,6 +291,21 @@ void a_computed_weight_reaches_the_device(DeviceContext& device) {
                           on_device.size(), cudaMemcpyDeviceToHost));
     require(on_device == stored, "a release's own weight is still copied byte for byte");
 
+    // The control the release stored in half precision, which is the artifact layer's hand-written
+    // decode: what comes back is the same value in a BF16 word, bit pattern for bit pattern, including the
+    // subnormal half and the signed zero. Either mistake is a wrong value at the right length -- a decode
+    // that skipped renormalisation gives zero, and one that lost the sign gives a positive zero.
+    std::vector<std::byte> control(static_cast<std::size_t>(kControlWords) * 2);
+    CUDA_CHECK(cudaMemcpy(control.data(), backing.device_parent(arranged.control).data, control.size(),
+                          cudaMemcpyDeviceToHost));
+    for (std::size_t word = 0; word < kControlWords; ++word) {
+        const auto bits = static_cast<std::uint16_t>(
+            static_cast<std::uint8_t>(control[word * 2]) |
+            (static_cast<std::uint16_t>(static_cast<std::uint8_t>(control[word * 2 + 1])) << 8u));
+        require(bits == kControlBf16[word],
+                "an F16 word arrives as the BF16 word naming the same value");
+    }
+
     // The run of those rows the expert-shaped parameter selects. Wherever it landed -- inside the
     // parent's region, or in a region of exactly its own -- its bytes are the parent's rows from the row
     // it claims to begin at, and it did not cause a second upload of what is already resident.
@@ -250,7 +314,7 @@ void a_computed_weight_reaches_the_device(DeviceContext& device) {
     const auto& parent  = backing.device_parent(arranged.rows);
     std::vector<std::byte> selected(run_bytes);
     if (parent.data == backing.device_parent(arranged.matrix).data) {
-        require(backing.stats().device_object_count == 2,
+        require(backing.stats().device_object_count == 3,
                 "a selection of a placed parent does not take an upload of its own");
         CUDA_CHECK(cudaMemcpy(selected.data(),
                               static_cast<const std::byte*>(parent.data) + run_at, run_bytes,
@@ -299,12 +363,14 @@ void a_cached_weight_is_materialized_like_a_weight(DeviceContext& device) {
         auto backing      = materialize(*cold.reader, std::move(cold.plan), device);
         require_norm_bytes(backing, *cold.reader, cold.norm,
                            "a cold cache computes the weight it is asked for");
-        require(cold.reader->sidecar_stats().writes == 1, "and keeps a copy of it");
+        require(cold.reader->sidecar_stats().writes == 2,
+                "and keeps a copy of each weight it computed");
     }
 
     // Warm: read from the cache, and no longer computed.
     auto warm   = arrange(release, Residency::Device, SidecarOptions{cache});
-    require(warm.reader->sidecar_stats().hits == 1, "the next load finds it");
+    require(warm.reader->sidecar_stats().hits == 2,
+            "the next load finds both, and neither is computed again");
     require(!warm.reader->derived(warm.norm),
             "and a cached copy is a weight in a file, not bytes the Reader holds");
     const auto& object = warm.reader->directory().tensor(warm.norm);
