@@ -1770,6 +1770,65 @@ void a_control_in_another_width_arrives_as_the_words_the_engine_reads() {
 }
 
 
+// A condensed vocabulary stores the tokens that exist; the rows between its last row and the model's
+// index space are zeros no selection of stored elements can state. Padded, the table keeps the format it
+// was stored in, so every row that does exist stays one positional read of the shard.
+void a_condensed_vocabulary_is_padded_to_the_rows_the_model_indexes() {
+    Scratch scratch;
+    constexpr std::uint64_t kStoredRows = kVocab - 32;
+    std::vector<Matrix> matrices(std::begin(kRelease), std::end(kRelease));
+    for (auto& matrix : matrices) {
+        if (std::string_view{matrix.name} == "token_embd.weight") { matrix.rows = kStoredRows; }
+    }
+    const auto release = write_matrices(scratch, "condensed.gguf", matrices);
+    Reader reader(release);
+    const auto plan = plan_dense_gguf(reader, dense_config(Checkpoint{}));
+    require(plan.deferred.empty(),
+            "a release that stops short of the model's index space is padded rather than refused: the "
+            "rows between are zeros the file never held, not a different model");
+    reader.adopt_plan(LoadPlan{plan.directory, plan.derived});
+
+    const auto& directory = reader.directory();
+    const auto bound      = directory.bindings.find("text/token_embedding");
+    require(bound != directory.bindings.end(), "the table is bound");
+    const auto handle = bound->second.parts.front().object;
+    require(reader.derived(handle), "and the parameter is the padded copy, not the stored table");
+    const auto& produced = directory.tensor(handle);
+    require(produced.shape == artifact::Shape{kVocab, kHidden},
+            "the table the model reads has the rows the model indexes");
+    require(produced.format == "gguf_q8_0" && produced.layout == "gguf_blocks_v1",
+            "and it is still a table in the format the release stores it in: which rows exist is a "
+            "different question from what a row is");
+
+    const auto bytes   = reader.read_object(handle);
+    const auto source  = reader.find("token_embd.weight");
+    const auto stored  = reader.read_object(source);
+    // The row width the *entry* sees, which is the unit the padding is appended in: a Q8_0 block is 32
+    // quantised columns in 34 bytes (32 quants and an F16 scale), so a 64-column row is 68 bytes. The
+    // fixture's marker-row helper -- 17 bytes per block -- is a fill width and not a byte count, and using
+    // it here would leave a check that passes on a table half the size it claims. Deriving the width from
+    // the stored object is the only honest way to state the claim: the padding is measured in the same
+    // units the release's own rows are.
+    const auto stored_rows = reader.directory().tensor(source).shape[0];
+    const auto row_bytes   = stored.size() / stored_rows;
+    require(stored_rows == kStoredRows && row_bytes == kHidden / 32 * 34,
+            "the release holds the rows the fixture wrote, at the width a Q8_0 row of this many columns "
+            "has");
+    require(bytes.size() == produced.bytes,
+            "the padded table is as large as the entry declared it, which `pad_rows` refuses unless it "
+            "is the source's rows plus whole padding rows at the source's own row width");
+    require(produced.bytes == stored.size() + (kVocab - stored_rows) * row_bytes,
+            "and that declaration is the release's rows plus the rows the model indexes and the release "
+            "never stored, at the release's own row width");
+    require(std::equal(stored.begin(), stored.end(), bytes.begin()),
+            "the rows the release holds arrive byte for byte, from the file");
+    for (std::size_t byte = stored.size(); byte < bytes.size(); ++byte) {
+        require(bytes[byte] == std::byte{},
+                "a padding row is zero bytes: a zero F16 scale and zero quants decode to zero, and so "
+                "does a zero word, which is why one fill serves every format this layer stores");
+    }
+}
+
 } // namespace
 
 
@@ -1782,6 +1841,7 @@ int main() {
         a_moe_release_loads_as_a_model();
         a_moe_expert_is_one_range_of_its_shard();
         a_control_in_another_width_arrives_as_the_words_the_engine_reads();
+        a_condensed_vocabulary_is_padded_to_the_rows_the_model_indexes();
         the_loader_opens_a_release();
         a_release_with_its_files_becomes_a_model();
         the_release_states_the_layer_pattern();
