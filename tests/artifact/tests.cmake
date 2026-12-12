@@ -66,3 +66,13 @@ set_tests_properties(
 set_tests_properties(
   ninfer_artifact_materialization_test
   PROPERTIES SKIP_RETURN_CODE 77)
+
+# A release this tree did not write: the byte comparison is against the file itself. Gated on an
+# environment variable because the files it reads are multi-gigabyte downloads, not fixtures.
+ninfer_add_test(ninfer_artifact_gguf_real_weights_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_real_weights.cpp"
+  LIBRARIES ninfer_artifact)
+set_tests_properties(
+  ninfer_artifact_gguf_real_weights_test
+  PROPERTIES SKIP_RETURN_CODE 77)
