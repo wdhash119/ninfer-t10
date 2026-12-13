@@ -7,6 +7,7 @@
 #include "ops/linear/gguf/gguf_nvfp4.h"
 
 #include "artifact/bundle.h"
+#include "artifact/gguf_catalog.h"
 #include "artifact/reader.h"
 #include "models/qwen3_5/load/vision_cpu_cache.h"
 #include "core/device.h"
@@ -303,7 +304,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     const bool flash_next = runtime::is_qwen4_exp_artifact(options.artifact_path);
     if (!flash_next && !runtime::is_gemma4_artifact(options.artifact_path)) { return options; }
+    if (artifact::is_gguf_bundle_path(options.artifact_path)) { return options; }
     const artifact::Reader reader(options.artifact_path, all_artifact_overlays(options));
+    if (reader.gguf()) { return options; } // a Qwen4Exp plan is adopted later, in construct_qwen4_exp
     const auto& components = reader.directory().components;
     const auto& text  = components.at("text").config;
     const bool latent = flash_next && text.contains("latent_moe");
@@ -1195,7 +1198,17 @@ private:
 };
 
 Engine::Engine(EngineOptions options) {
-    if (artifact::is_bundle_path(options.artifact_path)) {
+    if (artifact::is_gguf_bundle_path(options.artifact_path)) {
+        const char* verify = std::getenv("NINFER_VERIFY_CHECKSUMS");
+        const auto resolved = artifact::resolve_bundle(options.artifact_path,
+                                                       verify != nullptr && verify[0] == '1');
+        artifact::Reader text(resolved.base_artifact);
+        if (!text.gguf() || text.gguf()->architecture() != "qwen4exp") {
+            throw std::invalid_argument(
+                ".gguf-bundle currently supports Qwen4Exp native components only; load a supported "
+                "Qwen3.5 text GGUF directly, or convert the product to .ninfer-bundle");
+        }
+    } else if (artifact::is_bundle_path(options.artifact_path)) {
         const char* verify_env  = std::getenv("NINFER_VERIFY_CHECKSUMS");
         const bool verify_bundle = verify_env != nullptr && verify_env[0] == '1';
         const auto resolved      = artifact::resolve_bundle(options.artifact_path, verify_bundle);

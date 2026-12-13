@@ -18,7 +18,8 @@ namespace ninfer::artifact {
 // Six transformations cover what a Qwen3.5 release needs, and they are spelled as operations
 // on values rather than as model names, so the artifact layer can compute them and a sidecar can later
 // recognize the bytes it cached: it stores what one of these produces from a named source object, and a
-// cache hit is only valid while both still agree.
+// cache hit is only valid while that source's bytes and the declared result are the ones it was computed
+// from -- which is why the key carries a digest of the source whenever the transform reads it.
 enum class DerivedTransform : std::uint32_t {
     NormCentre,   // F32 `1 + w`    -> BF16 `w`
     LogNegate,    // F32 `-exp(a)`  -> F32 `log(-x)`
@@ -39,6 +40,20 @@ enum class DerivedTransform : std::uint32_t {
     // layout -- it is the one transform whose produced format the transform itself does not name -- so
     // every row the release does hold stays one positional read of the file.
     PadRows,
+    // F32 values in tiled value-head order, restored to grouped order. Qwen4Exp stores ssm_dt.bias this
+    // way; ssm_a needs the same permutation followed by log(-x).
+    PermuteHeads,
+    LogNegateHeads,
+    // The source's rows in the order the plan lists them, packed into one contiguous parent. The source
+    // format/layout is preserved; only the parent addressing changes.
+    GatherRows,
+    // Column intervals selected from every row, packed into one contiguous parent. Intervals must end
+    // on the format's element/block boundary. Format and layout are preserved.
+    GatherColumns,
+    // Two source tensors packed into one parent. With channels.key_rows=0 this is first followed by
+    // second; otherwise equal-sized sources alternate in blocks of that many elements (Vision's
+    // temporal Conv3d slices alternate every patch*patch). Both identities and the block are keyed.
+    Concatenate,
 };
 
 [[nodiscard]] std::string_view derived_transform_name(DerivedTransform transform) noexcept;
@@ -62,13 +77,19 @@ struct DerivedObject {
     // swapped pair would bind two norms to each other's bytes and still add up.
     ObjectHandle handle;
     ObjectHandle source;
+    // Optional second source, used only by `Concatenate`. Its default index is the invalid-handle
+    // sentinel, which means no second source.
+    ObjectHandle second_source;
     // Which transformation to apply. Value-initialized, which is `NormCentre` -- the first enumerator
     // and the most common case; every plan names the one it means.
     DerivedTransform transform{};
     DerivedChannels channels; // `UntileTaps` and `TiledColumns`
+    // For `GatherRows`: the source element ranges to copy in order. Empty for every other transform.
+    std::vector<Part> gather;
 
-    // Stable across runs and independent of paths: the name a cached copy of these bytes is keyed by,
-    // alongside the source object's own id.
+    // Stable across runs and independent of paths: the transformation's half of a cached copy's key,
+    // which the sidecar pairs with the entry's id, the source object's id and -- for a transform that
+    // reads its source's values -- a digest of those bytes.
     [[nodiscard]] std::string identity() const;
 };
 
@@ -93,6 +114,9 @@ using Bytes = std::vector<std::byte>;
                                  const TensorObject& source,
                                  std::span<const std::byte> source_bytes,
                                  DerivedTransform transform,
-                                 const DerivedChannels& channels);
+                                 const DerivedChannels& channels,
+                                 std::span<const Part> gather = {},
+                                 std::span<const std::byte> second_source_bytes = {},
+                                 const TensorObject* second_source = nullptr);
 
 } // namespace ninfer::artifact

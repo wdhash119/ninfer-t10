@@ -29,7 +29,8 @@ struct NgramTableSource {
                                                   const std::filesystem::path& artifact,
                                                   const TextConfig& config,
                                                   const std::filesystem::path& table = {},
-                                                  bool read_hot_profile = false);
+                                                  bool read_hot_profile = false,
+                                                  std::string_view table_sha256 = {});
 
 [[nodiscard]] bool is_ngram_table_artifact(const artifact::Reader& reader);
 

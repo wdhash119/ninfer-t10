@@ -16,15 +16,21 @@ struct BundleComponent {
     std::string sha256;
     std::optional<std::uint64_t> xxh3;
     std::uint64_t bytes = 0;
+    // GGUF split releases: every shard in order, including `path` as shards.front().
+    std::vector<BundleComponent> shards;
 };
+
+using BundleComponents = std::map<std::string, BundleComponent, std::less<>>;
 
 struct BundleManifest {
     std::string name;
-    std::map<std::string, BundleComponent, std::less<>> components;
+    std::string format;
+    BundleComponents components;
     Json metadata = Json::object();
 };
 
 [[nodiscard]] bool is_bundle_path(const std::filesystem::path& path) noexcept;
+[[nodiscard]] bool is_gguf_bundle_path(const std::filesystem::path& path) noexcept;
 [[nodiscard]] bool is_artifact_or_bundle_path(const std::filesystem::path& path) noexcept;
 
 // Parses a `.ninfer-bundle` manifest (format `ninfer-bundle-v1`), resolves each component's path
@@ -40,6 +46,10 @@ struct ResolvedBundle {
     std::filesystem::path ngram_table;
     std::vector<std::filesystem::path> overlays;
     std::string name;
+    std::string format;
+    // Native GGUF roles, including their complete shard records. Empty overlays for this format:
+    // a second GGUF is a separately planned entry, never a NInfer overlay.
+    BundleComponents components;
 };
 
 [[nodiscard]] ResolvedBundle resolve_bundle(const std::filesystem::path& manifest_path,

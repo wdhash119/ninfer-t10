@@ -84,6 +84,47 @@ void process_block(std::array<std::uint32_t, 8>& state, const std::uint8_t* bloc
 
 } // namespace
 
+Sha256Stream::Sha256Stream()
+    : state_{0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+             0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U} {}
+
+void Sha256Stream::update(std::span<const std::uint8_t> input) {
+    if (finished_) { throw std::invalid_argument("SHA-256 stream is already finished"); }
+    if (input.size() > std::numeric_limits<std::uint64_t>::max() - total_bytes_ ||
+        total_bytes_ + input.size() > std::numeric_limits<std::uint64_t>::max() / 8ULL) {
+        throw std::invalid_argument("payload is too large to fingerprint");
+    }
+    total_bytes_ += input.size();
+    while (!input.empty()) {
+        const auto count = std::min(input.size(), block_.size() - block_bytes_);
+        std::copy_n(input.data(), count, block_.data() + block_bytes_);
+        block_bytes_ += count;
+        input = input.subspan(count);
+        if (block_bytes_ == block_.size()) {
+            process_block(state_, block_.data());
+            block_bytes_ = 0;
+        }
+    }
+}
+
+Sha256Digest Sha256Stream::finish() {
+    if (finished_) { throw std::invalid_argument("SHA-256 stream is already finished"); }
+    std::array<std::uint8_t, 128> tail{};
+    std::copy_n(block_.data(), block_bytes_, tail.data());
+    tail[block_bytes_] = 0x80U;
+    const auto tail_size = block_bytes_ < 56 ? 64 : 128;
+    const std::uint64_t bits = total_bytes_ * 8ULL;
+    for (std::size_t i = 0; i < 8; ++i) {
+        tail[tail_size - 1 - i] = static_cast<std::uint8_t>(bits >> (8U * i));
+    }
+    process_block(state_, tail.data());
+    if (tail_size == 128) { process_block(state_, tail.data() + 64); }
+    finished_ = true;
+    Sha256Digest digest{};
+    for (std::size_t i = 0; i < state_.size(); ++i) { store_be32(state_[i], digest.data() + 4 * i); }
+    return digest;
+}
+
 Sha256Digest sha256(std::span<const std::uint8_t> input) { return sha256(input, {}); }
 
 Sha256Digest sha256(std::span<const std::uint8_t> input, const std::function<void()>& checkpoint) {

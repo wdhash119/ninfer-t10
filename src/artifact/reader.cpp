@@ -15,6 +15,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <string>
 #include <system_error>
 #include <variant>
@@ -419,6 +420,9 @@ struct Reader::Impl {
     // downstream can read a half-checked weight.
     std::vector<std::optional<DerivedObject>> derived;
     mutable std::vector<Bytes> computed;
+    // Resource bytes adopted directly from a caller, indexed like the directory's objects. An engaged
+    // slot is a resource the Reader owns; no file record or logical payload range belongs to it.
+    std::vector<std::optional<Bytes>> memory_resources;
     // The cache of computed weights, when the caller named one. Only an entry that takes a plan has one,
     // because only a plan computes: a `.ninfer` artifact states its own weights and has nothing to keep.
     std::optional<Sidecar> sidecar;
@@ -496,6 +500,7 @@ struct Reader::Impl {
         geometries.resize(directory.objects.size());
         derived.assign(directory.objects.size(), std::nullopt);
         computed.resize(directory.objects.size());
+        memory_resources.resize(directory.objects.size());
     }
 
     InputFile& file(std::size_t index) const {
@@ -621,17 +626,95 @@ void Reader::adopt_plan(const LoadPlan& incoming) {
         if (!std::holds_alternative<TensorObject>(directory.object(spec.source))) {
             throw ArtifactError(id + ": its source is a resource, not a tensor");
         }
+        if (spec.second_source.index != std::numeric_limits<std::size_t>::max()) {
+            if (spec.transform != DerivedTransform::Concatenate) {
+                throw ArtifactError(id + ": only concatenate takes a second source");
+            }
+            if (spec.second_source.index >= stored_objects) {
+                throw ArtifactError(id + ": its second source is not an object the entry opened");
+            }
+            if (!std::holds_alternative<TensorObject>(directory.object(spec.second_source))) {
+                throw ArtifactError(id + ": its second source is a resource, not a tensor");
+            }
+        } else if (spec.transform == DerivedTransform::Concatenate) {
+            throw ArtifactError(id + ": concatenate needs a second source");
+        }
         // A computed object's source is always an object the entry opened, which the range check above
         // is what says: a plan cannot chain one computed object onto another, because the cache that
         // held the first would then have to know what produced it.
+        if (spec.transform == DerivedTransform::GatherRows ||
+            spec.transform == DerivedTransform::GatherColumns) {
+            if (spec.gather.empty()) {
+                throw ArtifactError(id + ": a gather needs at least one source range");
+            }
+            const auto& source = directory.tensor(spec.source);
+            const auto elements = weight_element_count(source.shape);
+            if (spec.transform == DerivedTransform::GatherColumns && source.shape.size() != 2) {
+                throw ArtifactError(id + ": gather_columns requires a two-dimensional source");
+            }
+            for (const auto& part : spec.gather) {
+                const auto limit = spec.transform == DerivedTransform::GatherRows
+                                       ? elements
+                                       : source.shape[1];
+                if (part.object.index != spec.source.index || part.begin >= part.end ||
+                    part.end > limit) {
+                    throw ArtifactError(id + ": a gather range does not belong to its source object or "
+                                            "ends past its last element/column");
+                }
+            }
+        } else if (!spec.gather.empty()) {
+            throw ArtifactError(id + ": only gather_rows or gather_columns takes source ranges");
+        }
+        //
+        // A transform that reads its source's values is a function of them, and this entry's id names
+        // the container rather than its numbers: two releases quantized and laid out alike share an id
+        // while their weights differ, so the cache key has to carry the bytes those values were. That
+        // read is taken here, once, and handed to the derivation -- a miss digests and computes from the
+        // same bytes, and a hit wastes only the read that makes the hit safe. A transform that reads its
+        // source's shape alone is never read at all.
+        std::optional<Bytes> source_values;
+        std::optional<Bytes> second_values;
+        std::optional<std::uint64_t> second_xxh3;
+        std::optional<SidecarKey> key;
+        if (spec.second_source.index != std::numeric_limits<std::size_t>::max()) {
+            second_values = read_object(spec.second_source);
+            second_xxh3 = xxh3_64bits(*second_values);
+        }
+        if (impl_->sidecar) {
+            std::optional<std::uint64_t> source_xxh3;
+            if (derived_reads_source(spec.transform)) {
+                source_values = read_object(spec.source);
+                source_xxh3    = xxh3_64bits(*source_values);
+            }
+            key = impl_->sidecar->key_for(spec, directory.tensor(spec.source).id, source_xxh3,
+                                          spec.second_source.index != std::numeric_limits<std::size_t>::max()
+                                              ? directory.tensor(spec.second_source).id
+                                              : std::string_view{},
+                                          second_xxh3);
+        }
         const auto compute = [&] {
             // A head-order gather follows from the widths, so its source is consulted for its shape and
             // not read: pulling a multi-megabyte projection through the reader to produce four bytes per
             // column would spend the load on values nothing looks at.
-            const auto values =
-                derived_reads_source(spec.transform) ? read_object(spec.source) : Bytes{};
+            Bytes values;
+            if (derived_reads_source(spec.transform)) {
+                // The bytes the digest was taken over, or -- with no cache to ask -- the read the
+                // derivation would have made anyway. Reset after the move: a moved-from vector is
+                // empty, and empty is not the same claim as "no read has been taken yet".
+                if (source_values.has_value()) {
+                    values = std::move(*source_values);
+                    source_values.reset();
+                } else {
+                    values = read_object(spec.source);
+                }
+            }
             auto fresh = derive_bytes(spec.object, directory.tensor(spec.source), values,
-                                      spec.transform, spec.channels);
+                                      spec.transform, spec.channels, spec.gather,
+                                      second_values.has_value() ? std::move(*second_values)
+                                                                : std::span<const std::byte>{},
+                                      spec.second_source.index != std::numeric_limits<std::size_t>::max()
+                                          ? &directory.tensor(spec.second_source)
+                                          : nullptr);
             if (fresh.size() != spec.object.bytes) {
                 throw ArtifactError(id + ": its transform produced " + std::to_string(fresh.size()) +
                                     " bytes, and the plan declares " +
@@ -641,9 +724,7 @@ void Reader::adopt_plan(const LoadPlan& incoming) {
         };
 
         // The cache is asked first, because not computing is the whole point of it.
-        std::optional<SidecarKey> key;
         if (impl_->sidecar) {
-            key = impl_->sidecar->key_for(spec, directory.tensor(spec.source).id);
             if (const auto located = impl_->sidecar->locate(*key, spec.object.bytes)) {
                 if (impl_->sidecar->mode() != SidecarMode::Refresh) {
                     prospective.emplace_back(spec.object);
@@ -799,6 +880,7 @@ void Reader::adopt_plan(const LoadPlan& incoming) {
     }
     if (!incoming.derived.empty()) {
         impl_->geometries.resize(directory.objects.size());
+        impl_->memory_resources.resize(directory.objects.size());
     }
     if (cached_bytes != 0) {
         directory.payload_bytes = window;
@@ -823,63 +905,304 @@ void Reader::adopt_resources(std::span<const ResourceFile> incoming) {
                             "and a `.ninfer` artifact carries its resources beside its weights");
     }
     auto& directory = impl_->directory;
-    // Resources join the logical payload after everything already in it, in the order given, each at an
-    // aligned offset: the same placement rule a cached weight follows, and for the same reason -- an
-    // object that is going to be mapped or read with direct I/O has to sit where the alignment says.
-    std::uint64_t window       = directory.payload_bytes;
-    std::uint64_t added_bytes  = 0;
+    struct PendingResource {
+        const ResourceFile* input;
+        std::string id;
+        std::filesystem::path path;
+        std::uint64_t size;
+        std::uint64_t offset;
+        std::uint64_t xxh3;
+    };
+    std::vector<PendingResource> pending;
+    std::set<std::string> ids;
+    pending.reserve(incoming.size());
+    std::uint64_t window = directory.payload_bytes;
+    std::uint64_t added_bytes = 0;
+    // Validate and read the whole batch before changing the entry. Besides making a missing second file
+    // atomic, precomputing every placement means no alignment/overflow error can happen mid-commit.
     for (const auto& file : incoming) {
         if (file.component.empty() || file.role.empty()) {
             throw ArtifactError(file.path.string() +
                                 ": a resource names the component it belongs to and the role it fills, "
                                 "and this one names neither");
         }
-        const auto component = directory.components.find(file.component);
-        if (component == directory.components.end()) {
+        if (!directory.components.contains(file.component)) {
             throw ArtifactError(file.component + ": no component of this entry takes a resource, so "
                                                 "nothing would read " + file.role);
         }
         const auto id = "resource/" + file.component + "/" + file.role;
-        if (directory.object_index.contains(id)) {
-            throw ArtifactError(id + ": the entry already holds an object with this id");
+        if (directory.object_index.contains(id) || !ids.insert(id).second) {
+            throw ArtifactError(id + ": the entry already holds an object with this id, or the batch "
+                                    "lists the same resource twice");
         }
-
         std::error_code code;
-        const auto size = std::filesystem::file_size(file.path, code);
+        const auto path = std::filesystem::absolute(file.path, code);
         if (code) {
             throw ArtifactError(file.path.string() + ": " + file.component + "/" + file.role +
+                                " cannot be resolved to an absolute path: " + code.message());
+        }
+        const auto size = std::filesystem::file_size(path, code);
+        if (code) {
+            throw ArtifactError(path.string() + ": " + file.component + "/" + file.role +
                                 " is not there to be read: " + code.message());
         }
         if (size == 0) {
-            throw ArtifactError(file.path.string() + ": " + file.component + "/" + file.role +
+            throw ArtifactError(path.string() + ": " + file.component + "/" + file.role +
                                 " is empty, and an empty tokenizer is not a smaller model");
         }
-        // The checksum is taken by reading the file once, here. A resource is a tokenizer and not 20 GiB
-        // of weights, and the alternative -- an object with no `xxh3` -- is an object that the startup
-        // verification would skip.
-        std::ifstream in(file.path, std::ios::binary);
+        std::ifstream in(path, std::ios::binary);
         Bytes bytes(static_cast<std::size_t>(size));
         in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size));
         if (!in) {
-            throw ArtifactError(file.path.string() + ": could not be read whole, though it declares " +
+            throw ArtifactError(path.string() + ": could not be read whole, though it declares " +
                                 std::to_string(size) + " bytes");
         }
-
         window = align_up(window, kObjectAlignment, "resource placement");
+        pending.push_back(PendingResource{&file, id, path, size, window, xxh3_64bits(bytes)});
+        window = checked_add(window, size, "resource window");
+        added_bytes = checked_add(added_bytes, size, "resource bytes");
+    }
+    const auto final_window = window;
+    const auto final_file_bytes = checked_add(impl_->file_bytes, added_bytes,
+                                              "entry bytes with resources");
+    for (const auto& item : pending) {
         ResourceObject object;
-        object.id      = id;
+        object.id = item.id;
         object.encoding = std::string(kRawBytesEncoding);
-        object.offset  = window;
-        object.bytes   = size;
-        object.xxh3    = xxh3_64bits(bytes);
-
-        // A tokenizer file has no header of its own, so its payload begins at byte 0 -- the same fact a
-        // GGUF shard states about itself, and what makes a segment's file offset the file's own offset.
-        directory.files.push_back(FileRecord{.path          = file.path.string(),
-                                             .payload_bytes = size,
-                                             .logical_begin = window});
+        object.offset = item.offset;
+        object.bytes = item.size;
+        object.xxh3 = item.xxh3;
+        directory.files.push_back(FileRecord{.path = item.path.string(),
+                                             .payload_bytes = item.size,
+                                             .logical_begin = item.offset});
         impl_->payload_starts.push_back(0);
-        impl_->files.emplace_back(); // opened on the first read of it
+        impl_->files.emplace_back();
+        const auto handle = ObjectHandle{directory.objects.size()};
+        directory.objects.emplace_back(std::move(object));
+        directory.object_index.emplace(item.id, handle);
+        impl_->allow_prepacked.push_back(false);
+        impl_->stored_alignments.push_back(kObjectAlignment);
+        impl_->derived.emplace_back(std::nullopt);
+        impl_->computed.emplace_back();
+        impl_->memory_resources.emplace_back(std::nullopt);
+        directory.components.at(item.input->component).resources.emplace(item.input->role, handle);
+    }
+    if (!incoming.empty()) {
+        impl_->geometries.resize(directory.objects.size());
+        directory.payload_bytes = final_window;
+        impl_->file_bytes = final_file_bytes;
+    }
+}
+
+void Reader::adopt_entry(const Reader& other, std::span<const std::string> shared_objects,
+                         std::string_view collision_prefix) {
+    if (this == &other) { throw ArtifactError("an entry cannot adopt itself"); }
+    const auto& source = other.directory();
+    auto& directory = impl_->directory;
+    const auto shared = [&](std::string_view id) {
+        return std::ranges::find(shared_objects, id) != shared_objects.end();
+    };
+    // Every final name is checked before mutation. A shared id is an alias, never a second object;
+    // namespacing must also be injective within the source, not only against the destination.
+    std::set<std::string> final_ids;
+    for (const auto& object : source.objects) {
+        const auto& id = object_id(object);
+        std::string final_id(id);
+        if (directory.object_index.contains(id) && !shared(id)) {
+            if (collision_prefix.empty()) {
+                throw ArtifactError(id + ": the entry already holds an object with this id");
+            }
+            final_id = std::string(collision_prefix) + id;
+            if (directory.object_index.contains(final_id)) {
+                throw ArtifactError(final_id + ": the collision namespace is already occupied");
+            }
+        }
+        if (!final_ids.insert(final_id).second) {
+            throw ArtifactError(final_id + ": the collision namespace maps two source objects to one id");
+        }
+    }
+    for (const auto& [name, component] : source.components) {
+        if (directory.components.contains(name) &&
+            !(name == "ngram" && shared("per_layer_token_embd.weight"))) {
+            throw ArtifactError(name + ": the entry already states this component");
+        }
+    }
+    for (const auto& [name, binding] : source.bindings) {
+        const bool shared_head = name == "text/output_head" && shared("output.weight");
+        const bool shared_embedding = name == "text/token_embedding" && shared("token_embd.weight");
+        const bool shared_table = name == "ngram/table" && shared("per_layer_token_embd.weight");
+        if (directory.bindings.contains(name) && !shared_head && !shared_embedding && !shared_table) {
+            throw ArtifactError(name + ": the entry already binds this parameter");
+        }
+    }
+    for (const auto& [key, use] : source.uses) {
+        const bool shared_head = key.first == "text/output_head" && key.second == "text/final_hidden" &&
+                                 shared("output.weight");
+        if (directory.uses.contains(key) && !shared_head) {
+            throw ArtifactError(key.first + "@" + key.second + ": the entry already states this Use");
+        }
+    }
+
+    const auto window = align_up(directory.payload_bytes, kObjectAlignment, "adopted entry window");
+    const auto final_payload_bytes = checked_add(window, source.payload_bytes, "adopted payload bytes");
+    const auto final_file_bytes = checked_add(impl_->file_bytes, other.impl_->file_bytes,
+                                              "adopted file bytes");
+    std::vector<FileRecord> adopted_files;
+    std::vector<std::uint64_t> adopted_payload_starts;
+    adopted_files.reserve(source.files.size());
+    adopted_payload_starts.reserve(source.files.size());
+    for (std::size_t index = 0; index < source.files.size(); ++index) {
+        const auto& record = source.files[index];
+        const auto candidate = record.path
+                                   ? other.impl_->entry.parent_path() / *record.path
+                                   : other.impl_->entry;
+        std::error_code code;
+        const auto absolute = std::filesystem::absolute(candidate, code);
+        if (code) {
+            throw ArtifactError(candidate.string() + ": adopted file cannot be made absolute: " +
+                                code.message());
+        }
+        adopted_files.push_back(FileRecord{.path = absolute.string(),
+                                           .payload_bytes = record.payload_bytes,
+                                           .logical_begin = checked_add(window, record.logical_begin,
+                                                                        "adopted file window")});
+        adopted_payload_starts.push_back(other.impl_->payload_starts[index]);
+    }
+
+    std::vector<ObjectHandle> handles;
+    std::vector<bool> added(source.objects.size(), false);
+    std::vector<std::optional<Object>> prepared;
+    handles.reserve(source.objects.size());
+    prepared.reserve(source.objects.size());
+    std::size_t new_objects = 0;
+    for (std::size_t index = 0; index < source.objects.size(); ++index) {
+        const auto& object = source.objects[index];
+        const auto& id = object_id(object);
+        if (shared(id) && directory.object_index.contains(id)) {
+            handles.push_back(directory.object_index.at(id));
+            prepared.emplace_back(std::nullopt);
+            continue;
+        }
+        auto copy = object;
+        if (directory.object_index.contains(id)) {
+            const auto renamed = std::string(collision_prefix) + id;
+            std::visit([&](auto& value) { value.id = renamed; }, copy);
+        }
+        const bool computed = other.impl_->derived[index].has_value();
+        const bool memory = other.impl_->memory_resources[index].has_value();
+        if (!computed && !memory) {
+            std::visit([&](auto& value) { value.offset = checked_add(value.offset, window,
+                                                                     "adopted object offset"); }, copy);
+        }
+        handles.push_back(ObjectHandle{directory.objects.size() + new_objects++});
+        added[index] = true;
+        prepared.emplace_back(std::move(copy));
+    }
+    for (std::size_t index = 0; index < source.objects.size(); ++index) {
+        if (!added[index]) { continue; }
+        const auto id = object_id(*prepared[index]);
+        const auto [where, inserted] = directory.object_index.emplace(id, handles[index]);
+        if (!inserted) {
+            throw ArtifactError(id + ": the adopted object id was already claimed");
+        }
+        directory.objects.push_back(std::move(*prepared[index]));
+    }
+
+    for (const auto& [name, component] : source.components) {
+        auto copy = component;
+        for (auto& [role, handle] : copy.resources) { handle = handles[handle.index]; }
+        directory.components.emplace(name, std::move(copy));
+    }
+    for (const auto& [name, binding] : source.bindings) {
+        auto copy = binding;
+        for (auto& part : copy.parts) { part.object = handles[part.object.index]; }
+        directory.bindings.emplace(name, std::move(copy));
+    }
+    for (const auto& [key, use] : source.uses) {
+        auto copy = use;
+        for (auto& [role, binding] : copy.auxiliaries) {
+            for (auto& part : binding.parts) { part.object = handles[part.object.index]; }
+        }
+        directory.uses.emplace(key, std::move(copy));
+    }
+    for (auto view : source.derived_views) {
+        view.source_object = handles[view.source_object.index];
+        view.object = handles[view.object.index];
+        directory.derived_views.push_back(std::move(view));
+    }
+
+    for (std::size_t index = 0; index < adopted_files.size(); ++index) {
+        directory.files.push_back(std::move(adopted_files[index]));
+        impl_->payload_starts.push_back(adopted_payload_starts[index]);
+        impl_->files.emplace_back();
+    }
+
+    for (std::size_t index = 0; index < source.objects.size(); ++index) {
+        if (!added[index]) { continue; // a shared object takes no second slot
+        }
+        auto spec = other.impl_->derived[index];
+        if (spec) {
+            spec->handle = handles[index];
+            spec->object.id = object_id(directory.object(handles[index]));
+            spec->source = handles[spec->source.index];
+            if (spec->second_source.index != std::numeric_limits<std::size_t>::max()) {
+                spec->second_source = handles[spec->second_source.index];
+            }
+            for (auto& part : spec->gather) { part.object = handles[part.object.index]; }
+        }
+        impl_->derived.push_back(std::move(spec));
+        impl_->computed.push_back(other.impl_->computed[index]);
+        impl_->memory_resources.push_back(other.impl_->memory_resources[index]);
+        impl_->allow_prepacked.push_back(other.impl_->allow_prepacked[index]);
+        impl_->stored_alignments.push_back(other.impl_->stored_alignments[index]);
+    }
+    directory.payload_alignment = std::max(directory.payload_alignment, source.payload_alignment);
+    directory.format_version = std::max(directory.format_version, source.format_version);
+    impl_->entry_format_version = std::max(impl_->entry_format_version,
+                                           other.impl_->entry_format_version);
+    directory.payload_bytes = final_payload_bytes;
+    impl_->file_bytes = final_file_bytes;
+    impl_->geometries.resize(directory.objects.size());
+    const std::array<ArtifactId, 1> other_id{other.impl_->id};
+    impl_->id = combined_id(impl_->id, other_id);
+}
+
+void Reader::adopt_resource_bytes(std::span<const ResourceBytes> incoming) {
+    if (!impl_->gguf) {
+        throw ArtifactError(impl_->entry.string() +
+                            ": only an entry that lacks its own semantics takes resources it did not "
+                            "choose, and a `.ninfer` artifact carries its resources beside its weights");
+    }
+    auto& directory = impl_->directory;
+    // Validate the complete batch before changing the entry, so a missing component or a repeated role
+    // cannot leave half a frontend behind.
+    std::vector<std::string> ids;
+    for (const auto& resource : incoming) {
+        if (resource.component.empty() || resource.role.empty()) {
+            throw ArtifactError("an in-memory resource must name its component and role");
+        }
+        if (!directory.components.contains(resource.component)) {
+            throw ArtifactError(resource.component + ": no component of this entry takes resource " +
+                                resource.role);
+        }
+        const auto id = "resource/" + resource.component + "/" + resource.role;
+        if (directory.object_index.contains(id) || std::ranges::find(ids, id) != ids.end()) {
+            throw ArtifactError(id + ": the entry already holds an object with this id, or the batch "
+                                    "names it twice");
+        }
+        ids.push_back(id);
+        if (resource.bytes.empty()) {
+            throw ArtifactError(id + ": an in-memory resource is empty");
+        }
+    }
+    for (const auto& resource : incoming) {
+        const auto id = "resource/" + resource.component + "/" + resource.role;
+        ResourceObject object;
+        object.id       = id;
+        object.encoding = std::string(kRawBytesEncoding);
+        object.offset   = 0; // the Reader owns these bytes; no file holds them
+        object.bytes    = resource.bytes.size();
+        object.xxh3     = xxh3_64bits(resource.bytes);
 
         const auto handle = ObjectHandle{directory.objects.size()};
         directory.objects.emplace_back(std::move(object));
@@ -888,16 +1211,10 @@ void Reader::adopt_resources(std::span<const ResourceFile> incoming) {
         impl_->stored_alignments.push_back(kObjectAlignment);
         impl_->derived.emplace_back(std::nullopt);
         impl_->computed.emplace_back();
-        component->second.resources.emplace(file.role, handle);
-
-        window      = checked_add(window, size, "resource window");
-        added_bytes = checked_add(added_bytes, size, "resource bytes");
+        impl_->memory_resources.emplace_back(resource.bytes);
+        directory.components.at(resource.component).resources.emplace(resource.role, handle);
     }
-    if (!incoming.empty()) {
-        impl_->geometries.resize(directory.objects.size());
-        directory.payload_bytes = window;
-        impl_->file_bytes       = checked_add(impl_->file_bytes, added_bytes, "entry bytes with resources");
-    }
+    if (!incoming.empty()) { impl_->geometries.resize(directory.objects.size()); }
 }
 
 std::uint64_t Reader::file_bytes() const noexcept { return impl_->file_bytes; }
@@ -1000,6 +1317,11 @@ bool Reader::derived(ObjectHandle handle) const noexcept {
     return handle.index < impl_->derived.size() && impl_->derived[handle.index].has_value();
 }
 
+bool Reader::in_memory(ObjectHandle handle) const noexcept {
+    return handle.index < impl_->memory_resources.size() &&
+           impl_->memory_resources[handle.index].has_value();
+}
+
 SidecarMode Reader::sidecar_mode() const noexcept {
     return impl_->sidecar ? impl_->sidecar->mode() : SidecarMode::Off;
 }
@@ -1017,14 +1339,29 @@ const Bytes& Reader::computed_bytes(ObjectHandle handle) const {
     auto& cache = impl_->computed[handle.index];
     if (cache.empty()) {
         const auto& spec = *impl_->derived[handle.index];
-        cache            = derive_bytes(directory().tensor(handle), directory().tensor(spec.source),
-                             read_object(spec.source), spec.transform, spec.channels);
+            cache            = derive_bytes(directory().tensor(handle), directory().tensor(spec.source),
+                             read_object(spec.source), spec.transform, spec.channels, spec.gather,
+                             spec.second_source.index != std::numeric_limits<std::size_t>::max()
+                                 ? read_object(spec.second_source)
+                                 : std::span<const std::byte>{},
+                             spec.second_source.index != std::numeric_limits<std::size_t>::max()
+                                 ? &directory().tensor(spec.second_source)
+                                 : nullptr);
     }
     return cache;
 }
 
 void Reader::read_object_range(ObjectHandle handle, std::uint64_t logical_offset,
                                std::span<std::byte> destination) const {
+    if (in_memory(handle)) {
+        const auto& bytes = *impl_->memory_resources[handle.index];
+        if (logical_offset > bytes.size() || destination.size() > bytes.size() - logical_offset) {
+            throw ArtifactError(object_id(directory().object(handle)) +
+                                ": read range exceeds the in-memory resource");
+        }
+        std::memcpy(destination.data(), bytes.data() + logical_offset, destination.size());
+        return;
+    }
     if (derived(handle)) {
         // A computed object has no file range, which is why the materializer routes it the way it
         // routes a compressed one: the bytes come from the Reader, not from a positional read.

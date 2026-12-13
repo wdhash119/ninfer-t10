@@ -13,7 +13,9 @@
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "models/qwen3_5/load/gguf_plan.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "models/qwen4_exp/load/gguf_plan.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_profile.h"
 #include "ninfer/ops/argmax.h"
@@ -164,13 +166,14 @@ bool is_qwen4_exp_artifact(const std::filesystem::path& path) {
             effective = artifact::resolve_bundle(effective).base_artifact;
         } catch (const std::exception&) { return false; }
     }
-    if (effective.extension() != ".ninfer") { return false; }
+    if (effective.extension() != ".ninfer" && effective.extension() != ".gguf") { return false; }
     std::error_code error;
     if (!std::filesystem::is_regular_file(effective, error)) { return false; }
     std::optional<artifact::Reader> reader;
     try {
         reader.emplace(effective);
     } catch (const std::exception&) { return false; }
+    if (reader->gguf()) { return reader->gguf()->architecture() == "qwen4exp"; }
     if (models::qwen4_exp::is_ngram_table_artifact(*reader)) {
         throw std::invalid_argument(path.string() +
                                     " is a Qwen3.8-Flash-Next n-gram table, not a model; pass it "
@@ -184,10 +187,92 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");
     }
+    if (!options.gguf_hf_dir.empty()) {
+        throw std::invalid_argument("Qwen4Exp native GGUF uses its own metadata; --gguf-hf-dir "
+                                    "currently applies only to Qwen3.5");
+    }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
+    std::optional<artifact::ResolvedBundle> native_bundle;
+    auto weight_artifact = options.artifact_path;
+    if (artifact::is_gguf_bundle_path(weight_artifact)) {
+        const char* verify = std::getenv("NINFER_VERIFY_CHECKSUMS");
+        native_bundle = artifact::resolve_bundle(weight_artifact,
+                                                 verify != nullptr && verify[0] == '1');
+        weight_artifact = native_bundle->base_artifact;
+    }
+    const auto sidecar = models::qwen3_5::loading::gguf_sidecar_options(
+        models::load_options(options));
+    const auto check_shards = [](const artifact::Reader& entry,
+                                 const artifact::BundleComponent& component) {
+        if (component.shards.empty()) { return; }
+        if (!entry.gguf()) {
+            throw artifact::ArtifactError(component.path.string() + ": component is not GGUF");
+        }
+        if (!entry.gguf()->missing_shards().empty()) {
+            std::string missing;
+            for (const auto shard : entry.gguf()->missing_shards()) {
+                missing += (missing.empty() ? "" : ",") + std::to_string(shard);
+            }
+            throw artifact::ArtifactError(component.path.string() +
+                                          ": GGUF release is missing shard(s) " + missing);
+        }
+        if (entry.gguf()->declared_shard_count() != component.shards.size()) {
+            throw artifact::ArtifactError(component.path.string() +
+                                          ": manifest shard count differs from GGUF's declared count");
+        }
+        const auto records = entry.gguf()->file_records();
+        for (std::size_t index = 0; index < records.size(); ++index) {
+            const auto actual = std::filesystem::absolute(
+                component.path.parent_path() / records[index].path.value_or("")).lexically_normal();
+            const auto expected = std::filesystem::absolute(component.shards[index].path).lexically_normal();
+            if (actual != expected) {
+                throw artifact::ArtifactError(component.path.string() + ": manifest shard " +
+                                    std::to_string(index) + " is " + expected.string() +
+                                    ", but GGUF opens " + actual.string());
+            }
+        }
+    };
+    auto native_table = options.ngram_table.path;
+    std::string native_table_sha256;
+    if (!options.ngram_table.disabled && native_table.empty() && native_bundle) {
+        const auto role = native_bundle->components.contains("ple") ? "ple" : "ngram";
+        if (native_bundle->components.contains(role)) {
+            const auto& component = native_bundle->components.at(role);
+            artifact::Reader probe(component.path);
+            check_shards(probe, component);
+            native_table = component.path;
+            native_table_sha256 = component.sha256;
+        }
+    }
     // A loop adapter overlay joins the artifact's directory: its `loop` component replaces the
     // artifact's (artifact::Reader).
-    const artifact::Reader reader(options.artifact_path, all_artifact_overlays(options));
+    artifact::Reader reader(weight_artifact, all_artifact_overlays(options), sidecar);
+    if (native_bundle) { check_shards(reader, native_bundle->components.at("text")); }
+    models::qwen4_exp::adopt_qwen4exp_gguf(
+        reader, !options.ngram_table.disabled && native_table.empty());
+    const auto native_text_config = reader.directory().component("text").config;
+    if (native_bundle) {
+        const auto adopt_component = [&](const std::string& role) {
+            artifact::Reader component(native_bundle->components.at(role).path, {}, sidecar);
+            check_shards(component, native_bundle->components.at(role));
+            return component;
+        };
+        if (options.enable_vision && native_bundle->components.contains("vision")) {
+            auto vision = adopt_component("vision");
+            vision.adopt_plan(models::qwen4_exp::plan_qwen4exp_vision(vision));
+            vision.adopt_resource_bytes(models::qwen4_exp::native_qwen4exp_vision_frontend(*vision.gguf()));
+            reader.adopt_entry(vision);
+        }
+        const auto mtp_role = native_bundle->components.contains("mtp") ? "mtp" : "draft";
+        if (options.speculative.backend == SpeculativeBackend::Mtp &&
+            native_bundle->components.contains(mtp_role)) {
+            auto mtp = adopt_component(mtp_role);
+            mtp.adopt_plan(models::qwen4_exp::plan_qwen4exp_mtp(mtp, native_text_config));
+            const std::vector<std::string> shared{"output.weight", "token_embd.weight",
+                                                  "per_layer_token_embd.weight"};
+            reader.adopt_entry(mtp, shared, "mtp/");
+        }
+    }
     const auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
     // Qwen3.8-Flash-Next, Qwen4-35B-A3B or dense Qwen4, in messages.
     const std::string family = models::qwen4_exp::family_name(text);
@@ -343,8 +428,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         .dedupe       = table.dedupe};
     if (!table.disabled && has_ple) {
         ngram = models::qwen4_exp::ngram_table_source(
-            reader, options.artifact_path, text, table.path,
-            table.residency == NgramResidency::RamHot && table.hot_profile.empty());
+            reader, weight_artifact, text, native_table,
+            table.residency == NgramResidency::RamHot && table.hot_profile.empty(), native_table_sha256);
         if (ngram->table_digest != ngram->model_digest ||
             ngram->table_format != ngram->model_format) {
             publish_diagnostic(
@@ -456,6 +541,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     };
     executor.prefill_chunk = chunk_of(options.prefill_chunk ? options.prefill_chunk : 1024);
     instance->ngram_table_digest = ngram ? ngram->table_digest : std::string();
+    const std::string ngram_format = ngram ? ngram->table_format : std::string();
     executor.ngram           = std::move(ngram);
     executor.ngram_read      = std::move(ngram_read);
     executor.iq1m_matrix     = options.iq1m_expert_matrix;
@@ -531,7 +617,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     instance->free_after_startup = free_bytes();
     std::string table_place      = has_ple ? "off" : "not used (no PLE layers)";
     if (!table.disabled && has_ple) {
-        const std::string file = table.path.empty() ? "the artifact" : "its table artifact";
+        const std::string file = native_table.empty() ? "the artifact" : "its table artifact";
         const std::string io   = table.io == NgramIo::Direct   ? " (direct I/O)"
                                  : table.io == NgramIo::Mapped ? " (mapped)"
                                                                : "";
@@ -542,6 +628,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                       : table.residency == NgramResidency::RamHot
                           ? "hot rows in RAM (" + resident + "), the rest read from " + file + io
                           : "read from " + file + io + ", row cache capacity " + resident;
+        if (!ngram_format.empty()) { table_place += ", format " + ngram_format; }
     }
     // Host experts the pinned block could not all hold run as disk experts, each copied from its
     // pinned bytes where the block holds it.

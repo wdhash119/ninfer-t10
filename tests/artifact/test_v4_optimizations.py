@@ -5,17 +5,16 @@ from __future__ import annotations
 
 import hashlib
 import os
-from pathlib import Path
-import struct
 import subprocess
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from tools.artifact.bundle import create_bundle, load_bundle
-from tools.artifact.compression import compress_block, decompress_block
 from tools.artifact.framing import HUGEPAGE_ALIGNMENT, PAYLOAD_ALIGNMENT
 from tools.artifact.reader import Artifact
-from tools.artifact.schema import ArtifactError, compact_bindings_and_uses
+from tools.artifact.schema import ArtifactError
 from tools.artifact.v4_writer import ArtifactV4Writer
 from tools.artifact.xxh3 import Xxh3Stream, xxh3_64bits
 
@@ -53,9 +52,8 @@ def test_seekable_zstd_and_lz4_roundtrip_and_corruption(tmp_path: Path):
         data[PAYLOAD_ALIGNMENT + 10] ^= 0xFF
         p_bad = tmp_path / f"comp_{codec}_bad.ninfer"
         p_bad.write_bytes(data)
-        with Artifact(p_bad) as art_bad:
-            with pytest.raises((ArtifactError, RuntimeError, ValueError)):
-                art_bad.verify_all()
+        with Artifact(p_bad) as art_bad, pytest.raises((ArtifactError, RuntimeError, ValueError)):
+            art_bad.verify_all()
 
 
 def _build_synthetic_v4_bundle(tmp_path: Path) -> Path:
@@ -237,15 +235,28 @@ def _build_synthetic_v4_bundle(tmp_path: Path) -> Path:
         {"text": text_path, "ple": ple_path},
         name="synthetic-v4-test",
     )
-    # Create a second bundle sharing the exact same PLE file to verify content-addressed dedup!
+    # A second bundle over the same sources gets its own readable names but no second copy of the
+    # bytes: both bundles' component files are hard links to the same two inodes.
     bundle2_path = tmp_path / "synthetic2.ninfer-bundle"
     create_bundle(
         bundle2_path,
         {"text": text_path, "ple": ple_path},
         name="synthetic-v4-test-2",
     )
-    blobs = list((tmp_path / "blobs" / "sha256").glob("*.ninfer"))
-    assert len(blobs) == 2, f"expected 2 deduplicated blobs, got {len(blobs)}"
+    first = load_bundle(bundle_path)
+    second = load_bundle(bundle2_path)
+    assert {entry["path"] for entry in first["components"].values()} == {
+        "synthetic-v4-test-text.ninfer",
+        "synthetic-v4-test-ple.ninfer",
+    }
+    assert {entry["path"] for entry in second["components"].values()} == {
+        "synthetic-v4-test-2-text.ninfer",
+        "synthetic-v4-test-2-ple.ninfer",
+    }
+    for role in ("text", "ple"):
+        same_inode = os.stat(tmp_path / first["components"][role]["path"]).st_ino
+        assert os.stat(tmp_path / second["components"][role]["path"]).st_ino == same_inode
+        assert first["components"][role]["sha256"] == second["components"][role]["sha256"]
     return bundle_path
 
 

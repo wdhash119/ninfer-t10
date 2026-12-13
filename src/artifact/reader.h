@@ -105,13 +105,43 @@ public:
     // different path is two answers to one question. The component must already exist, because a resource
     // belongs to a component and a plan is what states the components. A file that is absent, or empty, or
     // not readable whole is refused by name -- a tokenizer that silently is not there is a model that
-    // starts and cannot read its own prompts.
+    // starts and cannot read its own prompts. Nothing is adopted unless every file is readable, so the
+    // entry does not end up holding half a frontend.
     void adopt_resources(std::span<const ResourceFile> files);
+
+    // A resource whose bytes a caller already holds: the frontend a model synthesises from a release's
+    // own metadata (`models/qwen3_5/load/gguf_native.h`) rather than files a checkpoint happens to
+    // carry. It becomes the same kind of object a `ResourceFile` becomes -- one resource object of the
+    // component, under the checksum of its bytes, readable positionally and through the Binder -- but it
+    // belongs to no file: the Reader keeps the bytes for the life of the entry, which is what the frontend
+    // needs of them, and `directory().files` stays the list of files the load actually reads.
+    //
+    // The same refusals as `adopt_resources` apply: only an entry that lacks its own semantics, an
+    // existing component, a role no other resource of it fills, and bytes that are not empty.
+    struct ResourceBytes {
+        std::string component; // the component that takes the resource ("text")
+        std::string role;      // the name the loader asks that resource by ("tokenizer.json")
+        Bytes bytes;           // the resource itself, which the entry keeps alive
+    };
+    void adopt_resource_bytes(std::span<const ResourceBytes> resources);
+
+    // Merge another already-adopted entry into this one. The other entry's objects, file records,
+    // computed bytes and in-memory resources keep their own storage; handles are shifted, and its file
+    // paths are made absolute before joining this entry's logical payload. Components, bindings and
+    // Uses must not collide. Object ids collide only under an explicit shared alias, or are retained
+    // under `collision_prefix` (for example an independent Q8 MTP beside the text's Q5 block).
+    void adopt_entry(const Reader& other, std::span<const std::string> shared_objects = {},
+                     std::string_view collision_prefix = {});
 
     // Whether the object's bytes are computed from another object's rather than read from a file, in
     // which case it has no file range and cannot be mapped or read positionally. A weight the sidecar
-    // already holds is not computed: it sits in a file, and reads like any other weight of one.
+    // already holds is not computed: it sits in a file, and reads like any other weight of one. A
+    // resource adopted from bytes is not computed either -- it is stated, not derived -- and it belongs
+    // to no file, which its object offset says: zero, like a computed object's, because no file holds it.
     [[nodiscard]] bool derived(ObjectHandle handle) const noexcept;
+
+    // Whether the object is a resource whose bytes this Reader holds in memory rather than in a file.
+    [[nodiscard]] bool in_memory(ObjectHandle handle) const noexcept;
 
     // What the sidecar is doing about this entry, and what it did. A cold cache and an unused one look
     // the same from the model's side, and these are how the two are told apart.

@@ -61,6 +61,32 @@ def main() -> None:
     parser.add_argument("--json", action="store_true", help="emit one JSON object")
     args = parser.parse_args()
 
+    if args.artifact.suffix == ".gguf-bundle":
+        manifest = load_bundle(args.artifact, verify=args.verify)
+        details = {
+            role: {
+                "path": component["path"],
+                "sha256": component.get("sha256"),
+                "xxh3": component.get("xxh3"),
+                "bytes": component["bytes"],
+                "shards": len(component.get("shards", [])),
+            }
+            for role, component in manifest["components"].items()
+        }
+        print(json.dumps({
+            "bundle": str(args.artifact),
+            "format": manifest["format"],
+            "name": manifest.get("name"),
+            "verified": args.verify,
+            "total_bytes": sum(
+                shard["bytes"]
+                for component in manifest["components"].values()
+                for shard in component.get("shards", [component])
+            ),
+            "components": details,
+        }, ensure_ascii=False, indent=2))
+        return
+
     if args.artifact.suffix == ".ninfer-bundle":
         manifest = load_bundle(args.artifact, verify=args.verify)
         base_dir = args.artifact.parent

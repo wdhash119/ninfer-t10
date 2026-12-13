@@ -5659,6 +5659,29 @@ int test_qwen4_reasoning_close() {
     return failures;
 }
 
+int test_sha256_stream() {
+    int failures = 0;
+    for (const std::size_t length : std::array<std::size_t, 8>{0, 1, 55, 56, 63, 64, 65, 1000}) {
+        std::vector<std::uint8_t> input(length);
+        for (std::size_t index = 0; index < length; ++index) {
+            input[index] = static_cast<std::uint8_t>(index * 17U + length);
+        }
+        const auto expected = ninfer::models::qwen3_5::frontend::sha256(input);
+        for (const std::size_t step : std::array<std::size_t, 6>{1, 7, 63, 64, 65, 1000}) {
+            ninfer::models::qwen3_5::frontend::Sha256Stream stream;
+            stream.update({});
+            for (std::size_t offset = 0; offset < length; offset += step) {
+                const auto count = std::min(step, length - offset);
+                stream.update(std::span<const std::uint8_t>(input.data() + offset, count));
+            }
+            const auto actual = stream.finish();
+            failures += check(actual == expected,
+                              "streaming SHA-256 differs from the one-shot implementation");
+        }
+    }
+    return failures;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--generated-history-only") {
         return test_generated_history_boundaries() == 0 ? 0 : 1;
@@ -5667,6 +5690,7 @@ int main(int argc, char** argv) {
     const FrontendResources owned = resources();
     const Frontend frontend       = make_frontend(owned);
     int failures                  = 0;
+    failures += test_sha256_stream();
     if (argc == 2 && std::string_view(argv[1]) == "--tool-output-only") {
         failures += test_tool_open_suppression();
         failures += test_constrained_tool_output();

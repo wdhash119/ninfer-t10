@@ -225,8 +225,9 @@ converts with zero rows up to whole 128-row tiles and drafts with MTP or context
 
 ### A release loaded in place
 
-An artifact is not the only way to serve a release. `--artifact models/Qwen3.8-27B-Q4_K.gguf
---gguf-hf-dir models/Qwen3.8-27B` opens the release itself: the Reader maps each shard where it lies, a
+An artifact is not the only way to serve a release. `--artifact models/Qwen3.8-27B-Q4_K.gguf`
+opens the release itself: complete supported Qwen3.5 and Qwen4Exp metadata supplies config and
+frontend resources natively, the Reader maps each shard where it lies, a
 plan turns the release's tensors into the parameters the Engine reads -- query split from gate where the
 exporter interleaved them per head, the value heads gathered out of their tiled order -- and the weights
 the release stores in a form the model does not read are computed as the entry opens. No byte of the
@@ -234,21 +235,54 @@ release is written, and no file appears beside it; `--sidecar DIR` keeps those c
 each, and the next load reads them instead of computing them
 ([maintainer/artifact-container.md](maintainer/artifact-container.md)).
 
-An artifact is what a release lacks around its bytes, and the plan supplies both kinds: the parameters
-the Engine reads, and -- from the same `--gguf-hf-dir` directory -- the tokenizer, chat template and
-generation config, which enter as files of the entry and are read and checksummed like any other object
-of it. A text release therefore loads and starts, dense or routed. A routed one needs nothing the
+For Qwen3.5, `--gguf-hf-dir DIR` remains an explicit config/frontend override for a matching
+nonstandard checkpoint. Its `config.json` is read the way `tools/convert/qwen3_5.py` does: a
+`...ForConditionalGeneration` checkpoint keeps its text fields one
+level down in `text_config`, a checkpoint with no `layer_types` takes the release's own
+`qwen35.full_attention_interval`, `rms_norm_eps` and the rotation parameters fall back to the
+converter's defaults, and the members this model has no field for (`dtype`, `attention_bias`,
+`mrope_interleaved` and the like) are read for what they must not say rather than carried. A checkpoint
+whose activation is not SiLU, whose attention carries a bias, whose output gate is absent, whose rotation
+is scaled or whose mamba state is not F32 words is refused rather than served as a model it does not
+describe.
+
+The plan supplies the parameters and the native frontend constructed from the release's own metadata;
+the Reader owns those resource bytes and checksums them like other objects. An optional HF override
+instead adopts its tokenizer, chat template and generation config from absolute files. A text release
+therefore loads and starts, dense or routed, without an HF checkpoint. A routed one needs nothing the
 release does not already carry: the loader reads one parameter per expert, and the release keeps an
 expert-major bank per projection, each expert's rows in one contiguous run of it -- so an expert's
 gate, up and down are selections of rows, read through the same positional ranges a host- or
 disk-resident expert is streamed through, while the router, the shared expert's score and the shared
-expert are whole objects. Nothing of a release is converted, and nothing of the checkpoint is copied.
+expert are whole objects. The original release is never rewritten.
 
 What is left is what no plan of ours can express, and it is refused by name rather than half-loaded --
-convert those with the matching recipe and `--model CHECKPOINT` (above). A control quantised where the
-Engine wants BF16 words; a vocabulary the exporter condensed below what the config indexes, whose missing
-rows are padding and not file bytes; and the components a release cannot carry at all: MTP, DFlash2,
-Vision, `dflash2`/`proposal`, n-gram tables, overlays.
+convert those with the matching recipe and `--model CHECKPOINT` (above): a control quantised where the
+Engine wants BF16 words (`ssm_alpha`/`ssm_beta` in a block format, or an absent `ssm_dt.bias`); a table
+with *more* rows than the model indexes, which is a different index space rather than a table missing
+padding; a weight no parameter of the model reads; and components without a native plan, including
+DFlash2, DSpine and loop overlays. Qwen4Exp Vision, independent MTP and PLE GGUFs are supported as
+separately planned roles of a self-contained `.gguf-bundle`; see
+[weight-files.md](weight-files.md#9-gguf-bundle免-hf-的原生完整产品).
+
+Two things that used to be on that list are not. A vocabulary the exporter condensed below what the
+config indexes is padded as the entry opens: the rows between the release's last row and the model's
+index space are zeros no selection of stored bytes can state, so the table is a computed object of the
+source's own format and layout -- every row that does exist stays one positional read of the shard, and
+only the padding is computed. A control the exporter left in F16 or F32 words is the same value in
+another width, so it arrives as the BF16 words the Engine reads, rounded the way torch rounds it.
+
+One capability a release read where it lies does not get: the persistent disk KV tier.
+`--disk-kv-path` names the directories it keeps KV and draft state in after the artifact's id, and a
+GGUF's id is structural -- architecture, tensor count, shard lengths -- not a digest of its weights. Two
+releases converted from checkpoints of one shape therefore share that id, and one could restore another's
+KV prefixes and endpoints after a restart. Making the id content-addressed means hashing every
+weight, which is a full read of the release on every load, so the pair is refused at startup with the
+reason and the alternatives: convert the release with the matching recipe and serve the `.ninfer`, or
+run without `--disk-kv-path`. The Device and Host tiers, and a cache that does not outlive the run, are
+unaffected. The sidecar meets the same weakness and answers it rather than refusing: a computed weight's
+key carries the bytes of the source it was computed from, so two releases that share a container id never
+exchange a copy ([the container's sidecar](maintainer/artifact-container.md)).
 
 ## Measurements
 

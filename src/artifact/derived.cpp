@@ -132,16 +132,34 @@ std::string_view derived_transform_name(DerivedTransform transform) noexcept {
     case DerivedTransform::TiledColumns: return "tiled_columns";
     case DerivedTransform::CastWidth:    return "cast_width";
     case DerivedTransform::PadRows:      return "pad_rows";
+    case DerivedTransform::PermuteHeads: return "permute_heads";
+    case DerivedTransform::LogNegateHeads: return "log_negate_heads";
+    case DerivedTransform::GatherRows:  return "gather_rows";
+    case DerivedTransform::GatherColumns: return "gather_columns";
+    case DerivedTransform::Concatenate: return "concatenate";
     }
     return "unknown";
 }
 
 std::string DerivedObject::identity() const {
     const auto name = derived_transform_name(transform);
+    if (transform == DerivedTransform::GatherRows ||
+        transform == DerivedTransform::GatherColumns) {
+        std::string out(name);
+        for (const auto& part : gather) {
+            out += ":" + std::to_string(part.begin) + "-" + std::to_string(part.end);
+        }
+        return out;
+    }
+    if (transform == DerivedTransform::Concatenate) {
+        return std::string(name) + ":v1:" + std::to_string(channels.key_rows);
+    }
     // The two head-order gathers are functions of these widths, so a cached copy of their bytes is only
     // reusable for the same ones; the element-wise transforms are not.
     if (transform != DerivedTransform::UntileTaps &&
-        transform != DerivedTransform::TiledColumns) {
+        transform != DerivedTransform::TiledColumns &&
+        transform != DerivedTransform::PermuteHeads &&
+        transform != DerivedTransform::LogNegateHeads) {
         return std::string(name) + ":v1";
     }
     return std::string(name) + ":v1:" + std::to_string(channels.key_rows) + ':' +
@@ -154,8 +172,189 @@ bool derived_reads_source(DerivedTransform transform) noexcept {
 
 Bytes derive_bytes(const TensorObject& object, const TensorObject& source,
                    std::span<const std::byte> source_bytes, DerivedTransform transform,
-                   const DerivedChannels& widths) {
+                   const DerivedChannels& widths, std::span<const Part> gather,
+                   std::span<const std::byte> second_source_bytes,
+                   const TensorObject* second_source) {
     const auto name = derived_transform_name(transform);
+
+    if (transform == DerivedTransform::Concatenate) {
+        const auto from = describe_tensor(source, false, 1);
+        const auto to   = describe_tensor(object, false, 1);
+        if (second_source == nullptr) {
+            refuse(std::string(object.id) + ": concatenate needs the second source's tensor metadata");
+        }
+        const auto second = describe_tensor(*second_source, false, 1);
+        if (object.layout != source.layout || second_source->format != source.format ||
+            second_source->layout != source.layout || source_bytes.size() != from.bytes ||
+            second_source_bytes.size() != second.bytes || second_source_bytes.empty() ||
+            to.elements != from.elements + second.elements) {
+            refuse(std::string(object.id) + ": concatenate needs two sources with matching format, "
+                   "layout and declared total elements/bytes");
+        }
+        const auto block = widths.key_rows;
+        if (block != 0 && (from.elements != second.elements || from.elements % block != 0)) {
+            refuse(std::string(object.id) + ": interleaved concatenate needs equal sources and whole "
+                   "interleave blocks");
+        }
+        const auto location = [&](std::uint64_t index) {
+            if (block == 0) {
+                return index < from.elements
+                           ? std::pair{true, index}
+                           : std::pair{false, index - from.elements};
+            }
+            const auto run = index / block;
+            return std::pair{run % 2 == 0, (run / 2) * block + index % block};
+        };
+        if (object.format == source.format) {
+            if (to.bytes != source_bytes.size() + second_source_bytes.size()) {
+                refuse(std::string(object.id) + ": concatenate's declared total bytes disagree");
+            }
+            Bytes out(static_cast<std::size_t>(to.bytes));
+            if (block == 0) {
+                std::memcpy(out.data(), source_bytes.data(), source_bytes.size());
+                std::memcpy(out.data() + source_bytes.size(), second_source_bytes.data(),
+                            second_source_bytes.size());
+            } else {
+                if (from.layout != QuantLayout::Contiguous || from.bytes % from.elements != 0) {
+                    refuse(std::string(object.id) + ": interleave needs whole contiguous words");
+                }
+                const auto word_bytes = from.bytes / from.elements;
+                for (std::uint64_t index = 0; index < to.elements; ++index) {
+                    const auto [first, source_index] = location(index);
+                    const auto& input = first ? source_bytes : second_source_bytes;
+                    std::memcpy(out.data() + index * word_bytes,
+                                input.data() + source_index * word_bytes, word_bytes);
+                }
+            }
+            return out;
+        }
+        if (from.format != QType::FP16 || to.format != QType::BF16) {
+            refuse(std::string(object.id) + ": concatenate can preserve the source format or cast "
+                   "F16 to BF16, not other format pairs");
+        }
+        if (to.bytes != source_bytes.size() + second_source_bytes.size()) {
+            refuse(std::string(object.id) + ": concatenate's BF16 byte count disagrees with its sources");
+        }
+        Bytes out(static_cast<std::size_t>(to.bytes));
+        for (std::uint64_t index = 0; index < to.elements; ++index) {
+            const auto [first, source_index] = location(index);
+            const auto& input = first ? source_bytes : second_source_bytes;
+            put_bf16(out, index, f16_at(input, source_index));
+        }
+        return out;
+    }
+
+    if (transform == DerivedTransform::GatherRows) {
+        const auto from = describe_tensor(source, false, 1);
+        const auto to   = describe_tensor(object, false, 1);
+        const auto from_columns = from.shape.size() == 1 ? 1 : from.shape[1];
+        const auto to_columns = to.shape.size() == 1 ? 1 : to.shape[1];
+        const bool same_format = object.format == source.format;
+        const bool cast_words = from.format == QType::FP16 || from.format == QType::FP32;
+        if ((!same_format && (!cast_words || to.format != QType::BF16)) ||
+            object.layout != source.layout || from.shape.size() > 2 || to.shape.size() > 2 ||
+            from_columns != to_columns || from.shape[0] == 0 || gather.empty()) {
+            refuse(std::string(object.id) + ": gather_rows needs a non-empty list of row runs of a "
+                   "vector/matrix with matching row width, layout, and either the same format or "
+                   "an F16/F32 to BF16 cast");
+        }
+        if (source_bytes.size() != from.bytes) {
+            refuse(std::string(source.id) + ": " + std::to_string(source_bytes.size()) +
+                   " bytes were read, and the object declares " + std::to_string(from.bytes));
+        }
+        const auto row_bytes = from.shape.size() == 1 ? from.bytes / from.elements
+                                                       : from.code_bytes_per_row;
+        std::uint64_t elements = 0;
+        for (const auto& part : gather) {
+            if (part.begin >= part.end || part.end > from.elements) {
+                refuse(std::string(object.id) + ": a gather range ends past the source's last element");
+            }
+            if (part.begin % to_columns != 0 || (part.end - part.begin) % to_columns != 0) {
+                refuse(std::string(object.id) + ": a gather range does not begin and end on whole rows");
+            }
+            elements = artifact::checked_add(elements, part.end - part.begin, "gathered elements");
+        }
+        if (elements % to_columns != 0) {
+            refuse(std::string(object.id) + ": gathered elements are not whole rows");
+        }
+        const auto rows = elements / to_columns;
+        const auto target_row_bytes = same_format ? row_bytes : to_columns * 2;
+        if (to.shape[0] != rows || to.bytes != rows * target_row_bytes) {
+            refuse(std::string(object.id) + ": gathered rows and declared shape/bytes disagree: " +
+                   std::to_string(row_bytes) + " source bytes/row, " + std::to_string(rows) +
+                   " selected rows, " + std::to_string(to.shape[0]) +
+                   " declared rows, " + std::to_string(to.bytes) + " declared bytes, expected " +
+                   std::to_string(rows * target_row_bytes));
+        }
+        Bytes out(static_cast<std::size_t>(to.bytes));
+        std::size_t destination = 0;
+        for (const auto& part : gather) {
+            const auto bytes = (part.end - part.begin) / to_columns * row_bytes;
+            if (same_format) {
+                std::memcpy(out.data() + destination,
+                            source_bytes.data() + part.begin / to_columns * row_bytes, bytes);
+            } else {
+                for (std::uint64_t index = part.begin; index < part.end; ++index) {
+                    const auto value = from.format == QType::FP32
+                                           ? f32_at(source_bytes, index)
+                                           : f16_at(source_bytes, index);
+                    put_bf16(out, destination / 2 + index - part.begin, value);
+                }
+            }
+            destination += same_format ? bytes : (part.end - part.begin) * 2;
+        }
+        if (destination != to.bytes) {
+            refuse(std::string(object.id) + ": gather_rows did not fill its declared output");
+        }
+        return out;
+    }
+
+    if (transform == DerivedTransform::GatherColumns) {
+        const auto from = describe_tensor(source, false, 1);
+        const auto to   = describe_tensor(object, false, 1);
+        if (object.format != source.format || object.layout != source.layout ||
+            from.shape.size() != 2 || to.shape.size() != 2 || from.shape[0] != to.shape[0] ||
+            gather.empty()) {
+            refuse(std::string(object.id) + ": gather_columns needs column intervals of one matrix");
+        }
+        if (source_bytes.size() != from.bytes) {
+            refuse(std::string(source.id) + ": " + std::to_string(source_bytes.size()) +
+                   " bytes were read, and the object declares " + std::to_string(from.bytes));
+        }
+        const auto row_bytes = from.code_bytes_per_row;
+        std::uint64_t columns = 0;
+        for (const auto& part : gather) {
+            if (part.begin >= part.end || part.end > from.shape[1]) {
+                refuse(std::string(object.id) + ": a column interval ends past the source's last column");
+            }
+            const auto begin_bytes = artifact::checked_mul(part.begin, row_bytes, "column begin bytes");
+            const auto interval_bytes = artifact::checked_mul(part.end - part.begin, row_bytes,
+                                                              "column interval bytes");
+            if (begin_bytes % from.shape[1] != 0 || interval_bytes % from.shape[1] != 0) {
+                refuse(std::string(object.id) + ": a column interval splits the format's element/block");
+            }
+            columns = artifact::checked_add(columns, part.end - part.begin, "gathered columns");
+        }
+        if (to.shape[1] != columns || to.bytes != from.shape[0] * columns * row_bytes / from.shape[1]) {
+            refuse(std::string(object.id) + ": gathered columns and declared shape/bytes disagree");
+        }
+        Bytes out(static_cast<std::size_t>(to.bytes));
+        const auto target_row_bytes = to.shape[1] * row_bytes / from.shape[1];
+        std::uint64_t destination_in_row = 0;
+        for (const auto& part : gather) {
+            const auto bytes = (part.end - part.begin) * row_bytes / from.shape[1];
+            for (std::uint64_t row = 0; row < from.shape[0]; ++row) {
+                std::memcpy(out.data() + row * target_row_bytes + destination_in_row,
+                            source_bytes.data() + row * row_bytes + part.begin * row_bytes / from.shape[1],
+                            bytes);
+            }
+            destination_in_row += bytes;
+        }
+        if (destination_in_row != target_row_bytes) {
+            refuse(std::string(object.id) + ": gather_columns did not fill each declared output row");
+        }
+        return out;
+    }
 
     // `PadRows` appends rows the release does not hold. What it copies is already in the form the model
     // reads -- a condensed vocabulary table is a table, quantised however its exporter chose -- so the
@@ -163,6 +362,14 @@ Bytes derive_bytes(const TensorObject& object, const TensorObject& source,
     // this branch sits above the produced-format decision every other transform shares, and why the byte
     // arithmetic here is in rows rather than in words: for a block format, words are not a thing.
     if (transform == DerivedTransform::PadRows) {
+        // A source that declares no rows has no row width to append padding at and no row to copy.
+        // The arithmetic below is in rows -- `bytes % rows` is the width a row occupies -- so it is
+        // refused here, before anything divides by the row count. (`describe_tensor` refuses a zero
+        // dimension too, with a message about the shape; this one says what the padding needed.)
+        if (source.shape.size() == 2 && source.shape[0] == 0) {
+            refuse(std::string(source.id) + ": pad_rows appends rows to a table, and this source holds "
+                   "no rows at all");
+        }
         const auto from = describe_tensor(source, false, 1);
         const auto to   = describe_tensor(object, false, 1);
         if (object.format != source.format || object.layout != source.layout) {
@@ -200,7 +407,9 @@ Bytes derive_bytes(const TensorObject& object, const TensorObject& source,
     }
 
     const auto produced_format =
-        transform == DerivedTransform::LogNegate    ? QType::FP32
+        transform == DerivedTransform::LogNegate ||
+        transform == DerivedTransform::PermuteHeads ||
+        transform == DerivedTransform::LogNegateHeads ? QType::FP32
         : transform == DerivedTransform::TiledColumns ? QType::INT32
                                                       : QType::BF16;
     const WeightGeometry target = require_words(object, produced_format, name);
@@ -316,6 +525,45 @@ Bytes derive_bytes(const TensorObject& object, const TensorObject& source,
             for (std::uint64_t tap = 0; tap < taps; ++tap) {
                 put_bf16(out, tap * from.shape[0] + channel,
                          f32_at(source_bytes, static_cast<std::size_t>(stored * taps + tap)));
+            }
+        }
+        return out;
+    }
+
+    if (transform == DerivedTransform::PermuteHeads ||
+        transform == DerivedTransform::LogNegateHeads) {
+        if (widths.head_rows == 0 || widths.value_heads == 0 ||
+            widths.key_rows % widths.head_rows ||
+            widths.value_heads % (widths.key_rows / widths.head_rows)) {
+            refuse(std::string(object.id) +
+                   ": its value heads are not a whole number of key heads, so there is no head order "
+                   "to restore");
+        }
+        if (target.elements != from.elements ||
+            from.elements != widths.value_heads * widths.head_rows) {
+            refuse(std::string(object.id) + ": " + std::string(source.id) + " holds " +
+                   std::to_string(from.elements) + " words, and the widths name " +
+                   std::to_string(widths.value_heads * widths.head_rows));
+        }
+        const auto key_heads = widths.key_rows / widths.head_rows;
+        const auto per_key   = widths.value_heads / key_heads;
+        Bytes out(static_cast<std::size_t>(target.bytes));
+        for (std::uint64_t head = 0; head < widths.value_heads; ++head) {
+            const auto stored = (head % per_key) * key_heads + head / per_key;
+            for (std::uint64_t row = 0; row < widths.head_rows; ++row) {
+                const auto source_index = stored * widths.head_rows + row;
+                const auto target_index = head * widths.head_rows + row;
+                const auto value = f32_at(source_bytes, static_cast<std::size_t>(source_index));
+                if (transform == DerivedTransform::LogNegateHeads) {
+                    if (!(value < 0.0f)) {
+                        refuse(std::string(object.id) + ": " + std::string(source.id) +
+                               " stores -exp(A_log), and element " + std::to_string(source_index) +
+                               " is " + std::to_string(value));
+                    }
+                    put_f32(out, static_cast<std::size_t>(target_index), std::log(-value));
+                } else {
+                    put_f32(out, static_cast<std::size_t>(target_index), value);
+                }
             }
         }
         return out;

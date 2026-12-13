@@ -52,18 +52,22 @@ struct GgufDensePlan {
 // intermediate rows, which are contiguous and untiled.
 //
 // `hf_config_json` is the checkpoint's `config.json`, which the release does not replace: a GGUF's
-// metadata names widths and head counts, but the norm epsilon, the RoPE parameters, the layer types
-// and the tied-or-untied answer come from the config, and NInfer's text config is that same shape.
-// The two are checked against each other where both speak, so a config paired with the wrong release
-// fails here instead of producing a model that computes nonsense.
+// metadata names widths and head counts, but the norm epsilon, the RoPE parameters, the layer pattern
+// and the tied-or-untied answer come from the config. That file is a Hugging Face config and the
+// loader reads the canonical text config an artifact states, so it is mapped first -- the architecture
+// names this family in, the text fields a multimodal checkpoint nests one level down, the defaults a
+// checkpoint may leave out, and the values this model's mathematics fixes rather than carries
+// (`normalize_checkpoint_config`). The two are checked against each other where both speak, so a
+// config paired with the wrong release fails here instead of producing a model that computes nonsense.
 //
 // Throws `artifact::ArtifactError` when the container is not a Qwen3.5 GGUF, or when a tensor it needs
 // is absent or shaped for another geometry. Parameters whose stored values are not the
 // values the model reads, and where no selection of rows can say them -- the `1 + w` norms, `ssm_a`'s
-// logarithm, a conv1d stored channel-last with its value heads tiled -- are bound to computed objects.
-// What is left in `deferred` is what no host computation at load time can supply: `ssm_out`'s tiled
-// input columns, which need an auxiliary the release does not contain; a control quantised where the
-// Engine wants BF16 words; and a condensed vocabulary padded past the file's last row.
+// logarithm, a conv1d stored channel-last with its value heads tiled -- are bound to computed objects,
+// as are the two that are not stored at all: the column array `ssm_out`'s tiled rows are gathered
+// through, and a condensed table's padding rows. What is left in `deferred` is what no host
+// computation at load time can supply: a control quantised where the Engine wants BF16 words, a table
+// with more rows than the model indexes, and a weight no parameter of the model reads.
 [[nodiscard]] GgufDensePlan plan_dense_gguf(const artifact::Reader& reader,
                                             std::string_view hf_config_json);
 

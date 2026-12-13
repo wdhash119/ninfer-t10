@@ -38,8 +38,8 @@ struct ServeOptions {
     std::string build_toolchain;
     std::string artifact_path;
     std::filesystem::path chat_template_path;
-    // A `.gguf` model: the checkpoint directory whose config.json is the model's config. Required for a
-    // release, which states widths and head counts and nothing else about the model.
+    // Optional Qwen3.5 GGUF config/frontend override. Complete supported releases use native metadata;
+    // a nonstandard Qwen3.5 release can explicitly name its matching checkpoint here.
     std::filesystem::path gguf_hf_dir;
     // Where the weights a release load computes are kept between loads (--sidecar, --sidecar-mode).
     // See ninfer::SidecarMode.

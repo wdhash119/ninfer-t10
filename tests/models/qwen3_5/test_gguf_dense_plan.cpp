@@ -18,6 +18,7 @@
 // Links ninfer_model_loading (which links ninfer_artifact and ninfer_core).
 
 #include "artifact/binder.h"
+#include "artifact/derived.h"
 #include "artifact/fixture.h"
 #include "artifact/gguf_fixture.h"
 #include "artifact/reader.h"
@@ -26,6 +27,7 @@
 #include "models/qwen3_5/config.h"
 #include "models/qwen3_5/load/gguf_plan.h"
 #include "models/qwen3_5/load.h"
+#include "text/unicode.h"
 
 #include <algorithm>
 #include <cmath>
@@ -59,6 +61,8 @@ constexpr std::uint64_t kHidden = 64, kVocab = 96, kLayers = 2, kIntermediate = 
 constexpr std::uint64_t kHeads = 2, kKvHeads = 1, kHeadDim = 16;
 constexpr std::uint64_t kKeyHeads = 2, kValueHeads = 4, kGdnHeadDim = 8, kTaps = 4;
 constexpr std::uint64_t kInterval = 2; // the last block of each pair runs full attention
+constexpr std::uint32_t kFixtureVocabTokens = 55, kFixtureFirstSpecial = 55, kFixtureTokenCount = 60;
+constexpr std::uint32_t kNativeTokenCount = 261, kNativeVocabulary = 320;
 constexpr std::uint64_t kQueryRows = kHeads * kHeadDim;
 constexpr std::uint64_t kKvRows    = kKvHeads * kHeadDim;
 constexpr std::uint64_t kKeyDim    = kKeyHeads * kGdnHeadDim;
@@ -93,6 +97,10 @@ struct Matrix {
     std::uint32_t type;
     std::uint64_t rows, columns, row_bytes;
     Values values = kRows;
+    // Where the writer places it, for a tensor whose own length says nothing about where it can go --
+    // a table of no rows would otherwise begin at the data section's first byte, which is another
+    // tensor's.
+    std::optional<std::uint64_t> data_offset;
 };
 
 // The stored matrix behind a parameter: `columns` in the exporter's convention (the model's input
@@ -166,7 +174,7 @@ std::vector<std::byte> identified_words(std::uint64_t words, Values kind, std::u
     return bytes;
 }
 
-void release_keys(Writer& writer) {
+void release_keys(Writer& writer, std::uint64_t interval = kInterval) {
     writer.key("general.architecture", Metadata::text("qwen35"));
     writer.key("general.name", Metadata::text("NInfer Dense Fixture"));
     writer.key("qwen35.block_count", Metadata::u32(std::uint32_t(kLayers)));
@@ -181,7 +189,44 @@ void release_keys(Writer& writer) {
     writer.key("qwen35.ssm.state_size", Metadata::u32(std::uint32_t(kGdnHeadDim)));
     writer.key("qwen35.ssm.inner_size", Metadata::u32(std::uint32_t(kValueDim)));
     writer.key("qwen35.ssm.conv_kernel", Metadata::u32(std::uint32_t(kTaps)));
-    writer.key("qwen35.full_attention_interval", Metadata::u32(std::uint32_t(kInterval)));
+    writer.key("qwen35.full_attention_interval", Metadata::u32(std::uint32_t(interval)));
+    writer.key("qwen35.context_length", Metadata::u32(4096));
+    writer.key("qwen35.vocab_size", Metadata::u32(std::uint32_t(kNativeVocabulary)));
+    writer.key("qwen35.attention.layer_norm_rms_epsilon", Metadata::f32(1e-6F));
+    writer.key("qwen35.rope.freq_base", Metadata::f32(1e9F));
+    writer.key("qwen35.rope.dimension_count", Metadata::u32(std::uint32_t(kHeadDim)));
+    writer.key("qwen35.rope.dimension_sections", Metadata::u32s({3, 3, 2, 0}));
+    std::vector<std::string> tokens;
+    for (std::uint32_t index = 0; index < kFixtureVocabTokens; ++index) {
+        tokens.emplace_back(1, char(35 + index));
+    }
+    tokens.insert(tokens.end(), {"<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"});
+    std::uint32_t next = 256;
+    for (int value = 0; value <= 255; ++value) {
+        const bool visible = (value >= 33 && value <= 126) || (value >= 161 && value <= 172) ||
+                             (value >= 174 && value <= 255);
+        const auto symbol = ninfer::text::unicode_internal::codepoint_to_utf8(
+            static_cast<std::int32_t>(visible ? std::uint32_t(value) : next++));
+        if (std::ranges::find(tokens, symbol) == tokens.end()) { tokens.push_back(symbol); }
+    }
+    writer.key("tokenizer.ggml.model", Metadata::text("gpt2"));
+    writer.key("tokenizer.ggml.pre", Metadata::text("qwen35"));
+    writer.key("tokenizer.ggml.tokens", Metadata::texts(tokens));
+    std::vector<std::uint32_t> token_types(tokens.size(), 1);
+    for (std::uint32_t id = kFixtureFirstSpecial; id < kFixtureFirstSpecial + 3; ++id) {
+        token_types[id] = 3;
+    }
+    token_types[kFixtureFirstSpecial + 3] = token_types[kFixtureFirstSpecial + 4] = 4;
+    writer.key("tokenizer.ggml.token_type", Metadata::u32s(token_types));
+    writer.key("tokenizer.ggml.merges", Metadata::texts({}));
+    writer.key("tokenizer.ggml.eos_token_id", Metadata::u32(kFixtureFirstSpecial + 2));
+    writer.key("tokenizer.ggml.padding_token_id", Metadata::u32(kFixtureFirstSpecial));
+    writer.key("tokenizer.ggml.add_bos_token", Metadata::flag(false));
+    writer.key("tokenizer.chat_template",
+               Metadata::text("{% for message in messages %}{{ message.content }}{% endfor %}"));
+    writer.key("general.sampling.temp", Metadata::f32(1.0F));
+    writer.key("general.sampling.top_k", Metadata::u32(20));
+    writer.key("general.sampling.top_p", Metadata::f32(0.95F));
 }
 
 // The release, optionally missing tensors -- which is how the checks ask what happens when the file
@@ -200,9 +245,10 @@ struct Retype {
 std::filesystem::path write_matrices(const Scratch& scratch, std::string_view name,
                                      const std::vector<Matrix>& matrices,
                                      const std::vector<std::string>& omit = {},
-                                     const std::vector<Retype>& retype = {}) {
+                                     const std::vector<Retype>& retype = {},
+                                     std::uint64_t interval = kInterval) {
     Writer writer(scratch / name, 3);
-    release_keys(writer);
+    release_keys(writer, interval);
     for (std::size_t index = 0; index < matrices.size(); ++index) {
         const auto& matrix = matrices[index];
         if (std::ranges::find(omit, matrix.name) != omit.end()) { continue; }
@@ -227,6 +273,7 @@ std::filesystem::path write_matrices(const Scratch& scratch, std::string_view na
             .rows  = (matrix.values == kRows || overridden)
                          ? identified_rows(overridden ? elements : matrix.rows, row_bytes)
                          : identified_words(elements, matrix.values, index),
+            .data_offset = matrix.data_offset,
         });
     }
     writer.write();
@@ -236,8 +283,10 @@ std::filesystem::path write_matrices(const Scratch& scratch, std::string_view na
 // The release every other check reads, from the dense matrix list.
 std::filesystem::path write_release(const Scratch& scratch, std::string_view name,
                                     const std::vector<std::string>& omit = {},
-                                    const std::vector<Retype>& retype = {}) {
-    return write_matrices(scratch, name, {std::begin(kRelease), std::end(kRelease)}, omit, retype);
+                                    const std::vector<Retype>& retype = {},
+                                    std::uint64_t interval = kInterval) {
+    return write_matrices(scratch, name, {std::begin(kRelease), std::end(kRelease)}, omit, retype,
+                          interval);
 }
 
 // The dense release with its FFN replaced by the MoE block a release of this shape carries: a bank per
@@ -554,8 +603,8 @@ void binds_what_a_gguf_already_holds() {
     require(reader.directory().components.contains("text"),
             "a plan supplies the component the model loads");
     require(reader.directory().components.at("text").config["num_hidden_layers"] == kLayers,
-            "and its config is the checkpoint's own, which is the only statement of the model's "
-            "shape a GGUF does not have");
+            "and its config states the block count, which the release's metadata cannot give the "
+            "loader's parser");
 
     // The FFN and the table: parameters the release holds in one piece.
     check_binding(reader, {"text/layers/0/mlp/gate", "blk.0.ffn_gate.weight", kHidden,
@@ -1335,24 +1384,28 @@ void a_cached_weight_is_the_same_weight() {
                 "and the next ordinary load reads the repaired copy");
     }
 
-    // Two releases, one directory. The entry's identity in the key is what keeps them apart, and these
-    // two are the case that makes it matter: their norms hold the same *values*, because the fixture
-    // derives every word from its position, so a key without the identity would hand one release the
-    // other's cached bytes and look entirely plausible. A rename is the other half of the same rule -- it
-    // changes the path and nothing else, so the cache still fits.
+    // Two releases, one directory. Both halves of the key are exercised here. A rename changes a path
+    // and nothing else: same container, same sources, so every entry still fits. The second release
+    // differs by one control's width, so it computes one weight the first one read as it stood; the
+    // norms they share hold the same *values*, because the fixture derives every word from its
+    // position. Both releases must still miss each other's entries, and for two reasons that are worth
+    // telling apart: the entry id says which container the bytes belong to (a source's digest says
+    // what its values were, and here those values happen to agree -- see
+    // `a_same_layout_release_with_other_values_misses_the_cache`, where they do not).
     const auto again = load_with_cache(write_release(scratch, "again.gguf"), cache,
                                        SidecarMode::ReadOnly);
     require(again.stats.hits == cold.weights.size(),
-            "a release under another name is the same release, because its identity is of its bytes");
+            "a release under another name is the same release: the container's id says nothing about "
+            "the path, and every source holds the same bytes");
     require(again.weights == cold.weights, "and it reads the weights it expects");
 
     const auto other_model =
         write_release(scratch, "f32_alpha.gguf", {}, {{"blk.0.ssm_alpha.weight", kF32, 4}});
     const auto other = load_with_cache(other_model, cache, SidecarMode::Auto);
     // This release differs from the first by one control's width, so it computes one weight the first one
-    // read as it stood. The norms they share must still be byte-identical across the two, which is the
-    // whole point of the key: those norms hold the same *values*, and a key built from content rather than
-    // identity would hand one release the other's cached copy and look entirely plausible.
+    // read as it stood. The norms they share are byte-identical across the two, so their *digests* agree
+    // and their *entries* would be interchangeable; the entry id is what says these bytes belong to
+    // another container, and the cache is asked for its own copies.
     require(other.weights.size() == cold.weights.size() + 1,
             "a release that stores a control in F32 computes one weight more than the first: the cast, "
             "which the first release read as it stood");
@@ -1360,9 +1413,7 @@ void a_cached_weight_is_the_same_weight() {
                 const auto found = other.weights.find(weight.first);
                 return found != other.weights.end() && found->second == weight.second;
             }),
-            "a second release whose norms hold identical values, by "
-            "value -- which is exactly why identity, not content, is what "
-            "a cache key has to carry");
+            "a second release whose norms hold identical values computes identical weights");
     require(other.stats.hits == 0 && other.stats.writes == other.weights.size(),
             "still misses, because these bytes belong to a different entry, and fills in its own");
     require(count_files(cache) == cold.weights.size() + other.weights.size(),
@@ -1387,6 +1438,126 @@ void a_cached_weight_is_the_same_weight() {
     require(file_bytes(release) == released, "a sidecar leaves every byte of the release untouched");
 }
 
+// Two releases the container cannot tell apart, and the cache has to.
+//
+// `gguf_artifact_id` is structural -- architecture, tensor count, and the length of every shard --
+// because a GGUF carries no digest of its weights. Two models converted from checkpoints of one shape,
+// quantized alike, therefore share it while their numbers differ, and a cache keyed by that id alone
+// hands one model's computed norm to the other: right width, right format, someone else's values, and
+// nothing in the container to notice. What separates them is the bytes of each computed weight's
+// source, which a content-reading transform digests before it looks; the transform that reads only a
+// source's shape says so in its key instead of paying to hash a matrix it never reads.
+//
+// The fixture makes the two cases exact: the second file is the first one byte for byte except one F32
+// word of one norm, and that word is the first thing a model reads out of the computed BF16 norm.
+void a_same_layout_release_with_other_values_misses_the_cache() {
+    Scratch scratch;
+    const auto release = write_release(scratch, "twin-a.gguf");
+    const auto twin    = scratch / "twin-b.gguf";
+    const auto cache   = scratch / "twin-cache";
+
+    // B is A's file with one word of `blk.0.attn_norm.weight` replaced. Same length, same directory
+    // order, same shard structure: nothing the container states distinguishes them, and the check below
+    // asserts exactly that before relying on it.
+    constexpr float kChanged = 1234.5f; // far from every word the fixture derives from its position
+    {
+        const GgufCatalog catalog(release);
+        const auto at    = catalog.payload_offset("blk.0.attn_norm.weight");
+        auto changed     = file_bytes(release);
+        std::memcpy(changed.data() + std::ptrdiff_t(at), &kChanged, sizeof(kChanged));
+        write_bytes(twin, changed);
+    }
+
+    // A, cold: every weight the plan computes is computed, and left behind for the next load.
+    const auto a = load_with_cache(release, cache, SidecarMode::Auto);
+    require(a.stats.hits == 0 && a.stats.writes == a.weights.size(),
+            "the first release fills the cache with what it computes");
+    require(count_files(cache) == a.weights.size(), "one entry per computed weight");
+    {
+        Reader b(twin);
+        require(b.artifact_id() == a.reader.artifact_id(),
+                "the two releases have one artifact id: same architecture, same tensor count, same shard "
+                "lengths -- which is the condition a source digest exists for");
+        require(file_bytes(twin).size() == file_bytes(release).size(),
+                "and the same length, so the container cannot tell them apart either");
+    }
+
+    // B, against A's cache. Everything whose source B shares is a hit; the norm whose word changed has
+    // to miss, compute from B's own bytes, and take an entry of its own.
+    const auto b = load_with_cache(twin, cache, SidecarMode::Auto);
+    require(b.stats.hits == a.weights.size() - 1,
+            "the weights whose sources B shares are read from A's entries");
+    require(b.stats.writes == 1,
+            "and the one whose source bytes differ is computed and kept under its own key");
+    std::size_t differing = 0;
+    for (const auto& [id, bytes] : a.weights) {
+        const auto found = b.weights.find(id);
+        require(found != b.weights.end(), "both releases compute the same set of weights");
+        if (found->second == bytes) { continue; }
+        ++differing;
+        require(id.starts_with("blk.0.attn_norm.weight#"),
+                "only the weight computed from the changed word differs from the first release's");
+    }
+    require(differing == 1,
+            "one computed weight is not the first release's, and every other one is: a key without the "
+            "source's bytes would have served all of them, including this one");
+
+    // The miss is B's own weight, not A's: it equals what an uncached load of B computes.
+    const auto fresh = load_with_cache(twin, scratch / "twin-no-cache", SidecarMode::Off);
+    require(b.weights == fresh.weights,
+            "the release that shares the first one's id reads its own weights: byte for byte what an "
+            "uncached load of the same file produces");
+    require(b.weights != a.weights,
+            "and they are not the first release's, which is the bug the content digest closes");
+    // The changed word is where a model reads it: the computed norm's first BF16 word is the new number
+    // less the one the exporter adds, so the difference cannot be a byte nothing looks at.
+    require(bf16_at(b.weights.at("blk.0.attn_norm.weight#norm_centre"), 0) ==
+                as_bf16(kChanged - 1.0f),
+            "and the difference is in the norm a model multiplies: its first word is the changed value");
+
+    require(count_files(cache) == a.weights.size() + 1,
+            "the second release added exactly one entry: the weights it shares with the first stay one "
+            "copy, and the one it does not is its own");
+
+    // The first release is untouched by any of it.
+    const auto a_again = load_with_cache(release, cache, SidecarMode::ReadOnly);
+    require(a_again.stats.hits == a.weights.size() && a_again.weights == a.weights,
+            "the first release still reads every weight it computed, unchanged by the second");
+
+    // And the key says which of the two it is looking at, in words a reader of the cache can check.
+    {
+        Reader a_reader(release);
+        const auto plan = plan_dense_gguf(a_reader, dense_config({}));
+        const Sidecar sidecar(cache, "entry", SidecarMode::ReadOnly);
+        const auto key_of = [&](const DerivedObject& object) {
+            return sidecar.key_for(object, a_reader.directory().tensor(object.source).id,
+                                   object.transform == DerivedTransform::TiledColumns
+                                       ? std::optional<std::uint64_t>{}
+                                       : std::optional<std::uint64_t>{1});
+        };
+        const auto computed = std::ranges::find_if(plan.derived, [](const DerivedObject& object) {
+            return object.transform == DerivedTransform::NormCentre;
+        });
+        require(computed != plan.derived.end(), "the plan computes norms");
+        const auto keyed = key_of(*computed);
+        require(keyed.text.starts_with("nids:v2\nentry:") &&
+                    keyed.text.find("source-content:") != std::string::npos,
+                "a content-reading transform's key states the bytes it read");
+        require(keyed.text.find("source-shape-only") == std::string::npos,
+                "and never the marker for a transform that reads only a shape");
+        const auto gathered = std::ranges::find_if(plan.derived, [](const DerivedObject& object) {
+            return object.transform == DerivedTransform::TiledColumns;
+        });
+        require(gathered != plan.derived.end(), "the plan gathers the GDN output projection's columns");
+        require(key_of(*gathered).text.find("source-shape-only") != std::string::npos,
+                "a transform that reads only its source's shape says so in place of a digest");
+        require(throws([&] { (void) sidecar.key_for(*computed, "source", std::nullopt); })
+                    .find("needs its source's bytes") != std::string::npos,
+                "and a key asked for a content-reading transform without the bytes is refused rather "
+                "than served the entry of whatever the shape matched");
+    }
+}
+
 // The checkpoint's own files, in the shapes the frontend's parser accepts. Written by hand rather than
 // through a JSON library on purpose: the files a release sits beside are text somebody else exported,
 // and the loader has to read what it is given, not what a library would have emitted.
@@ -1394,8 +1565,6 @@ void a_cached_weight_is_the_same_weight() {
 // The table is 55 single-character tokens -- printable ASCII from `#` up, so no quote or backslash has
 // to be escaped by hand -- with five Qwen delimiters added above them. Sixty tokens in all, which is
 // what keeps the public domain inside the fixture's 96 embedding rows.
-constexpr std::uint32_t kFixtureVocabTokens = 55, kFixtureFirstSpecial = 55, kFixtureTokenCount = 60;
-
 std::string frontend_tokenizer_json() {
     // The members of one added-token record, braces left to the caller: `tokenizer.json` nests it under
     // `added_tokens` with an `id` first, and `tokenizer_config.json`'s decoder under a key of its own.
@@ -1449,6 +1618,22 @@ void write_frontend_files(const std::filesystem::path& directory) {
         out << text;
         require(out.good(), ("writing the checkpoint's " + name).c_str());
     }
+}
+
+// The native equivalence check exercises the whole byte-level alphabet, unlike the small frontend
+// fixture used by the plan tests. It shares every other field with that fixture.
+std::string native_frontend_tokenizer_json() {
+    auto root = artifact::parse_json(frontend_tokenizer_json(), "fixture tokenizer");
+    auto& vocab = root.at("model").at("vocab");
+    std::uint32_t next = 256;
+    for (int value = 0; value <= 255; ++value) {
+        const bool visible = (value >= 33 && value <= 126) || (value >= 161 && value <= 172) ||
+                             (value >= 174 && value <= 255);
+        const auto symbol = ninfer::text::unicode_internal::codepoint_to_utf8(
+            static_cast<std::int32_t>(visible ? std::uint32_t(value) : next++));
+        if (!vocab.contains(symbol)) { vocab[symbol] = vocab.size() + 5; }
+    }
+    return root.dump();
 }
 
 // The entry point a caller uses instead of assembling the plan itself: read the checkpoint's config,
@@ -1513,16 +1698,17 @@ void the_loader_opens_a_release() {
         }
     }
 
-    // A release without its checkpoint is a table of widths, not a model: the norm epsilon, the RoPE
-    // parameters, the layer pattern and the tied-or-untied answer come from the config, so a plan built
-    // over a guess would bind real bytes to parameters that were never theirs.
+    // A complete release is self-describing: no checkpoint directory is needed. A nonstandard one can
+    // still be paired with --gguf-hf-dir explicitly when it lacks a required metadata field.
     {
         auto naked  = options;
         naked.gguf_hf_dir.clear();
         Reader reader(release);
-        require(throws([&] { adopt_gguf_plan(reader, naked); })
-                       .find("needs the checkpoint directory") != std::string::npos,
-                "a release whose checkpoint is unnamed says so, and names the flag that would supply it");
+        adopt_gguf_plan(reader, naked);
+        const auto plan = models::qwen3_5::plan_load(reader, naked, release, {});
+        require(plan.config().text.hidden_size == kHidden &&
+                    plan.resources().public_token_count == kNativeTokenCount,
+                "a complete release loads its config and frontend from its own metadata");
     }
     {
         auto elsewhere  = options;
@@ -1625,6 +1811,307 @@ void a_release_with_its_files_becomes_a_model() {
     }
 
     require(file_bytes(release) == released, "and the release is byte for byte what it was before");
+}
+
+// A checkpoint's `config.json` is a Hugging Face config, and the loader reads the canonical text config
+// an artifact carries. The plan maps one to the other, and `tools/convert/qwen3_5.py: text_config` is
+// the authority for the difference: which architectures name this family, where the text fields live,
+// which values a checkpoint may leave out, and which of them are refusals rather than fields. These
+// checks run the mapping through `plan_load`, because a mapping that satisfies the plan and not the
+// loader's own parser is a mapping of the wrong schema.
+
+// Native metadata and an HF checkpoint are two ways to state the same model. They must agree beyond
+// shapes: the canonical config, stop ids and the token ids produced by the frontend all match.
+void native_and_hf_loading_are_equivalent() {
+    Scratch scratch;
+    const auto release = write_release(scratch, "native.gguf");
+    const auto hf = scratch / "hf";
+    std::filesystem::create_directories(hf);
+    {
+        std::ofstream out(hf / "config.json", std::ios::binary);
+        out << dense_config({.vocabulary = kNativeVocabulary});
+    }
+    write_frontend_files(hf);
+    {
+        std::ofstream out(hf / "tokenizer.json", std::ios::binary);
+        out << native_frontend_tokenizer_json();
+    }
+
+    Reader native_reader(release);
+    models::LoadOptions native_options;
+    adopt_gguf_plan(native_reader, native_options);
+    const auto native = models::qwen3_5::plan_load(native_reader, native_options, release, {});
+
+    Reader hf_reader(release);
+    models::LoadOptions hf_options;
+    hf_options.gguf_hf_dir = hf;
+    adopt_gguf_plan(hf_reader, hf_options);
+    const auto checkpoint = models::qwen3_5::plan_load(hf_reader, hf_options, release, {});
+
+    require(native_reader.directory().component("text").config ==
+                hf_reader.directory().component("text").config,
+            "native metadata produces the same canonical text config as the checkpoint");
+    require(native.config().text.hidden_size == checkpoint.config().text.hidden_size &&
+                native.config().text.num_hidden_layers == checkpoint.config().text.num_hidden_layers &&
+                native.resources().public_token_count == checkpoint.resources().public_token_count,
+            "and both paths reach the same model and public token domain");
+    require(native.resources().tokenizer->default_stop_token_ids() ==
+                checkpoint.resources().tokenizer->default_stop_token_ids(),
+            "the release's EOS and pad token are both stops, in the same order");
+    for (const auto* sample : {"hello world", "中文🙂", "e\xcc\x81", "<|im_end|>"}) {
+        require(native.resources().tokenizer->encode(sample) ==
+                    checkpoint.resources().tokenizer->encode(sample),
+                "native and HF tokenizers produce identical ids, including Unicode and control tokens");
+    }
+    for (const auto& [role, handle] : native_reader.directory().component("text").resources) {
+        require(native_reader.in_memory(handle),
+                "native frontend resources live in the Reader, not in a temporary checkpoint file");
+    }
+}
+
+// The flat config a text checkpoint writes: the fields this model reads, the members a real
+// `config.json` carries around them, no `layer_types` at all, and a rotation stated the way recent
+// configs state it.
+Json flat_checkpoint_config() {
+    Json config = artifact::parse_json(dense_config(Checkpoint{}), "fixture config");
+    config["model_type"]       = "qwen3_5"; // the checkpoint's name, not the text config's
+    config["dtype"]            = "bfloat16";
+    config["torch_dtype"]      = "bfloat16";
+    config["hidden_act"]       = "silu";
+    config["attention_bias"]   = false;
+    config["attn_output_gate"] = true;
+    config["mamba_ssm_dtype"]  = "float32";
+    config["bos_token_id"]     = 55;
+    config["eos_token_id"]     = 56;
+    config.erase("layer_types");
+    auto& rope                 = config["rope_parameters"];
+    rope["mrope_interleaved"]  = true;
+    rope["rope_type"]          = "default";
+    return config;
+}
+
+// The same checkpoint as a multimodal release writes it: the text model's fields one level down, the
+// head's answer on the wrapper, and no norm epsilon of its own.
+Json conditional_generation_config() {
+    Json text = flat_checkpoint_config();
+    for (const auto* key : {"architectures", "model_type", "tie_word_embeddings", "rms_norm_eps"}) {
+        text.erase(key);
+    }
+    Json outer                   = Json::object();
+    outer["architectures"]       = Json::array({"Qwen3_5ForConditionalGeneration"});
+    outer["model_type"]          = "qwen3_5";
+    outer["tie_word_embeddings"] = true;
+    outer["dtype"]               = "bfloat16";
+    outer["text_config"]         = std::move(text);
+    outer["vision_config"]       = Json{{"depth", 4}, {"patch_size", 16}};
+    outer["processor_class"]     = "Qwen3_5Processor";
+    return outer;
+}
+
+// A release with the checkpoint directory that belongs to it -- the two halves a direct load starts
+// from -- and a Reader over the release, which a caller then gives the plan.
+struct CheckpointedRelease {
+    Scratch scratch;
+    std::filesystem::path release;
+    std::filesystem::path hf;
+    models::LoadOptions options;
+    Reader reader;
+
+    CheckpointedRelease(std::string_view release_name, std::string_view checkpoint_name,
+                        const Json& config, std::uint64_t interval = kInterval)
+        : release(write_release(scratch, release_name, {}, {}, interval)),
+          hf(scratch / checkpoint_name), reader(release) {
+        std::filesystem::create_directories(hf);
+        {
+            std::ofstream out(hf / "config.json", std::ios::binary);
+            out << config.dump(2);
+        }
+        write_frontend_files(hf);
+        options.gguf_hf_dir = hf;
+    }
+};
+
+void a_flat_checkpoint_config_loads_through_the_plan() {
+    CheckpointedRelease loaded("flat.gguf", "flat-checkpoint", flat_checkpoint_config());
+    adopt_gguf_plan(loaded.reader, loaded.options);
+
+    // What the plan carries is the text config the loader reads and nothing of the checkpoint's own
+    // vocabulary of fields: a schema that refuses an unknown member would refuse `dtype` first.
+    const auto& config = loaded.reader.directory().component("text").config;
+    require(config.at("architectures") == Json::array({"Qwen3_5ForCausalLM"}) &&
+                config.at("model_type") == "qwen3_5_text",
+            "the checkpoint's architecture is restated under the text config's own names");
+    require(!config.contains("dtype") && !config.contains("hidden_act") &&
+                !config.contains("attn_output_gate") && !config.contains("bos_token_id"),
+            "and the members this model has no field for are dropped rather than passed on");
+    require(config.at("layer_types") == Json::array({"linear_attention", "full_attention"}),
+            "a checkpoint with no layer_types takes the release's own interval as its pattern");
+    require(config.at("rope_parameters").size() == 3 &&
+                config.at("rope_parameters").at("mrope_section") == Json::array({3, 3, 2}),
+            "and the rotation it states arrives as the three numbers the loader reads, no more");
+
+    // The loader's own parser, which is what a direct load exists to reach.
+    const auto plan = models::qwen3_5::plan_load(loaded.reader, loaded.options, loaded.release, {});
+    require(plan.config().text.architecture == models::Architecture::Qwen3_5,
+            "the checkpoint names the Qwen3.5 architecture a Dense model loads as");
+    require(plan.config().text.hidden_size == kHidden && plan.config().text.vocab_size == kVocab &&
+                plan.config().text.num_hidden_layers == kLayers,
+            "and its widths and block count reach the model, not a plausible model's");
+    require(plan.config().text.layer_types.size() == kLayers &&
+                plan.config().text.layer_types[0] == models::qwen3_5::MixerKind::LinearAttention &&
+                plan.config().text.layer_types[1] == models::qwen3_5::MixerKind::FullAttention,
+            "the derived pattern is the release's: a GDN mixer first, full attention second");
+    require(plan.config().text.attention && plan.config().text.gdn &&
+                plan.config().text.rope_parameters.has_value(),
+            "and the loaders of both mixers find the widths and the rotation a checkpoint states");
+    require(plan.weights().text.layers.size() == kLayers,
+            "every layer of the release is bound");
+}
+
+void a_conditional_generation_checkpoint_loads_through_the_plan() {
+    CheckpointedRelease loaded("nested.gguf", "nested-checkpoint",
+                               conditional_generation_config());
+    adopt_gguf_plan(loaded.reader, loaded.options);
+
+    const auto& config = loaded.reader.directory().component("text").config;
+    require(config.at("architectures") == Json::array({"Qwen3_5ForCausalLM"}),
+            "a ConditionalGeneration checkpoint is the same text model one level down");
+    require(config.at("tie_word_embeddings") == true,
+            "and the wrapper's tie_word_embeddings is the head's answer when the text block states "
+            "none");
+    require(config.contains("rms_norm_eps") && config.at("rms_norm_eps").get<float>() == 1e-6F,
+            "a checkpoint that states no norm epsilon takes the converter's default");
+    require(loaded.reader.directory().bindings.contains("text/output_head"),
+            "a tied head is the table, so the plan binds the head a checkpoint does not store");
+
+    const auto plan = models::qwen3_5::plan_load(loaded.reader, loaded.options, loaded.release, {});
+    require(plan.config().text.tie_word_embeddings && plan.config().text.hidden_size == kHidden,
+            "and the loader reads the same head and width the plan did");
+    require(plan.resources().public_token_count == kFixtureTokenCount &&
+                plan.resources().tokenizer != nullptr,
+            "the release's tokenizer still arrives beside the config that named the model");
+}
+
+// The values this model's mathematics fixes. A checkpoint that states another one is not this model
+// with a different default: it is a different model, and reading its bytes as this one would compute
+// something the checkpoint never meant.
+void the_checkpoint_values_this_model_fixes_are_refused() {
+    Loaded loaded("fixed.gguf");
+    const auto refused = [&](const Json& config, std::string_view names) {
+        const auto text = throws([&] { (void) plan_dense_gguf(loaded.reader, config.dump()); });
+        require(text.find(names) != std::string::npos,
+                ("expected a refusal naming " + std::string(names) + ", got: " + text).c_str());
+    };
+    {
+        auto config     = flat_checkpoint_config();
+        config["hidden_act"] = "gelu";
+        refused(config, "hidden_act");
+    }
+    {
+        auto config           = flat_checkpoint_config();
+        config["attention_bias"] = true;
+        refused(config, "attention_bias");
+    }
+    {
+        auto config             = flat_checkpoint_config();
+        config["attn_output_gate"] = false;
+        refused(config, "attn_output_gate");
+    }
+    {
+        auto config              = flat_checkpoint_config();
+        config["mamba_ssm_dtype"] = "bfloat16";
+        refused(config, "mamba_ssm_dtype");
+    }
+    {
+        auto config                                = flat_checkpoint_config();
+        config["rope_parameters"]["mrope_interleaved"] = false;
+        refused(config, "mrope_interleaved");
+    }
+    {
+        // A scaled rotation is a different position for every token, which is not a rounding: the
+        // converter refuses it and so does the plan.
+        auto config                     = flat_checkpoint_config();
+        config["rope_parameters"]["factor"] = 2.0;
+        refused(config, "scaled RoPE");
+    }
+    {
+        auto config                         = flat_checkpoint_config();
+        config["rope_parameters"]["rope_type"] = "linear";
+        refused(config, "rope_type");
+    }
+    {
+        auto config            = flat_checkpoint_config();
+        config["architectures"] = Json::array({"Qwen3ForCausalLM"});
+        refused(config, "Qwen3ForCausalLM");
+    }
+    {
+        CheckpointedRelease conditional("unknown-arch.gguf", "unknown-arch-checkpoint",
+                                        conditional_generation_config());
+        auto config                       = conditional_generation_config();
+        config["architectures"]           = Json::array({"Qwen3_5ForCausalLM"});
+        config["text_config"]             = Json::array(); // a text_config that is not an object
+        const auto text = throws(
+            [&] { (void) plan_dense_gguf(conditional.reader, config.dump()); });
+        require(text.find("text_config") != std::string::npos,
+                "a text_config that is not an object is named rather than read as fields");
+    }
+}
+
+// Metadata that states zero where a count would be divided by. Each is refused before the arithmetic
+// that would use it: a divide by zero is a crash inside a load, where the answer a reader needs is a
+// message about the file.
+void zero_is_refused_before_it_is_divided_by() {
+    {
+        // A release whose interval is zero describes no pattern at all.
+        Scratch scratch;
+        Reader reader(write_release(scratch, "interval0.gguf", {}, {}, 0));
+        const auto text = throws([&] { (void) plan_dense_gguf(reader, dense_config({})); });
+        require(text.find("full_attention_interval") != std::string::npos,
+                "an interval of zero is refused by name instead of dividing a layer number by it");
+    }
+    {
+        // A table of no rows has no row width to append padding at, and no row to keep.
+        Scratch scratch;
+        std::vector<Matrix> matrices;
+        Matrix embedding{};
+        for (const auto& matrix : kRelease) {
+            if (std::string_view{matrix.name} == "token_embd.weight") {
+                embedding = matrix;
+                continue;
+            }
+            matrices.push_back(matrix);
+        }
+        // The table of no rows goes last, past every tensor that has rows: a zero-length range at the
+        // data section's first byte would begin inside whichever tensor the writer put there.
+        embedding.rows        = 0;
+        embedding.data_offset = 1u << 20;
+        matrices.push_back(embedding);
+        Reader reader(write_matrices(scratch, "no-rows.gguf", matrices));
+        const auto text = throws([&] { (void) plan_dense_gguf(reader, dense_config({})); });
+        require(text.find("token_embd.weight") != std::string::npos &&
+                    text.find("no rows") != std::string::npos,
+                "a table of no rows is refused by name instead of taking its row width from zero");
+    }
+    {
+        // The entry's padding, as the artifact layer computes it: a padded table and a source that
+        // holds no rows. The row width it copies at is the source's own, so it is refused by name
+        // rather than taken from a division by zero.
+        const TensorObject table{.id     = "token_embd.weight#pad_rows",
+                                 .shape  = {kVocab, kHidden},
+                                 .format = "gguf_q8_0",
+                                 .layout = "gguf_blocks_v1",
+                                 .bytes  = kVocab * q8_row_bytes(kHidden)};
+        const TensorObject empty{.id     = "empty.weight",
+                                 .shape  = {0, kHidden},
+                                 .format = "gguf_q8_0",
+                                 .layout = "gguf_blocks_v1",
+                                 .bytes  = 0};
+        const auto text = throws(
+            [&] { (void) derive_bytes(table, empty, {}, DerivedTransform::PadRows, {}); });
+        require(text.find("no rows at all") != std::string::npos,
+                "padding a table whose source holds no rows is refused by name instead of dividing "
+                "by that row count");
+    }
 }
 
 // The end of the road for a routed release: the loader's own `plan_load`. A plan can name an expert
@@ -1837,6 +2324,7 @@ int main() {
         binds_what_a_gguf_already_holds();
         computes_what_a_release_stores_in_another_form();
         a_cached_weight_is_the_same_weight();
+        a_same_layout_release_with_other_values_misses_the_cache();
         a_moe_release_binds_each_expert_to_its_rows();
         a_moe_release_loads_as_a_model();
         a_moe_expert_is_one_range_of_its_shard();
@@ -1844,6 +2332,11 @@ int main() {
         a_condensed_vocabulary_is_padded_to_the_rows_the_model_indexes();
         the_loader_opens_a_release();
         a_release_with_its_files_becomes_a_model();
+        native_and_hf_loading_are_equivalent();
+        a_flat_checkpoint_config_loads_through_the_plan();
+        a_conditional_generation_checkpoint_loads_through_the_plan();
+        the_checkpoint_values_this_model_fixes_are_refused();
+        zero_is_refused_before_it_is_divided_by();
         the_release_states_the_layer_pattern();
         disagreements_are_refused();
         partial_weights_are_named_not_bound();

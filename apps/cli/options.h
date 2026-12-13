@@ -24,7 +24,7 @@ struct Options {
 
     std::filesystem::path artifact_path;
     std::filesystem::path chat_template_path;
-    // A `.gguf` --artifact: the checkpoint directory whose config.json is the model's config (--gguf-hf-dir).
+    // Optional Qwen3.5 GGUF config/frontend override; complete native releases need no checkpoint.
     std::filesystem::path gguf_hf_dir;
     // Where the weights a `.gguf` load computes are kept, and what to do with what is there (--sidecar,
     // --sidecar-mode). See ninfer::SidecarMode.

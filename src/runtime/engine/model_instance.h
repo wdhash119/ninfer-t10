@@ -16,6 +16,11 @@ namespace ninfer::runtime {
 
 [[nodiscard]] EngineOptions normalize_engine_options(EngineOptions options);
 
+// Refuses the options no Engine can start with: an artifact path that is a `.ninfer` artifact, a
+// `.ninfer-bundle` manifest or a `.gguf` release, and the bounds of each policy a run selects.
+// Called before any device or file is touched.
+void validate_engine_options(const EngineOptions& options);
+
 // Installs each rank's GPU route profile (EngineOptions::device_profile) before any Op runs,
 // calibrating a device that has no measured profile.
 void install_device_route_profile_for(const EngineOptions& options, const DeviceContext& device);

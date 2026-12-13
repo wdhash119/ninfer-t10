@@ -49,9 +49,12 @@ struct SidecarOptions {
 };
 
 // What a cached copy is a copy of. A sidecar entry is reusable only for the same entry, the same
-// source object, the same transformation with the same widths, and the same declared result: so a plan
-// that changes what a weight *is* misses the cache instead of reading a stale weight, and a cached copy
-// of one model's norm can never be handed to another model whose norms happen to be the same width.
+// source object, the same transformation with the same widths, the same declared result -- and, for a
+// transformation that reads the source's values, the same source bytes: the entry's id names the
+// container and not its weights, so two releases laid out and quantized alike share an id while their
+// numbers differ, and a copy of one model's norm served to the other is a plausible weight. A
+// transformation that reads its source's shape alone depends on nothing else, and says so in the key
+// rather than digesting a matrix it never reads.
 struct SidecarKey {
     // The description itself, which is what the entry's hash is taken over and what the entry stores so
     // that a byte in the wrong slot names the weight it belongs to.
@@ -113,9 +116,15 @@ public:
     // written. Counted here so a caller can tell a rebuilt entry from one nothing was wrong with.
     void replaced_one() const noexcept { ++stats_.replaced; }
 
-    // The key for one computed object of this entry: what it is, where its bytes come from, and which
-    // transformation produced them.
-    [[nodiscard]] SidecarKey key_for(const DerivedObject& object, std::string_view source_id) const;
+    // The key for one computed object of this entry: what it is, which bytes of the source it comes
+    // from, and which transformation produced them. `source_xxh3` is the hash of the source object's
+    // own bytes, and it is required exactly when the transformation reads them (`derived_reads_source`):
+    // a copy that is a function of the source's values has to name them, while a copy that follows from
+    // the source's shape alone must not pay to hash bytes it never reads.
+    [[nodiscard]] SidecarKey key_for(const DerivedObject& object, std::string_view source_id,
+                                     std::optional<std::uint64_t> source_xxh3,
+                                     std::string_view second_source_id = {},
+                                     std::optional<std::uint64_t> second_xxh3 = std::nullopt) const;
 
     // Whether a cached copy of `key` is present. A miss is a file that does not exist. A file that
     // exists and is not a copy of `key` is an `ArtifactError` naming the file and what it disagrees with

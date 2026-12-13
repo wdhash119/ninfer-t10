@@ -11,6 +11,12 @@ ninfer_add_test(ninfer_artifact_gguf_catalog_test
 ninfer_add_test(ninfer_artifact_gguf_reader_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_reader.cpp"
   LIBRARIES ninfer_artifact)
+ninfer_add_test(ninfer_artifact_gguf_bundle_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_bundle.cpp"
+  LIBRARIES ninfer_artifact)
+ninfer_add_test(ninfer_artifact_derived_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_derived.cpp"
+  LIBRARIES ninfer_artifact)
 # A computed or cached weight has no range in a file of the release, so the materializer routes it the way
 # it routes a compressed one. These checks place such a weight on a device, in pinned memory and in host
 # bytes, and compare the bytes: that is the only way to tell "right length, wrong weight" apart from a

@@ -1,6 +1,7 @@
 #include "models/qwen4_exp/ngram_component.h"
 
 #include "artifact/framing.h"
+#include "models/qwen4_exp/load/gguf_plan.h"
 #include "models/qwen4_exp/ngram_hash.h"
 
 #include <cstring>
@@ -49,6 +50,13 @@ bool has_tiered_storage(const artifact::Directory& directory) {
            comp.config.at("storage_mode").get<std::string>() == "tiered_v1" &&
            comp.resources.contains("table_hot") && comp.resources.contains("table_cold") &&
            comp.resources.contains("hot_bitmap");
+}
+
+std::filesystem::path component_file(const std::filesystem::path& artifact,
+                                     const artifact::FileRecord& record) {
+    if (!record.path) { return artifact; }
+    const std::filesystem::path path(*record.path);
+    return path.is_absolute() ? path : artifact.parent_path() / path;
 }
 
 struct Descriptor {
@@ -209,8 +217,7 @@ NgramTableSource stored_tiered_rows(const artifact::Reader& reader,
     const auto append_segments = [&](std::uint64_t offset, std::uint64_t bytes) {
         for (const auto& segment : reader.segments(offset, bytes)) {
             const auto& record = directory.files.at(segment.file_index);
-            const std::filesystem::path file =
-                segment.file_index == 0 ? artifact : artifact.parent_path() / record.path.value();
+            const auto file = component_file(artifact, record);
             out.layout.segments.push_back({file, segment.file_offset, segment.bytes});
         }
     };
@@ -282,8 +289,7 @@ NgramTableSource stored_rows(const artifact::Reader& reader, const std::filesyst
     (void)reader.geometry(part.object);
     for (const auto& segment : reader.segments(tensor.offset, table_bytes)) {
         const auto& record = directory.files.at(segment.file_index);
-        const std::filesystem::path file =
-            segment.file_index == 0 ? artifact : artifact.parent_path() / record.path.value();
+        const auto file = component_file(artifact, record);
         out.layout.segments.push_back({file, segment.file_offset, segment.bytes});
     }
     if (read_profile) {
@@ -311,32 +317,43 @@ bool is_ngram_table_artifact(const artifact::Reader& reader) {
 NgramTableSource ngram_table_source(const artifact::Reader& reader,
                                     const std::filesystem::path& artifact,
                                     const TextConfig& config, const std::filesystem::path& table,
-                                    bool read_hot_profile) {
-    const Descriptor model = descriptor(reader, artifact, config);
+                                    bool read_hot_profile, std::string_view table_sha256) {
+    const bool model_has_descriptor = reader.directory().components.contains("ngram");
+    const std::optional<Descriptor> model = model_has_descriptor
+                                                ? std::optional<Descriptor>(descriptor(reader, artifact, config))
+                                                : std::nullopt;
     if (table.empty()) {
-        if (!reader.directory().bindings.contains(kTableBinding) &&
-            !has_tiered_storage(reader.directory())) {
+        if (!model || (!reader.directory().bindings.contains(kTableBinding) &&
+                       !has_tiered_storage(reader.directory()))) {
             throw ArtifactError(
                 artifact.string() + ": the model's n-gram table (sha256 " +
-                model.digest.substr(0, 16) +
+                (model ? model->digest.substr(0, 16) : std::string("unavailable")) +
                 "...) is stored separately; pass its table artifact with --ngram-table PATH. "
                 "--no-ngram-table runs the model without it, a non-standard experimental mode "
                 "that badly degrades the output");
         }
-        NgramTableSource out = stored_rows(reader, artifact, model, config, read_hot_profile);
-        out.model_format     = model.format;
-        out.model_digest     = model.digest;
+        NgramTableSource out = stored_rows(reader, artifact, *model, config, read_hot_profile);
+        out.model_format     = model->format;
+        out.model_digest     = model->digest;
         return out;
     }
-    const artifact::Reader other(table);
+    artifact::Reader other(table);
+    if (other.gguf()) {
+        if (!reader.directory().components.contains("text")) {
+            throw ArtifactError(artifact.string() + ": native GGUF table needs the text component's config");
+        }
+        other.adopt_plan(plan_qwen4exp_ngram(other, reader.directory().component("text").config,
+                                             table_sha256));
+    }
     if (!other.directory().bindings.contains(kTableBinding) &&
         !has_tiered_storage(other.directory())) {
         throw ArtifactError(table.string() + " stores no n-gram table");
     }
     const Descriptor theirs = descriptor(other, table, config);
+    const Descriptor& expected = model ? *model : theirs;
     NgramTableSource out    = stored_rows(other, table, theirs, config, read_hot_profile);
-    out.model_format        = model.format;
-    out.model_digest        = model.digest;
+    out.model_format        = expected.format;
+    out.model_digest        = expected.digest;
     return out;
 }
 

@@ -379,6 +379,134 @@ void missing_shard() {
             "an absent tensor is named as absent, not resolved to another shard's");
 }
 
+// A shard states its own place in the split: `split.no` is its 0-based ordinal, `split.count` the
+// whole split's size, and the first shard's `split.tensors.count` how many tensors the split holds --
+// what `gguf-split` writes into every file it produces. A shard whose numbers disagree with the name
+// it was opened by was renamed, rebuilt or assembled from another split, and reading it as one model
+// would mix unrelated tensors silently: every window still resolves and every tensor's bytes are
+// still whole.
+void split_records_are_checked_per_shard() {
+    Scratch scratch;
+    const auto refuse = [&](const char* what, const std::filesystem::path& path) {
+        rejects<GgufError>([&] { GgufCatalog catalog(path); }, what);
+    };
+
+    // One shard, naming its own place: the ordinal it states, the split's size as it states it, and --
+    // in the first shard -- how many tensors it says the whole split holds.
+    const auto write_shard = [&](const std::filesystem::path& path, std::uint32_t stated_number,
+                                 std::uint32_t stated_count, const Expected& tensor,
+                                 std::optional<std::uint64_t> tensors = std::nullopt) {
+        Writer writer(path);
+        model_keys(writer, stated_count);
+        writer.key("split.no", Metadata::u32(stated_number));
+        if (tensors) { writer.key("split.tensors.count", Metadata::u64(*tensors)); }
+        write_tensors(writer, {tensor});
+        writer.write();
+        return writer.path();
+    };
+
+    {
+        const auto first = write_shard(scratch / "bad-no-00001-of-00002.gguf", 0, 2, kModel[0]);
+        write_shard(scratch / "bad-no-00002-of-00002.gguf", 2, 2, kModel[2]);
+        refuse("a shard whose split.no is not its place in the name is refused", first);
+    }
+    {
+        const auto first = write_shard(scratch / "bad-count-00001-of-00002.gguf", 0, 2, kModel[0]);
+        write_shard(scratch / "bad-count-00002-of-00002.gguf", 1, 3, kModel[2]);
+        refuse("a later shard whose split.count disagrees with the name is refused", first);
+    }
+    {
+        // A complete set that holds more tensors than the first shard says: the count is a claim about
+        // the split, and one that does not match is a file that replaced another.
+        const auto first = write_shard(scratch / "bad-total-00001-of-00002.gguf", 0, 2,
+                                       kModel[0], std::uint64_t(3));
+        write_shard(scratch / "bad-total-00002-of-00002.gguf", 1, 2, kModel[2]);
+        refuse("a complete split whose split.tensors.count disagrees with its tensors is refused",
+               first);
+    }
+    {
+        // The same records on a set the directory has lost a shard of: the count is short for a reason
+        // the release is not wrong about, so it is reported with the missing shard rather than refused.
+        const auto first = write_shard(scratch / "short-00001-of-00003.gguf", 0, 3, kModel[0],
+                                       std::uint64_t(3));
+        const GgufCatalog catalog(first);
+        require(catalog.split(), "a shard name still makes a split");
+        require(catalog.missing_shards() == std::vector<std::uint64_t>({2, 3}),
+                "the shards the directory lacks are the ones it reports");
+        require(catalog.tensors().size() == 1,
+                "and a tensor count that only a complete set could meet is not held against it");
+    }
+    {
+        // The exact legacy pair written by an Unsloth final shard. It is not a general license for a
+        // wrong number or count: only this observed pair is accepted.
+        const auto first = write_shard(scratch / "legacy-00001-of-00002.gguf", 0, 2, kModel[0],
+                                       std::uint64_t(2));
+        write_shard(scratch / "legacy-00002-of-00002.gguf", 0, 1, kModel[1]);
+        const GgufCatalog catalog(first);
+        require(catalog.shards().size() == 2 && catalog.tensors().size() == 2,
+                "the real final-shard legacy metadata still resolves as one complete split");
+    }
+    {
+        // A shard that states its place in a form that is not a count. That is not a shard that says
+        // nothing -- an absent key is -- and reading it as silence would accept a record the catalogue
+        // could not compare with the name it opened the file by.
+        const auto refused_key = [&](const std::filesystem::path& path, std::string_view names) {
+            try {
+                const GgufCatalog catalog(path);
+            } catch (const GgufError& error) {
+                const std::string text = error.what();
+                require(text.find(std::string(names)) != std::string::npos,
+                        ("expected a refusal naming " + std::string(names) + ", got: " + text)
+                            .c_str());
+                return;
+            }
+            require(false, "a record of the wrong type was read as if it had said nothing");
+        };
+
+        {
+            Writer one(scratch / "wrong-no-00001-of-00002.gguf");
+            model_keys(one, 2);
+            one.key("split.no", Metadata::text("0"));
+            write_tensors(one, {kModel[0]});
+            one.write();
+            Writer two(scratch / "wrong-no-00002-of-00002.gguf");
+            model_keys(two, 2);
+            two.key("split.no", Metadata::u32(1));
+            write_tensors(two, {kModel[2]});
+            two.write();
+            refused_key(one.path(), "split.no");
+        }
+        {
+            // A negative count is a count `cardinal()` cannot read either: the wire may carry it, and a
+            // split of a negative size describes nothing. The shard states its own `split.count` here, so
+            // the fixture's default record is not written beside it.
+            Writer one(scratch / "negative-count-00001-of-00002.gguf");
+            model_keys(one);
+            one.key("split.no", Metadata::u32(0));
+            one.key("split.count", Metadata::i32(-2));
+            write_tensors(one, {kModel[0]});
+            one.write();
+            Writer two(scratch / "negative-count-00002-of-00002.gguf");
+            model_keys(two, 2);
+            two.key("split.no", Metadata::u32(1));
+            write_tensors(two, {kModel[2]});
+            two.write();
+            refused_key(one.path(), "split.count");
+        }
+        {
+            // The tensor count is read from the first shard's records, so a record of another type is
+            // refused even where a missing shard makes its value a question nobody can answer.
+            Writer one(scratch / "wrong-total-00001-of-00003.gguf");
+            model_keys(one, 3);
+            one.key("split.no", Metadata::u32(0));
+            one.key("split.tensors.count", Metadata::text("3"));
+            write_tensors(one, {kModel[0]});
+            one.write();
+            refused_key(one.path(), "split.tensors.count");
+        }
+    }
+}
+
 // A plan pads a condensed vocabulary past the rows the file holds, so the row accessor is where the
 // padding becomes the caller's business: one row too far is refused, rather than reading into the
 // next tensor and getting weights that look plausible.
@@ -659,6 +787,7 @@ int main() {
         split_shards();
         missing_shard();
         row_bounds();
+        split_records_are_checked_per_shard();
         refusals();
         std::cout << "gguf catalog checks passed\n";
         return 0;

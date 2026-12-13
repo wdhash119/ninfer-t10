@@ -26,6 +26,7 @@
 #include "artifact/reader.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -34,7 +35,6 @@
 #include <map>
 #include <optional>
 #include <string>
-#include <variant>
 #include <vector>
 
 namespace {
@@ -451,6 +451,208 @@ void a_release_is_read_not_rewritten() {
     require(count_files(scratch) == files_before, "and a direct read leaves no file behind");
 }
 
+// A resource's path is absolute from the moment the entry adopts it.
+//
+// The Reader opens a record's path relative to the entry's own directory, which is where a later GGUF
+// shard sits. A checkpoint directory is not there: `--gguf-hf-dir` may name any directory, and a path
+// relative to the process would be read once when the checksum is taken and then resolved from
+// somewhere else on the first lazy read -- two answers to which file the resource is, one of them a
+// different tokenizer. So the record the Reader keeps is absolute, and the file the entry measured and
+// the file a read opens are the same one by construction. The relative path here is the shape a caller
+// passes; the process's own directory is never changed, which is what keeps this check parallel-safe.
+void a_resource_is_named_by_an_absolute_path() {
+    Scratch scratch;
+    std::map<std::string, std::vector<std::byte>> bodies;
+    const auto release = write_model(scratch, "model.gguf", bodies);
+    // The checkpoint is not beside the release, which is the arrangement a direct load exists for.
+    const auto checkpoint = scratch / "checkpoint";
+    std::filesystem::create_directories(checkpoint);
+    const auto file = checkpoint / "tokenizer.json";
+    const std::vector<std::byte> bytes = pattern(96, 11);
+    write_bytes(file, bytes);
+
+    Reader reader(release);
+    artifact::Directory semantics;
+    semantics.components.emplace("text", Component{.config = Json::object(),
+                                                    .target = std::string("text")});
+    reader.adopt_plan(LoadPlan{std::move(semantics), {}});
+
+    // A path relative to the process, as a caller's own option may be. `proximate` computes the spelling
+    // that resolves back to this file from here, so the file exists either way and only the record's
+    // form is under test.
+    const auto relative = std::filesystem::proximate(file);
+    require(!relative.is_absolute(), "the fixture passes a relative path");
+    const std::array<Reader::ResourceFile, 1> resources{Reader::ResourceFile{
+        .component = "text", .role = "tokenizer.json", .path = relative}};
+    reader.adopt_resources(resources);
+
+    const auto& record = reader.directory().files.back();
+    require(record.path.has_value() && std::filesystem::path(*record.path).is_absolute(),
+            "the entry records an absolute path, so a lazy open resolves to the file it measured");
+    require(std::filesystem::equivalent(std::filesystem::path(*record.path), file),
+            "and it is the file the checksum was taken from, however the caller spelled it");
+
+    const auto handle       = reader.find("resource/text/tokenizer.json");
+    const auto& object      = std::get<ResourceObject>(reader.directory().object(handle));
+    const auto read_back    = reader.read_object(handle);
+    require(read_back == bytes, "a resource reads back as the file's own bytes");
+    require(reader.verify_object(handle), "and the checksum the entry holds verifies through it");
+    const auto ranges = reader.segments(object_offset(object), object_bytes(object));
+    require(ranges.size() == 1 && ranges.front().file_index == reader.directory().files.size() - 1,
+            "the resource is one range of the file it names");
+
+    // A path that names no file is refused with the file named: a tokenizer that is silently absent is
+    // a model that starts and cannot read its own prompts.
+    Reader another(release);
+    artifact::Directory other;
+    other.components.emplace("text", Component{.config = Json::object(),
+                                               .target = std::string("text")});
+    another.adopt_plan(LoadPlan{std::move(other), {}});
+    const std::array<Reader::ResourceFile, 1> absent{
+        Reader::ResourceFile{.component = "text",
+                             .role = "tokenizer.json",
+                             .path = std::filesystem::path("no-such-checkpoint/tokenizer.json")}};
+    refuses("is not there to be read", [&] { another.adopt_resources(absent); });
+
+    Reader batch(release);
+    artifact::Directory batch_semantics;
+    batch_semantics.components.emplace("text", Component{.config = Json::object()});
+    batch.adopt_plan(LoadPlan{std::move(batch_semantics), {}});
+    const auto objects_before = batch.directory().objects.size();
+    const auto files_before = batch.directory().files.size();
+    const auto bytes_before = batch.file_bytes();
+    const std::array<Reader::ResourceFile, 2> partial{
+        Reader::ResourceFile{.component = "text", .role = "tokenizer.json", .path = file},
+        Reader::ResourceFile{.component = "text", .role = "generation_config.json",
+                             .path = scratch / "missing-generation.json"}};
+    refuses("is not there to be read", [&] { batch.adopt_resources(partial); });
+    require(batch.directory().objects.size() == objects_before &&
+                batch.directory().files.size() == files_before && batch.file_bytes() == bytes_before &&
+                !batch.directory().object_index.contains("resource/text/tokenizer.json"),
+            "a missing later file leaves no half-adopted frontend or file accounting");
+}
+
+void a_second_entry_joins_with_shifted_handles() {
+    Scratch scratch;
+    std::map<std::string, std::vector<std::byte>> bodies;
+    const auto release = write_model(scratch, "first.gguf", bodies, {kModel[0]});
+    Reader first(release);
+    artifact::Directory text;
+    text.components.emplace("text", Component{.config = Json::object()});
+    first.adopt_plan(LoadPlan{std::move(text), {}});
+    Reader second(write_model(scratch, "second.gguf", bodies, {kModel[1]}));
+    artifact::Directory mtp;
+    mtp.components.emplace("mtp", Component{.config = Json::object()});
+    second.adopt_plan(LoadPlan{std::move(mtp), {}});
+    const std::vector<Reader::ResourceBytes> resources{{"mtp", "tokenizer.json", {
+        std::byte{'{'}, std::byte{'}'}}}};
+    second.adopt_resource_bytes(resources);
+
+    const auto first_objects = first.directory().objects.size();
+    const auto second_objects = second.directory().objects.size();
+    const auto first_bytes = first.file_bytes();
+    const auto second_bytes = second.file_bytes();
+    const auto second_tensor = second.find("output_norm.weight");
+    const auto expected = second.read_object(second_tensor);
+    const auto combined = second.artifact_id();
+    first.adopt_entry(second);
+
+    require(first.directory().objects.size() == first_objects + second_objects,
+            "the second entry's objects join once");
+    require(first.file_bytes() == first_bytes + second_bytes,
+            "file lengths, not in-memory resources, make up the merged total");
+    require(first.artifact_id() != combined, "the merged identity includes both entries");
+    require(first.read_object(ObjectHandle{second_tensor.index + first_objects}) == expected,
+            "the shifted tensor handle reads the second entry's original bytes");
+    const auto resource = first.find("resource/mtp/tokenizer.json");
+    require(first.in_memory(resource) && first.read_object(resource) == resources[0].bytes,
+            "the shifted in-memory resource handle reads its own bytes");
+    require(first.directory().files.front().path &&
+                !std::filesystem::path(*first.directory().files.front().path).is_absolute(),
+            "the first entry keeps its own relative shard name");
+    for (std::size_t index = 1; index < first.directory().files.size(); ++index) {
+        const auto& record = first.directory().files[index];
+        require(record.path && std::filesystem::path(*record.path).is_absolute(),
+                "a merged file record never depends on the first entry's directory");
+    }
+}
+
+void a_ninfer_first_file_survives_adoption() {
+    Scratch scratch;
+    std::map<std::string, std::vector<std::byte>> bodies;
+    Reader first(write_model(scratch, "base.gguf", bodies, {kModel[0]}));
+    Fixture fixture;
+    fixture.write();
+    Reader second(fixture.entry);
+    const auto asset = second.find("asset");
+    const auto divisors = second.find("divisors");
+    const auto expected_asset = second.read_object(asset);
+    const auto expected_divisors = second.read_object(divisors);
+    const auto base_objects = first.directory().objects.size();
+    first.adopt_entry(second);
+    require(first.read_object(ObjectHandle{base_objects + asset.index}) == expected_asset &&
+                first.read_object(ObjectHandle{base_objects + divisors.index}) == expected_divisors,
+            "the adopted v3 first file and its continuation part retain their payload headers and bytes");
+    for (std::size_t index = 1; index < first.directory().files.size(); ++index) {
+        const auto& record = first.directory().files[index];
+        require(record.path && std::filesystem::path(*record.path).is_absolute(),
+                "a null first-file path becomes the source artifact's absolute path, not the destination's");
+    }
+}
+
+// Metadata can supply a frontend without a checkpoint file: the Reader owns the bytes, gives them the
+// same resource id and checksum as a file-backed resource, and does not invent a payload file for them.
+void resource_bytes_stay_in_the_entry() {
+    Scratch scratch;
+    std::map<std::string, std::vector<std::byte>> bodies;
+    const auto release = write_model(scratch, "model.gguf", bodies);
+    Reader reader(release);
+    artifact::Directory semantics;
+    semantics.components.emplace("text", Component{.config = Json::object(),
+                                                    .target = std::string("text")});
+    reader.adopt_plan(LoadPlan{std::move(semantics), {}});
+
+    const auto file_count = reader.directory().files.size();
+    const auto byte_count = reader.file_bytes();
+    std::vector<Reader::ResourceBytes> resources(2);
+    resources[0].component = resources[1].component = "text";
+    resources[0].role = "tokenizer.json";
+    resources[1].role = "generation_config.json";
+    for (const char symbol : std::string_view("{}") ) {
+        resources[0].bytes.push_back(std::byte(std::uint8_t(symbol)));
+        resources[1].bytes.push_back(std::byte(std::uint8_t(symbol)));
+    }
+    reader.adopt_resource_bytes(resources);
+
+    require(reader.directory().files.size() == file_count && reader.file_bytes() == byte_count,
+            "an in-memory resource is not a file of the load");
+    const auto handle = reader.find("resource/text/tokenizer.json");
+    require(reader.in_memory(handle) && !reader.derived(handle),
+            "the object is owned, not a derived weight");
+    require(reader.read_object(handle) == resources[0].bytes && reader.verify_object(handle),
+            "the resource reads and verifies like a file-backed one");
+    std::vector<std::byte> suffix(1);
+    reader.read_object_range(handle, 1, suffix);
+    require(suffix == std::vector<std::byte>{resources[0].bytes[1]},
+            "a resource range is a range of the adopted bytes");
+
+    const auto objects = reader.directory().objects.size();
+    refuses("already holds an object", [&] { reader.adopt_resource_bytes(resources); });
+    require(reader.directory().objects.size() == objects,
+            "a rejected duplicate batch leaves the entry untouched");
+
+    Reader fresh(release);
+    artifact::Directory other;
+    other.components.emplace("text", Component{.config = Json::object(),
+                                               .target = std::string("text")});
+    fresh.adopt_plan(LoadPlan{std::move(other), {}});
+    const auto before = fresh.directory().objects.size();
+    resources[1].role = resources[0].role;
+    refuses("names it twice", [&] { fresh.adopt_resource_bytes(resources); });
+    require(fresh.directory().objects.size() == before,
+            "a duplicate role inside one batch cannot adopt its first resource");
+}
+
 } // namespace
 
 int main() {
@@ -461,6 +663,10 @@ int main() {
         refusals();
         identity_comes_from_the_model();
         a_release_is_read_not_rewritten();
+        a_resource_is_named_by_an_absolute_path();
+        a_second_entry_joins_with_shifted_handles();
+        a_ninfer_first_file_survives_adoption();
+        resource_bytes_stay_in_the_entry();
         std::cout << "gguf reader checks passed\n";
         return 0;
     } catch (const std::exception& error) {

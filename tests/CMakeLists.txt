@@ -163,6 +163,13 @@ ninfer_add_test(ninfer_p1_payload STANDALONE
 ninfer_add_test(ninfer_p1_options STANDALONE
   SOURCES experimental/p1_options.cpp LIBRARIES ninfer::engine ninfer_core ninfer::json)
 ninfer_stage_runtime_dlls(ninfer_p1_options)
+
+# The options an Engine refuses before it touches a device, among them the artifact paths a load
+# accepts: a `.gguf` release is opened in place, so it has to reach the loader that reads it.
+ninfer_add_test(ninfer_engine_option_validation_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_option_validation.cpp"
+  LIBRARIES ninfer::engine ninfer_core ninfer::json)
+ninfer_stage_runtime_dlls(ninfer_engine_option_validation_test)
 ninfer_add_test(ninfer_p1_rope STANDALONE
   SOURCES experimental/p1_rope.cpp LIBRARIES ninfer_ops)
 ninfer_op_oracle_options(ninfer_p1_rope)

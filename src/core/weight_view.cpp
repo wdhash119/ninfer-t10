@@ -193,7 +193,15 @@ WeightRegion contiguous_weight_region(const WeightView& view) {
         const auto& next = view.parts[i];
         validate_region(next);
         if (next.parent != merged.parent || next.begin != merged.end) {
-            throw std::invalid_argument("native input requires one contiguous parent region");
+            std::string shape;
+            for (const auto dim : view.shape) {
+                shape += (shape.empty() ? "" : "x") + std::to_string(dim);
+            }
+            throw std::invalid_argument("native input requires one contiguous parent region: shape " +
+                                        shape + ", " + std::to_string(view.parts.size()) +
+                                        " parts, part " + std::to_string(i) + " begins " +
+                                        std::to_string(next.begin) + " after " +
+                                        std::to_string(merged.end));
         }
         merged.end = next.end;
     }

@@ -109,118 +109,6 @@ void validate_memory_policy(const EngineOptions& options) {
     }
 }
 
-void validate_options(const EngineOptions& options) {
-    validate_memory_policy(options);
-    if (options.artifact_path.empty()) {
-        throw std::invalid_argument("Engine artifact_path must not be empty");
-    }
-    if (!artifact::is_artifact_or_bundle_path(options.artifact_path)) {
-        throw std::invalid_argument("NInfer accepts only .ninfer or .ninfer-bundle artifacts");
-    }
-    if (options.max_context == 0) {
-        throw std::invalid_argument("Engine max_context must be nonzero");
-    }
-    switch (options.kv_capacity.mode) {
-    case KvCapacityMode::Explicit:
-        if (options.kv_capacity.explicit_tokens == 0) {
-            throw std::invalid_argument("Engine explicit kv_capacity must be nonzero");
-        }
-        if (options.kv_capacity.automatic_headroom_bytes != 0) {
-            throw std::invalid_argument(
-                "Engine explicit kv_capacity must not carry automatic headroom");
-        }
-        break;
-    case KvCapacityMode::Automatic:
-        if (options.kv_capacity.explicit_tokens != 0) {
-            throw std::invalid_argument(
-                "Engine automatic kv_capacity must not carry explicit tokens");
-        }
-        break;
-    default:
-        throw std::invalid_argument("Engine kv_capacity mode is invalid");
-    }
-    if (options.suspend.enabled) {
-        if (options.wddm_evictable_budget) {
-            throw std::invalid_argument(
-                "model suspend cannot be combined with the WDDM evictable budget: the budget "
-                "commits the device arenas at startup, and a suspend releases them");
-        }
-        const std::vector<int> ids =
-            options.devices.empty() ? std::vector<int>{options.device} : options.devices;
-        for (const int id : ids) {
-            if (!vmm::supported(id)) {
-                throw std::invalid_argument(
-                    "model suspend requires CUDA virtual memory management on device " +
-                    std::to_string(id));
-            }
-        }
-    }
-    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1," +
-                                    std::to_string(kMaximumConcurrency) + "]");
-    }
-    if (options.pending_timeout_ms == 0) {
-        throw std::invalid_argument("Engine pending timeout must be nonzero");
-    }
-    const ContextCacheOptions& cache = options.context_cache;
-    if (cache.host_cache_auto ? cache.host_cache_budget_bytes.has_value()
-                              : cache.host_cache_max_bytes || cache.host_cache_percent) {
-        throw std::invalid_argument(
-            "an automatic host cache takes no budget, and its cap and percent need it");
-    }
-    if (cache.host_cache_percent &&
-        (*cache.host_cache_percent == 0 || *cache.host_cache_percent > 100)) {
-        throw std::invalid_argument("host cache percent must be in [1,100]");
-    }
-    if (options.decode_rounds_per_prefill > kMaximumDecodeRoundsPerPrefill) {
-        throw std::invalid_argument("Engine decode_rounds_per_prefill must be in [0,4096]");
-    }
-    if (options.prefill_stall_budget_ms > runtime::kMaximumPrefillStallBudgetMs) {
-        throw std::invalid_argument("Engine prefill_stall_budget_ms must be in [0,60000]");
-    }
-    if (options.prefill_fold_hold_ms > kMaximumPrefillFoldHoldMs) {
-        throw std::invalid_argument("Engine prefill_fold_hold_ms must be in [0,2000]");
-    }
-    if (options.enable_vision && options.media_live_bytes == 0) {
-        throw std::invalid_argument(
-            "Engine media_live_bytes must be nonzero when Vision is enabled");
-    }
-    if (options.cuda_graph_allowance_bytes != 0 && options.cuda_graph_mode == CudaGraphMode::Off) {
-        throw std::invalid_argument(
-            "Engine cuda_graph_allowance_bytes requires CUDA graphs to be enabled");
-    }
-    if (options.kv_host_tier.enabled()) {
-        // One device's arena; host-memory pages the device reads in place; and pinned host
-        // memory that host or disk experts would compete for.
-        if (options.devices.size() > 1 || options.tensor_parallel) {
-            throw std::invalid_argument("--kv-host-mib runs on one device");
-        }
-        if (options.expert_residency != ExpertResidency::Device) {
-            throw std::invalid_argument("--kv-host-mib requires --expert-residency device");
-        }
-        if (serialized_copy_queue()) {
-            throw std::invalid_argument(
-                "--kv-host-mib needs a native Linux driver: Windows and WSL2 charge pinned host "
-                "memory to the GPU's shared segment");
-        }
-    }
-    if (options.media_preprocess_threads > 64) {
-        throw std::invalid_argument("Engine media_preprocess_threads must be in [0,64]");
-    }
-    if (!std::isfinite(options.rope_yarn_factor) || options.rope_yarn_factor < 1.0F ||
-        options.rope_yarn_factor > 4.0F) {
-        throw std::invalid_argument("Engine rope_yarn_factor must be finite and in [1,4]");
-    }
-    if (!std::isfinite(options.rope_scaling_factor) || options.rope_scaling_factor < 1.0F ||
-        options.rope_scaling_factor > 32.0F) {
-        throw std::invalid_argument("Engine rope_scaling_factor must be finite and in [1,32]");
-    }
-    if (options.rope_scaling_factor > 1.0F &&
-        (options.rope_yarn || options.rope_yarn_factor > 1.0F)) {
-        throw std::invalid_argument(
-            "Engine rope_scaling_factor excludes rope_yarn and rope_yarn_factor");
-    }
-}
 
 // The hybrid index ranks admission sources and values snapshots with the same calibrated
 // prefill and Host-to-Device coefficients the Legacy ResourceManager prices materialization with.
@@ -973,6 +861,146 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
 
 } // namespace
 
+// Refuses the options no Engine can start with, each mode's bounds included. `construct_model`
+// calls this first, before a device or a file is touched, so a wrong option is one message rather
+// than a failed startup.
+void validate_engine_options(const EngineOptions& options) {
+    validate_memory_policy(options);
+    if (options.artifact_path.empty()) {
+        throw std::invalid_argument("Engine artifact_path must not be empty");
+    }
+    // A `.gguf` release is an artifact path too: the Reader opens its shards where they lie, and the
+    // model loader's plan supplies the components, parameters and Uses a container of ggml blocks
+    // cannot state. A `.ninfer-bundle` is resolved to its base artifact before this runs, and one
+    // named here is still accepted, as it is for the callers that check options without loading.
+    if (!artifact::is_artifact_or_bundle_path(options.artifact_path) &&
+        options.artifact_path.extension() != ".gguf") {
+        throw std::invalid_argument(
+            "NInfer accepts only .ninfer, .ninfer-bundle, .gguf or .gguf-bundle artifacts");
+    }
+    // The persistent disk KV tier names the directories it keeps KV in after the artifact's id
+    // (`artifact_scoped_disk_tier`), and a GGUF's id is structural: architecture, tensor count and shard
+    // lengths, because the container carries no digest of its weights. Two releases converted from
+    // checkpoints of one shape share that id and hold different numbers, so a tier scoped by it would
+    // let one model restore another's KV and its draft state after a restart. Making the id content-
+    // addressed means hashing every weight, which a direct load does not do; the honest answer is to
+    // refuse the tier for a release read where it lies and name what would qualify.
+    if ((options.artifact_path.extension() == ".gguf" ||
+         options.artifact_path.extension() == ".gguf-bundle") &&
+        !options.context_cache.disk_kv_path.empty()) {
+        throw std::invalid_argument(
+            "--disk-kv-path keeps KV and draft state across restarts in a directory named after the "
+            "artifact's id, and a direct .gguf/.gguf-bundle load's id is its architecture, tensor count and shard "
+            "lengths -- not its weights -- so two releases of one shape would share it. A persistent "
+            "disk KV tier needs a content-addressed artifact: convert the release with the matching "
+            "recipe and load the .ninfer, or run without --disk-kv-path (the Device and Host tiers, "
+            "and a cache that does not outlive the run, are unaffected)");
+    }
+    if (options.max_context == 0) {
+        throw std::invalid_argument("Engine max_context must be nonzero");
+    }
+    switch (options.kv_capacity.mode) {
+    case KvCapacityMode::Explicit:
+        if (options.kv_capacity.explicit_tokens == 0) {
+            throw std::invalid_argument("Engine explicit kv_capacity must be nonzero");
+        }
+        if (options.kv_capacity.automatic_headroom_bytes != 0) {
+            throw std::invalid_argument(
+                "Engine explicit kv_capacity must not carry automatic headroom");
+        }
+        break;
+    case KvCapacityMode::Automatic:
+        if (options.kv_capacity.explicit_tokens != 0) {
+            throw std::invalid_argument(
+                "Engine automatic kv_capacity must not carry explicit tokens");
+        }
+        break;
+    default:
+        throw std::invalid_argument("Engine kv_capacity mode is invalid");
+    }
+    if (options.suspend.enabled) {
+        if (options.wddm_evictable_budget) {
+            throw std::invalid_argument(
+                "model suspend cannot be combined with the WDDM evictable budget: the budget "
+                "commits the device arenas at startup, and a suspend releases them");
+        }
+        const std::vector<int> ids =
+            options.devices.empty() ? std::vector<int>{options.device} : options.devices;
+        for (const int id : ids) {
+            if (!vmm::supported(id)) {
+                throw std::invalid_argument(
+                    "model suspend requires CUDA virtual memory management on device " +
+                    std::to_string(id));
+            }
+        }
+    }
+    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
+        throw std::invalid_argument("Engine max_concurrency must be in [1," +
+                                    std::to_string(kMaximumConcurrency) + "]");
+    }
+    if (options.pending_timeout_ms == 0) {
+        throw std::invalid_argument("Engine pending timeout must be nonzero");
+    }
+    const ContextCacheOptions& cache = options.context_cache;
+    if (cache.host_cache_auto ? cache.host_cache_budget_bytes.has_value()
+                              : cache.host_cache_max_bytes || cache.host_cache_percent) {
+        throw std::invalid_argument(
+            "an automatic host cache takes no budget, and its cap and percent need it");
+    }
+    if (cache.host_cache_percent &&
+        (*cache.host_cache_percent == 0 || *cache.host_cache_percent > 100)) {
+        throw std::invalid_argument("host cache percent must be in [1,100]");
+    }
+    if (options.decode_rounds_per_prefill > kMaximumDecodeRoundsPerPrefill) {
+        throw std::invalid_argument("Engine decode_rounds_per_prefill must be in [0,4096]");
+    }
+    if (options.prefill_stall_budget_ms > runtime::kMaximumPrefillStallBudgetMs) {
+        throw std::invalid_argument("Engine prefill_stall_budget_ms must be in [0,60000]");
+    }
+    if (options.prefill_fold_hold_ms > kMaximumPrefillFoldHoldMs) {
+        throw std::invalid_argument("Engine prefill_fold_hold_ms must be in [0,2000]");
+    }
+    if (options.enable_vision && options.media_live_bytes == 0) {
+        throw std::invalid_argument(
+            "Engine media_live_bytes must be nonzero when Vision is enabled");
+    }
+    if (options.cuda_graph_allowance_bytes != 0 && options.cuda_graph_mode == CudaGraphMode::Off) {
+        throw std::invalid_argument(
+            "Engine cuda_graph_allowance_bytes requires CUDA graphs to be enabled");
+    }
+    if (options.kv_host_tier.enabled()) {
+        // One device's arena; host-memory pages the device reads in place; and pinned host
+        // memory that host or disk experts would compete for.
+        if (options.devices.size() > 1 || options.tensor_parallel) {
+            throw std::invalid_argument("--kv-host-mib runs on one device");
+        }
+        if (options.expert_residency != ExpertResidency::Device) {
+            throw std::invalid_argument("--kv-host-mib requires --expert-residency device");
+        }
+        if (serialized_copy_queue()) {
+            throw std::invalid_argument(
+                "--kv-host-mib needs a native Linux driver: Windows and WSL2 charge pinned host "
+                "memory to the GPU's shared segment");
+        }
+    }
+    if (options.media_preprocess_threads > 64) {
+        throw std::invalid_argument("Engine media_preprocess_threads must be in [0,64]");
+    }
+    if (!std::isfinite(options.rope_yarn_factor) || options.rope_yarn_factor < 1.0F ||
+        options.rope_yarn_factor > 4.0F) {
+        throw std::invalid_argument("Engine rope_yarn_factor must be finite and in [1,4]");
+    }
+    if (!std::isfinite(options.rope_scaling_factor) || options.rope_scaling_factor < 1.0F ||
+        options.rope_scaling_factor > 32.0F) {
+        throw std::invalid_argument("Engine rope_scaling_factor must be finite and in [1,32]");
+    }
+    if (options.rope_scaling_factor > 1.0F &&
+        (options.rope_yarn || options.rope_yarn_factor > 1.0F)) {
+        throw std::invalid_argument(
+            "Engine rope_scaling_factor excludes rope_yarn and rope_yarn_factor");
+    }
+}
+
 void install_device_route_profile_for(const EngineOptions& options, const DeviceContext& device) {
     std::vector<int> installed;
     for (const int id : device.device_ids()) {
@@ -1088,7 +1116,7 @@ ResidencyTransition ModelInstance::resume(DeviceContext& device, DeviceSnapshot&
 
 static ConstructedModel construct_model_impl(const EngineOptions& requested, DeviceContext& device,
                                              KvmemBudgetPlan* budget_plan) {
-    validate_options(requested);
+    validate_engine_options(requested);
     install_device_route_profile_for(requested, device);
     std::shared_ptr<core::ResidentMemorySession> residency;
     if (requested.cuda_memory_policy == CudaMemoryPolicy::StrictVram) {

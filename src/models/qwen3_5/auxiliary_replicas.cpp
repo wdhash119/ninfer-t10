@@ -9,7 +9,11 @@ namespace ninfer::models::qwen3_5 {
 namespace {
 
 Tensor auxiliary_tensor(const BoundWeight& weight) {
-    return weight_tensor(weight.view, {static_cast<std::int32_t>(weight.view.shape[0])});
+    try {
+        return weight_tensor(weight.view, {static_cast<std::int32_t>(weight.view.shape[0])});
+    } catch (const std::exception& error) {
+        throw std::invalid_argument(weight.name + ": auxiliary tensor: " + error.what());
+    }
 }
 
 } // namespace

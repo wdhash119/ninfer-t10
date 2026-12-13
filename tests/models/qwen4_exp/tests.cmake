@@ -20,6 +20,26 @@ ninfer_add_test(ninfer_qwen4_exp_config_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_model_loading)
 
+ninfer_add_test(ninfer_qwen4_exp_gguf_native_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_native.cpp"
+  LIBRARIES ninfer_model_loading)
+set_tests_properties(ninfer_qwen4_exp_gguf_native_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_qwen4_exp_gguf_plan_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_plan.cpp"
+  LIBRARIES ninfer_model_loading)
+set_tests_properties(ninfer_qwen4_exp_gguf_plan_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_qwen4_exp_gguf_components_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_components.cpp"
+  LIBRARIES ninfer_model_loading)
+set_tests_properties(ninfer_qwen4_exp_gguf_components_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_qwen4_exp_gguf_vision_compare_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_vision_compare.cpp"
+  LIBRARIES ninfer_model_loading)
+set_tests_properties(ninfer_qwen4_exp_gguf_vision_compare_test PROPERTIES SKIP_RETURN_CODE 77)
+
 ninfer_add_test(ninfer_qwen4_exp_slice_real
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_slice_real.cpp"
   LIBRARIES ninfer_model_loading ninfer_ops)

@@ -680,9 +680,27 @@ xxh3，`segments()` 给出单一区间，direct I/O、按偏移读取与既有�
 未使用缓存的加载只列 release。每对象一个文件是为了写入原子：临时名写入后 rename，一次加载要么看到
 完整条目要么看不到。
 
-key 覆盖入口身份、源对象 id、变换身份（`identity()`，含 `untile_taps` 的三个宽度）与产出对象的 id、
-format、layout、shape、字节数。入口身份取自 artifact_id 的十六进制，而 GGUF 的 id 由内容导出：改名
-后缓存仍命中；两个 release 的 norm 数值完全相同也不会互读——缓存键携带的是身份，不是内容。
+key（文本版本 `nids:v2`）覆盖五件事：入口身份（artifact_id 的十六进制）、源对象 id、源的**内容摘要**
+（源对象字节的 XXH3-64）、变换身份（`identity()`，含 `untile_taps` 的三个宽度）与产出对象的 id、
+format、layout、shape、字节数。
+
+内容摘要这一项是必需的，因为入口身份不足以说明权重：GGUF 的 artifact id 是**结构**的——architecture、
+tensor 数、每个 shard 的长度——它不包含任何权重摘要（对全部权重做哈希意味着一次直接加载要把整个 release
+读一遍，27B 的量化 release 也是十几 GiB）。于是两个同形状、同量化、同布局的微调模型共享一个 artifact id
+而数值不同；只按 id 建键的缓存会把 A 计算出的 norm 交给 B，宽度、格式都对，值却属于别人。读源值的变换
+（`norm_centre`、`log_negate`、`untile_taps`、`cast_width`、`pad_rows`、`permute_heads`、
+`log_negate_heads`、`gather_rows`、`gather_columns`、`concatenate`）因此把源的字节摘要放进 key：
+改名的 release 仍命中（路径不在 key 里），同 id 而源字节不同的 release 必然失配，并写下自己的一份。
+`tiled_columns` 只读源对象的形状（列排列由宽度决定，见 §11.5），它以 `source-shape-only` 代替摘要，
+绝不为一个它不读的多 MiB 矩阵做哈希；`Sidecar::key_for` 对读值变换要求摘要、对 `tiled_columns`
+拒绝摘要，调用方给错是错误而不是命中。`concatenate` 还必须记录第二来源 id、第二来源内容摘要和
+interleave 宽度；Vision temporal slice 的组合或交错规则变化都不能命中旧值。
+
+摘要的读取本身就是派生要用的那次读取：`adopt_plan` 在有 sidecar 且变换读值时先 `read_object` 一次、
+算出摘要、把同一份字节交给 `derive_bytes`，所以一次 miss 只读源一次；命中时这份字节被丢弃（命中的代价
+是这次读取，它正是命中可信的原因）；没有 sidecar 时仍是原来的惰性计算。key 文本从 `nids:v1` 升到
+`nids:v2`，文件名（key 的哈希）随之为另一组名字：旧版本写下的文件不会再被找到，只是留在目录里，不会被
+读入（文件格式版本 `NIDS` 仍是 1）。
 
 | 模式 | 读取 | 写入 | 与自身不符的条目 |
 |---|---|---|---|

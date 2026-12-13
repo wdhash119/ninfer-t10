@@ -82,14 +82,18 @@ enum class ExpertResidency : std::uint8_t {
 // a GGUF release stores in the form its exporter chose (a norm as `1 + w`, `A_log` where the model reads
 // `log(-x)`, a convolution channel-last) and an artifact keeps in the form the model reads. Only those
 // live there: a weight a release already stores readably is read from the release, and a cache that
-// duplicated it would be a second copy of the model to keep in step. See docs/maintainer/
-// artifact-container.md section 11.6.
+// duplicated it would be a second copy of the model to keep in step. A copy is found by the entry's id,
+// the transformation and the declared result, and -- for a transformation that reads its source's values
+// -- by the source's bytes, because an entry's id describes a container and not its weights. See
+// docs/maintainer/artifact-container.md section 11.6.
 enum class SidecarMode : std::uint8_t {
     // Never look, never write: every load computes, and a load that is not caching leaves no files.
     Off,
     // Read a cached copy if one is there; on a miss compute and leave one. A hit is read positionally
-    // and is not re-hashed -- that is what the mode exists to avoid -- so a payload corrupted behind a
-    // valid header is caught by the object's own checksum, and repaired by Refresh.
+    // and its payload is not re-hashed -- that is what the mode exists to avoid -- so a payload corrupted
+    // behind a valid header is caught by the object's own checksum, and repaired by Refresh. The key
+    // itself is computed from the source's bytes before the lookup, since that is what a cached weight is
+    // a function of.
     Auto,
     // Read a cached copy if one is there; compute otherwise; never write.
     ReadOnly,

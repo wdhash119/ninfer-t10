@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <set>
 #include <vector>
 
 namespace ninfer::artifact {
@@ -25,15 +26,91 @@ std::uint64_t hash_file_xxh3(const std::filesystem::path& path) {
     return stream.digest();
 }
 
+BundleComponent parse_component(const Json& entry, const std::string& role,
+                                const std::filesystem::path& base_dir,
+                                const std::filesystem::path& manifest_path,
+                                bool verify_checksums, bool allow_shards) {
+    if (allow_shards) {
+        require_members(entry, {"path"}, {"sha256", "xxh3", "bytes", "shards"},
+                        "bundle component " + role);
+    } else {
+        require_members(entry, {"path"}, {"sha256", "xxh3", "bytes"},
+                        "bundle component " + role);
+    }
+    BundleComponent bc;
+    const std::filesystem::path rel(require_id(entry.at("path"), role + ".path"));
+    bc.path = rel.is_absolute() ? rel : (base_dir / rel);
+    if (!std::filesystem::is_regular_file(bc.path)) {
+        throw ArtifactError(manifest_path.string() + ": missing component '" + role + "' at " +
+                            bc.path.string());
+    }
+    const std::uint64_t actual_bytes = std::filesystem::file_size(bc.path);
+    if (entry.contains("bytes")) {
+        bc.bytes = require_u64(entry.at("bytes"), role + ".bytes", true);
+        if (bc.bytes != actual_bytes) {
+            throw ArtifactError(manifest_path.string() + ": component '" + role + "' size is " +
+                                std::to_string(actual_bytes) + ", manifest expects " +
+                                std::to_string(bc.bytes));
+        }
+    } else {
+        bc.bytes = actual_bytes;
+    }
+    if (entry.contains("sha256")) {
+        bc.sha256 = require_id(entry.at("sha256"), role + ".sha256");
+        if (bc.sha256.size() != 64 ||
+            bc.sha256.find_first_not_of("0123456789abcdef") != std::string::npos) {
+            throw ArtifactError(role + ".sha256 must be 64 lowercase hex digits");
+        }
+    }
+    if (entry.contains("xxh3")) {
+        const auto parsed = parse_xxh3_hex(require_id(entry.at("xxh3"), role + ".xxh3"));
+        if (!parsed) { throw ArtifactError(role + ".xxh3 must be 16 lowercase hex digits"); }
+        bc.xxh3 = *parsed;
+    }
+    if (verify_checksums && bc.xxh3 && !(allow_shards && entry.contains("shards"))) {
+        const std::uint64_t got = hash_file_xxh3(bc.path);
+        if (got != *bc.xxh3) {
+            throw ArtifactError(manifest_path.string() + ": component '" + role +
+                                "' XXH3 mismatch (got " + format_xxh3_hex(got) +
+                                ", expected " + format_xxh3_hex(*bc.xxh3) + ")");
+        }
+    }
+    if (entry.contains("shards")) {
+        const auto& shards = entry.at("shards");
+        if (!shards.is_array() || shards.empty()) {
+            throw ArtifactError(role + ".shards must be a nonempty array");
+        }
+        for (std::size_t index = 0; index < shards.size(); ++index) {
+            bc.shards.push_back(parse_component(shards[index],
+                role + ".shards[" + std::to_string(index) + "]", base_dir, manifest_path,
+                verify_checksums, false));
+        }
+        if (bc.path.lexically_normal() != bc.shards.front().path.lexically_normal()) {
+            throw ArtifactError(role + ".path must be the same file as shards[0].path");
+        }
+        const auto& first = bc.shards.front();
+        if (bc.bytes != first.bytes || (!bc.sha256.empty() && bc.sha256 != first.sha256) ||
+            (bc.xxh3 && first.xxh3 && bc.xxh3 != first.xxh3)) {
+            throw ArtifactError(role + ": path and shards[0] describe different bytes or hashes");
+        }
+    }
+    return bc;
+}
+
 } // namespace
 
 bool is_bundle_path(const std::filesystem::path& path) noexcept {
-    return path.extension() == ".ninfer-bundle";
+    const auto ext = path.extension();
+    return ext == ".ninfer-bundle" || ext == ".gguf-bundle";
+}
+
+bool is_gguf_bundle_path(const std::filesystem::path& path) noexcept {
+    return path.extension() == ".gguf-bundle";
 }
 
 bool is_artifact_or_bundle_path(const std::filesystem::path& path) noexcept {
     const auto ext = path.extension();
-    return ext == ".ninfer" || ext == ".ninfer-bundle";
+    return ext == ".ninfer" || ext == ".ninfer-bundle" || ext == ".gguf-bundle";
 }
 
 BundleManifest load_bundle(const std::filesystem::path& manifest_path, bool verify_checksums) {
@@ -45,11 +122,16 @@ BundleManifest load_bundle(const std::filesystem::path& manifest_path, bool veri
     const Json root = parse_json(content, manifest_path.string());
     require_members(root, {"format", "components"}, {"name", "created_by", "metadata"},
                     "ninfer-bundle");
-    const std::string fmt = require_id(root.at("format"), "ninfer-bundle.format");
-    if (fmt != "ninfer-bundle-v1") {
+    const std::string fmt = require_id(root.at("format"), "bundle.format");
+    if (fmt != "ninfer-bundle-v1" && fmt != "gguf-bundle-v1") {
         throw ArtifactError(manifest_path.string() + ": unsupported bundle format " + fmt);
     }
+    const bool gguf = fmt == "gguf-bundle-v1";
+    if (gguf != is_gguf_bundle_path(manifest_path)) {
+        throw ArtifactError(manifest_path.string() + ": bundle extension and format disagree");
+    }
     BundleManifest out;
+    out.format = fmt;
     if (root.contains("name")) { out.name = require_id(root.at("name"), "ninfer-bundle.name"); }
     if (root.contains("metadata")) {
         if (!root.at("metadata").is_object()) {
@@ -64,48 +146,8 @@ BundleManifest load_bundle(const std::filesystem::path& manifest_path, bool veri
     const auto base_dir = manifest_path.parent_path();
     for (const auto& [role, entry] : comps.items()) {
         (void)require_id(Json(role), "bundle component role");
-        require_members(entry, {"path"}, {"sha256", "xxh3", "bytes"}, "bundle component " + role);
-        BundleComponent bc;
-        const std::filesystem::path rel(require_id(entry.at("path"), role + ".path"));
-        bc.path = rel.is_absolute() ? rel : (base_dir / rel);
-        if (!std::filesystem::is_regular_file(bc.path)) {
-            throw ArtifactError(manifest_path.string() + ": missing component '" + role + "' at " +
-                                bc.path.string());
-        }
-        const std::uint64_t actual_bytes = std::filesystem::file_size(bc.path);
-        if (entry.contains("bytes")) {
-            bc.bytes = require_u64(entry.at("bytes"), role + ".bytes", true);
-            if (bc.bytes != actual_bytes) {
-                throw ArtifactError(manifest_path.string() + ": component '" + role + "' size is " +
-                                    std::to_string(actual_bytes) + ", manifest expects " +
-                                    std::to_string(bc.bytes));
-            }
-        } else {
-            bc.bytes = actual_bytes;
-        }
-        if (entry.contains("sha256")) {
-            bc.sha256 = require_id(entry.at("sha256"), role + ".sha256");
-            if (bc.sha256.size() != 64 ||
-                bc.sha256.find_first_not_of("0123456789abcdef") != std::string::npos) {
-                throw ArtifactError(role + ".sha256 must be 64 lowercase hex digits");
-            }
-        }
-        if (entry.contains("xxh3")) {
-            const auto parsed = parse_xxh3_hex(require_id(entry.at("xxh3"), role + ".xxh3"));
-            if (!parsed) {
-                throw ArtifactError(role + ".xxh3 must be 16 lowercase hex digits");
-            }
-            bc.xxh3 = *parsed;
-        }
-        if (verify_checksums && bc.xxh3) {
-            const std::uint64_t got = hash_file_xxh3(bc.path);
-            if (got != *bc.xxh3) {
-                throw ArtifactError(manifest_path.string() + ": component '" + role +
-                                    "' XXH3 mismatch (got " + format_xxh3_hex(got) +
-                                    ", expected " + format_xxh3_hex(*bc.xxh3) + ")");
-            }
-        }
-        out.components.emplace(role, std::move(bc));
+        out.components.emplace(role, parse_component(entry, role, base_dir, manifest_path,
+                                                     verify_checksums, gguf));
     }
     if (!out.components.contains("text")) {
         throw ArtifactError(manifest_path.string() + ": bundle requires a 'text' base component");
@@ -117,7 +159,26 @@ ResolvedBundle resolve_bundle(const std::filesystem::path& manifest_path, bool v
     const BundleManifest manifest = load_bundle(manifest_path, verify_checksums);
     ResolvedBundle resolved;
     resolved.name          = manifest.name;
+    resolved.format        = manifest.format;
+    resolved.components    = manifest.components;
     resolved.base_artifact = manifest.components.at("text").path;
+    if (manifest.format == "gguf-bundle-v1") {
+        static const std::set<std::string, std::less<>> roles{
+            "text", "vision", "mtp", "draft", "ple", "ngram"};
+        for (const auto& [role, component] : manifest.components) {
+            if (!roles.contains(role)) {
+                throw ArtifactError(manifest_path.string() + ": unknown GGUF component role '" +
+                                    role + "'");
+            }
+        }
+        if (manifest.components.contains("mtp") && manifest.components.contains("draft")) {
+            throw ArtifactError(manifest_path.string() + ": use only one of 'mtp' and 'draft'");
+        }
+        if (manifest.components.contains("ple") && manifest.components.contains("ngram")) {
+            throw ArtifactError(manifest_path.string() + ": use only one of 'ple' and 'ngram'");
+        }
+        return resolved;
+    }
     if (const auto ple = manifest.components.find("ple"); ple != manifest.components.end()) {
         resolved.ngram_table = ple->second.path;
     }

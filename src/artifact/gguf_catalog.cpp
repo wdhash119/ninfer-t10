@@ -341,9 +341,28 @@ std::uint64_t shard_alignment(const std::map<std::string, GgufValue, std::less<>
 // only while this runs, and the catalogue keeps no descriptor.
 struct ParsedShard {
     GgufShard shard;
+    // The 1-based place in the split the name gave this file, which is what its own `split.no` is
+    // checked against; 1 for a release that is one file.
+    std::uint64_t number = 1;
     std::map<std::string, GgufTensor, std::less<>> tensors;
     std::map<std::string, GgufValue, std::less<>> metadata;
 };
+
+// A `split.*` count this shard states, or nullopt where it states none: `gguf-split` writes its own
+// place into every shard, while a file split by another tool states only what that tool chose to. An
+// absent key is a shard that says nothing about this; a key that is present and holds something other
+// than a nonnegative integer is a shard that says something this catalogue cannot read, which is a
+// refusal rather than a silence.
+std::optional<std::uint64_t> split_count(const ParsedShard& part, std::string_view key) {
+    const auto found = part.metadata.find(std::string(key));
+    if (found == part.metadata.end()) { return std::nullopt; }
+    const auto stated = found->second.cardinal();
+    if (!stated) {
+        throw GgufError(part.shard.path.string() + ": " + std::string(key) +
+                        " is not a nonnegative integer");
+    }
+    return stated;
+}
 
 ParsedShard parse_shard(const std::filesystem::path& path) {
     const InputFile file(path); // throws for a missing or unreadable file, with the path in it
@@ -620,21 +639,41 @@ GgufCatalog::GgufCatalog(const std::filesystem::path& entry) : entry_(entry) {
                 missing_shards_.push_back(shard);
                 continue;
             }
+            // Placed by the name's ordinal, not by its position in `parsed`: a shard missing from the
+            // directory leaves a gap the next one's `split.no` must still agree with.
             parsed.push_back(parse_shard(path));
+            parsed.back().number = shard;
         }
     }
 
-    // The first shard's records describe the model; a later shard repeats them with its own
-    // `split.*` added, so there is nothing to reconcile but the count the name already states.
-    metadata_ = std::move(parsed.front().metadata);
+    // Each shard states where it belongs: GGUF_KEY_SPLIT_NO (0-based) and GGUF_KEY_SPLIT_COUNT are
+    // what llama.cpp's `gguf-split` writes into every one of them. A shard whose own number, or whose
+    // count, disagrees with the name it was opened by was renamed, rebuilt or assembled from another
+    // split -- and reading it as one model would mix unrelated tensors, silently, because each shard's
+    // window still resolves and each tensor's bytes are still whole.
     if (split_) {
-        // GGUF_KEY_SPLIT_TENSOR_COUNT. A split whose shards disagree with its name was renamed or
-        // rebuilt, and reading it as one model would mix unrelated tensors.
-        if (const auto declared = cardinal("split.count"); declared && *declared != count) {
-            throw GgufError(entry.string() + ": split.count is " + std::to_string(*declared) +
-                            ", the name says " + std::to_string(count));
+        for (const auto& part : parsed) {
+            const std::string where = part.shard.path.string();
+            const auto number = split_count(part, "split.no");
+            const auto total = split_count(part, "split.count");
+            // Some Unsloth releases write exactly this legacy pair in their last shard, while the
+            // filename and the first shard still describe the complete split correctly. Tolerate only
+            // that observed pair, not a general mismatch of shard ordinals or counts.
+            const bool legacy_last = part.number > 1 && number && total && *number == 0 && *total == 1;
+            if (number && *number != part.number - 1 && !legacy_last) {
+                throw GgufError(where + ": split.no is " + std::to_string(*number) +
+                                ", and the name makes this shard " + std::to_string(part.number) +
+                                " of " + std::to_string(count));
+            }
+            if (total && *total != count && !legacy_last) {
+                throw GgufError(where + ": split.count is " + std::to_string(*total) +
+                                ", the name says " + std::to_string(count));
+            }
         }
     }
+    // The first shard's records describe the model; a later shard repeats them with its own
+    // `split.*` added, so the first one's are the model's.
+    metadata_ = std::move(parsed.front().metadata);
     const std::uint64_t alignment = parsed.front().shard.alignment;
 
     for (auto& part : parsed) {
@@ -653,6 +692,27 @@ GgufCatalog::GgufCatalog(const std::filesystem::path& entry) : entry_(entry) {
             tensors_.emplace(name, std::move(tensor));
         }
         shards_.push_back(std::move(part.shard));
+    }
+
+    // GGUF_KEY_SPLIT_TENSOR_COUNT, the number of tensors the whole split holds. It is only a claim
+    // about a complete set: a shard the directory lacks makes the count this catalogue holds a
+    // smaller one for reasons the release is not wrong about, which `missing_shards()` already names.
+    // A key of another type is refused either way -- that is a record nothing can compare, not a
+    // record a missing shard explains.
+    if (split_) {
+        if (const auto found = metadata_.find("split.tensors.count"); found != metadata_.end()) {
+            const auto declared = found->second.cardinal();
+            if (!declared) {
+                throw GgufError(entry_.string() +
+                                ": split.tensors.count is not a nonnegative integer");
+            }
+            if (missing_shards_.empty() && *declared != tensors_.size()) {
+                throw GgufError(entry_.string() + ": split.tensors.count is " +
+                                std::to_string(*declared) + ", and the " +
+                                std::to_string(shards_.size()) + " shards hold " +
+                                std::to_string(tensors_.size()) + " tensors");
+            }
+        }
     }
 
     // Windows back to back, starting at zero. `Reader::segments()` maps a payload offset to

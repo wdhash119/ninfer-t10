@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <system_error>
 #include <vector>
 
@@ -178,15 +179,42 @@ std::string_view sidecar_mode_name(SidecarMode mode) noexcept {
 Sidecar::Sidecar(std::filesystem::path directory, std::string entry, SidecarMode mode)
     : directory_(std::move(directory)), entry_(std::move(entry)), mode_(mode) {}
 
-SidecarKey Sidecar::key_for(const DerivedObject& object, std::string_view source_id) const {
-    // One line per question a cached copy has to answer: which entry, which object of it, which
-    // transformation with which widths, and which result was declared. A cached copy of one model's norm
-    // therefore cannot be handed to another model whose norms happen to be the same width, and a plan
-    // that changes what a weight is misses the cache instead of reading a stale weight.
-    std::string text = "nids:v1\nentry:";
+SidecarKey Sidecar::key_for(const DerivedObject& object, std::string_view source_id,
+                            std::optional<std::uint64_t> source_xxh3,
+                            std::string_view second_source_id,
+                            std::optional<std::uint64_t> second_xxh3) const {
+    // A transformation that reads its source's values is a function of them, and the entry's id says
+    // which container those values are in -- architecture, tensor count, shard lengths -- not which
+    // numbers it holds. So the key names the bytes too, and a plan that changes what a weight is, or a
+    // release that differs only in its values, misses the cache instead of reading a plausible stale
+    // weight. A transformation that reads only the source's shape is a function of the widths the
+    // declared object already states, so it neither needs nor pays for a digest.
+    const bool reads_source = derived_reads_source(object.transform);
+    if (reads_source != source_xxh3.has_value()) {
+        throw ArtifactError(object.object.id + ": a cache key " +
+                            (reads_source ? "needs its source's bytes, which this transformation reads"
+                                          : "takes no source digest, and this object's transformation "
+                                            "reads only its source's shape"));
+    }
+    // One line per question a cached copy has to answer: which entry, which object of it, which bytes
+    // of that object (or that only its shape was read), which transformation with which widths, and
+    // which result was declared.
+    std::string text = "nids:v2\nentry:";
     text += entry_;
     text += "\nsource:";
     text += source_id;
+    // Two spellings rather than one with a placeholder: a digest can never be read as the marker that
+    // says there is none.
+    text += source_xxh3.has_value() ? "\nsource-content:" + hex(*source_xxh3)
+                                    : "\nsource-shape-only";
+    if (object.second_source.index != std::numeric_limits<std::size_t>::max()) {
+        if (object.transform != DerivedTransform::Concatenate || !second_xxh3) {
+            throw ArtifactError(object.object.id + ": concatenate needs its second source's bytes");
+        }
+        text += "\nsecond:" + std::string(second_source_id) + "\nsecond-content:" + hex(*second_xxh3);
+    } else if (second_xxh3) {
+        throw ArtifactError(object.object.id + ": a second source digest has no second source");
+    }
     text += "\nidentity:";
     text += object.identity();
     text += "\nobject:";

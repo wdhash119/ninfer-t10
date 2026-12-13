@@ -1,4 +1,5 @@
 #include "models/qwen3_5/load/gguf_plan.h"
+#include "models/qwen3_5/load/gguf_native.h"
 
 #include "artifact/gguf_catalog.h"
 #include "artifact/sidecar.h"
@@ -6,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -41,6 +43,273 @@ using artifact::Use;
 std::uint64_t field(const Json& config, std::string_view name) {
     if (!config.contains(name)) { refuse("dense GGUF plan: the config lacks " + std::string(name)); }
     return artifact::require_u64(config.at(name), name, true);
+}
+
+// The checkpoint config, as the text config an artifact states.
+//
+// A checkpoint's `config.json` is a Hugging Face config and the loader reads the canonical text config
+// that an artifact carries. `tools/convert/qwen3_5.py: text_config` is the semantic authority for the
+// difference, and this restates that mapping: which architectures name this family, that a multimodal
+// checkpoint nests the text fields one level down, which values a checkpoint may leave out, and which
+// of them are refusals rather than fields -- a checkpoint whose activation is not SiLU, whose attention
+// carries a bias or whose output gate is absent describes mathematics this model does not implement,
+// and reading it as if it did would compute a different model from the same bytes.
+//
+// What the release states and a config cannot is the layer pattern: a checkpoint that carries no
+// `layer_types` gets the pattern of the interval its exporter recorded, because the release's own
+// tensors are what the plan binds either way and the loader's parser requires a pattern.
+
+// `_fixed`: a field the checkpoint may leave out, and one whose stated value has to be this one.
+void fixed_text(const Json& config, std::string_view key, std::string_view want,
+                std::string_view label) {
+    if (!config.contains(key)) { return; }
+    const auto& value = config.at(key);
+    if (!value.is_string() || value.get<std::string>() != want) {
+        refuse("dense GGUF plan: " + std::string(label) + "." + std::string(key) + " must be \"" +
+               std::string(want) + "\", and the checkpoint states " + value.dump() +
+               ", which this model's mathematics does not implement");
+    }
+}
+
+void fixed_flag(const Json& config, std::string_view key, bool want, std::string_view label) {
+    if (!config.contains(key)) { return; }
+    const auto& value = config.at(key);
+    if (!value.is_boolean() || value.get<bool>() != want) {
+        refuse("dense GGUF plan: " + std::string(label) + "." + std::string(key) + " must be " +
+               (want ? "true" : "false") + ", and the checkpoint states " + value.dump());
+    }
+}
+
+// `_positive`: a positive integer, and a real value written where an integer belongs is another
+// config rather than a rounded one.
+std::uint64_t positive_field(const Json& config, std::string_view key, std::string_view label) {
+    if (!config.contains(key)) {
+        refuse("dense GGUF plan: the checkpoint config lacks " + std::string(label) + "." +
+               std::string(key));
+    }
+    return artifact::require_u64(config.at(key),
+                                 std::string(label) + "." + std::string(key), true);
+}
+
+// `_f32`: a real value that is positive, finite and representable in single precision, which is the
+// width the loader reads it at. The result is that width's value, so the config the plan carries
+// holds the number the model will use and not one it will round again.
+double f32_field(const Json& value, std::string_view label) {
+    if (!value.is_number()) { refuse("dense GGUF plan: " + std::string(label) + " must be a real value"); }
+    const double given    = value.get<double>();
+    const float narrowed = static_cast<float>(given);
+    if (!std::isfinite(given) || !std::isfinite(narrowed) || narrowed <= 0) {
+        refuse("dense GGUF plan: " + std::string(label) + " must be positive finite F32");
+    }
+    return double(narrowed);
+}
+
+// `_rope_source`: `rope_scaling` and `rope_parameters` are two spellings of one set of rotation
+// parameters, and a checkpoint may carry either or both. The keys a scaled rotation would use are
+// refused rather than merged: this model rotates at one theta, and a factor would change every
+// position it computes.
+Json rope_source(const Json& raw, std::string_view label) {
+    Json rope = Json::object();
+    for (const auto* name : {"rope_scaling", "rope_parameters"}) {
+        if (!raw.contains(name)) { continue; }
+        const auto& value = raw.at(name);
+        if (value.is_null()) { continue; }
+        if (!value.is_object()) {
+            refuse("dense GGUF plan: " + std::string(label) + "." + name + " must be an object");
+        }
+        for (const auto* alias : {"type", "rope_type"}) {
+            fixed_text(value, alias, "default", std::string(label) + "." + name);
+        }
+        if (value.contains("factor") && f32_field(value.at("factor"), "factor") != 1.0) {
+            refuse("dense GGUF plan: " + std::string(label) + " states a scaled RoPE (factor " +
+                   value.at("factor").dump() + "), and this model rotates at one theta");
+        }
+        for (const auto& [key, item] : value.items()) {
+            if (rope.contains(key) && rope.at(key) != item) {
+                refuse("dense GGUF plan: " + std::string(label) + " states two values for the RoPE "
+                       "field " + key);
+            }
+            rope[key] = item;
+        }
+    }
+    return rope;
+}
+
+// A rotation parameter from either spelling, or the default the converter applies when neither states
+// it.
+double rope_real(const Json& rope, const Json& raw, std::string_view key, double defaulted,
+                 std::string_view label) {
+    if (rope.contains(key)) { return f32_field(rope.at(key), label); }
+    if (raw.contains(key)) { return f32_field(raw.at(key), label); }
+    return defaulted;
+}
+
+// The three axes' widths, which say how a position's three coordinates share the rotated pairs.
+Json mrope_sections(const Json& rope, std::string_view label) {
+    const auto found = rope.find("mrope_section");
+    if (found == rope.end() || !found->is_array() || found->size() != 3) {
+        refuse("dense GGUF plan: " + std::string(label) + " must state mrope_section as three widths, "
+               "the axes a Qwen3.5 position is encoded on");
+    }
+    Json sections = Json::array();
+    for (const auto& value : *found) {
+        sections.push_back(artifact::require_u64(value, std::string(label) + ".mrope_section", false));
+    }
+    return sections;
+}
+
+Json normalize_checkpoint_config(const Json& source, const GgufCatalog& catalog) {
+    std::string architecture;
+    if (const auto found = source.find("architectures");
+        found != source.end() && found->is_array() && found->size() == 1 &&
+        (*found)[0].is_string()) {
+        architecture = (*found)[0].get<std::string>();
+    } else {
+        refuse("dense GGUF plan: the checkpoint config's architectures must name one implementation");
+    }
+    bool moe = false;
+    if (architecture == "Qwen3_5MoeForCausalLM" ||
+        architecture == "Qwen3_5MoeForConditionalGeneration") {
+        moe = true;
+    } else if (architecture != "Qwen3_5ForCausalLM" &&
+               architecture != "Qwen3_5ForConditionalGeneration") {
+        refuse("dense GGUF plan: this plan reads a Qwen3.5 checkpoint (Qwen3_5ForCausalLM, "
+               "Qwen3_5ForConditionalGeneration, Qwen3_5MoeForCausalLM or "
+               "Qwen3_5MoeForConditionalGeneration); the config says '" + architecture + "'");
+    }
+
+    // A multimodal checkpoint nests the text model's fields one level down, and its own
+    // `tie_word_embeddings` is the answer for the head when the text block does not restate it.
+    const Json& raw = source.contains("text_config") ? source.at("text_config") : source;
+    if (!raw.is_object()) { refuse("dense GGUF plan: the checkpoint's text_config is not an object"); }
+
+    // The values this model's mathematics fixes, which a checkpoint names only to disagree with.
+    fixed_text(raw, "hidden_act", "silu", "text");
+    fixed_flag(raw, "attention_bias", false, "text");
+    fixed_flag(raw, "attn_output_gate", true, "text");
+
+    Json text             = Json::object();
+    text["architectures"] = Json::array({moe ? "Qwen3_5MoeForCausalLM" : "Qwen3_5ForCausalLM"});
+    text["model_type"]    = moe ? "qwen3_5_moe_text" : "qwen3_5_text";
+    text["hidden_size"]   = positive_field(raw, "hidden_size", "text");
+    text["vocab_size"]    = positive_field(raw, "vocab_size", "text");
+    const auto layers     = positive_field(raw, "num_hidden_layers", "text");
+    text["num_hidden_layers"]       = layers;
+    text["max_position_embeddings"] = positive_field(raw, "max_position_embeddings", "text");
+
+    // The head: the text block's answer, then the release wrapper's, then untied. A checkpoint that
+    // states it at either level has stated a boolean, and one that states neither has stated nothing.
+    bool tied = false;
+    const Json* stated_tie = nullptr;
+    if (raw.contains("tie_word_embeddings")) {
+        stated_tie = &raw.at("tie_word_embeddings");
+    } else if (source.contains("tie_word_embeddings")) {
+        stated_tie = &source.at("tie_word_embeddings");
+    }
+    if (stated_tie != nullptr) {
+        if (!stated_tie->is_boolean()) {
+            refuse("dense GGUF plan: text.tie_word_embeddings must be boolean");
+        }
+        tied = stated_tie->get<bool>();
+    }
+    text["tie_word_embeddings"] = tied;
+    text["rms_norm_eps"] = raw.contains("rms_norm_eps")
+                               ? f32_field(raw.at("rms_norm_eps"), "text.rms_norm_eps")
+                               : double(1.0e-6F);
+
+    // The pattern. A checkpoint may state it; when it does not, the release's own interval is the
+    // pattern, because that is what its exporter wrote its tensors as. A checkpoint that states the
+    // interval itself has to agree with the release it came with, or the two describe two models.
+    Json pattern = Json::array();
+    if (raw.contains("layer_types") && !raw.at("layer_types").is_null()) {
+        const auto& stated = raw.at("layer_types");
+        if (!stated.is_array() || stated.size() != layers) {
+            refuse("dense GGUF plan: text.layer_types must describe every one of the " +
+                   std::to_string(layers) + " blocks");
+        }
+        for (const auto& kind : stated) {
+            if (!kind.is_string() || (kind.get<std::string>() != "full_attention" &&
+                                      kind.get<std::string>() != "linear_attention")) {
+                refuse("dense GGUF plan: text.layer_types names a mixer no Qwen3.5 block implements: " +
+                       kind.dump());
+            }
+            pattern.push_back(kind);
+        }
+    } else {
+        const auto interval = catalog.cardinal("qwen35.full_attention_interval");
+        if (!interval || *interval == 0) {
+            refuse("dense GGUF plan: the checkpoint states no layer_types and the release states no "
+                   "usable qwen35.full_attention_interval, so which blocks run attention and which run "
+                   "a GDN mixer is not knowable");
+        }
+        if (raw.contains("full_attention_interval")) {
+            const auto stated = positive_field(raw, "full_attention_interval", "text");
+            if (stated != *interval) {
+                refuse("dense GGUF plan: the checkpoint's full_attention_interval is " +
+                       std::to_string(stated) + ", and the release states " +
+                       std::to_string(*interval));
+            }
+        }
+        for (std::uint64_t layer = 0; layer < layers; ++layer) {
+            pattern.push_back((layer + 1) % *interval == 0 ? "full_attention" : "linear_attention");
+        }
+    }
+    bool any_full = false, any_linear = false;
+    for (const auto& kind : pattern) {
+        if (kind == "full_attention") {
+            any_full = true;
+        } else {
+            any_linear = true;
+        }
+    }
+    text["layer_types"] = std::move(pattern);
+
+    if (any_full) {
+        for (const auto* key : {"num_attention_heads", "num_key_value_heads", "head_dim"}) {
+            text[key] = positive_field(raw, key, "text");
+        }
+        if (text.at("num_attention_heads").get<std::uint64_t>() %
+            text.at("num_key_value_heads").get<std::uint64_t>()) {
+            refuse("dense GGUF plan: text attention heads must be a whole number of KV heads");
+        }
+        Json rope = rope_source(raw, "text");
+        fixed_flag(rope, "mrope_interleaved", true, "text.rope_parameters");
+        // The rotation's own widths are the internal schema's business, so the loader's parser checks
+        // them once: this supplies the three fields it reads and the defaults the converter applies.
+        text["rope_parameters"] =
+            Json{{"rope_theta", rope_real(rope, raw, "rope_theta", 10000000.0, "rope_theta")},
+                 {"partial_rotary_factor",
+                  rope_real(rope, raw, "partial_rotary_factor", 0.25, "partial_rotary_factor")},
+                 {"mrope_section", mrope_sections(rope, "text.rope_parameters")}};
+    }
+    if (any_linear) {
+        fixed_text(raw, "mamba_ssm_dtype", "float32", "text");
+        for (const auto* key : {"linear_num_key_heads", "linear_key_head_dim",
+                                "linear_num_value_heads", "linear_value_head_dim",
+                                "linear_conv_kernel_dim"}) {
+            text[key] = positive_field(raw, key, "text");
+        }
+        if (text.at("linear_num_value_heads").get<std::uint64_t>() %
+            text.at("linear_num_key_heads").get<std::uint64_t>()) {
+            refuse("dense GGUF plan: text linear value heads must be a whole number of key heads");
+        }
+    }
+
+    if (moe) {
+        for (const auto* key : {"num_experts", "num_experts_per_tok", "moe_intermediate_size",
+                                "shared_expert_intermediate_size"}) {
+            text[key] = positive_field(raw, key, "text");
+        }
+        if (text.at("num_experts_per_tok").get<std::uint64_t>() >
+            text.at("num_experts").get<std::uint64_t>()) {
+            refuse("dense GGUF plan: text selects more experts a token than the checkpoint has");
+        }
+    } else {
+        // A Dense checkpoint states its FFN width here; a routed one states it per expert, and the
+        // loader's parser refuses to see both.
+        text["intermediate_size"] = positive_field(raw, "intermediate_size", "text");
+    }
+    return text;
 }
 
 // The widths every row of the release is written against. The config owns them, and the release's own
@@ -99,17 +368,47 @@ Geometry read_geometry(const Json& config, const GgufCatalog& catalog) {
     // zero when it is not, rather than demanded of a checkpoint that has experts.
     geometry.intermediate     = config.contains("intermediate_size") ? field(config, "intermediate_size")
                                                                     : 0;
+    // The normalization above always states this, from the checkpoint's own answer or its default.
+    geometry.tied = config.at("tie_word_embeddings").get<bool>();
+
+    // The layer pattern against the release's own interval, before any mixer's widths are demanded:
+    // a checkpoint whose pattern and release disagree is saying something about which blocks store
+    // what, and that is the answer a reader needs rather than the first width the pattern omits. The
+    // config always states a pattern -- a checkpoint that stated none was given this interval's in
+    // `normalize_checkpoint_config` -- so what is checked here is whether a stated one agrees.
+    const auto interval = catalog.cardinal("qwen35.full_attention_interval");
+    if (!interval) {
+        refuse("dense GGUF plan: the release states no qwen35.full_attention_interval, so which "
+               "blocks are attention and which are GDN is not knowable");
+    }
+    // Zero is a stated value that describes no pattern, and `layer % 0` is not a question to ask it.
+    if (*interval == 0) {
+        refuse("dense GGUF plan: the release states a qwen35.full_attention_interval of 0, which "
+               "describes no layer pattern");
+    }
+    const auto& pattern = config.at("layer_types");
+    if (!pattern.is_array() || pattern.size() != geometry.layers) {
+        refuse("dense GGUF plan: the config's layer_types must describe every one of the " +
+               std::to_string(geometry.layers) + " blocks");
+    }
+    geometry.full_attention.resize(geometry.layers);
+    for (std::uint64_t layer = 0; layer < geometry.layers; ++layer) {
+        const auto& kind = pattern[layer];
+        if (kind != "full_attention" && kind != "linear_attention") {
+            refuse("dense GGUF plan: layer " + std::to_string(layer) +
+                   " has a layer_type no Qwen3.5 mixer implements");
+        }
+        geometry.full_attention[layer] = kind == "full_attention";
+        if (geometry.full_attention[layer] != ((layer + 1) % *interval == 0)) {
+            refuse("dense GGUF plan: layer " + std::to_string(layer) +
+                   "'s mixer differs from the release's full_attention_interval of " +
+                   std::to_string(*interval));
+        }
+    }
+
     geometry.attention_heads  = field(config, "num_attention_heads");
     geometry.kv_heads         = field(config, "num_key_value_heads");
     geometry.attention_dim    = field(config, "head_dim");
-    if (!config.contains("tie_word_embeddings")) {
-        refuse("dense GGUF plan: the config states no tie_word_embeddings, and the release alone "
-               "cannot tell a tied head from a missing one");
-    }
-    if (!config.at("tie_word_embeddings").is_boolean()) {
-        refuse("dense GGUF plan: tie_word_embeddings is not a boolean");
-    }
-    geometry.tied = config.at("tie_word_embeddings").get<bool>();
     for (const auto* name : {"linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim",
                              "linear_value_head_dim", "linear_conv_kernel_dim"}) {
         if (!config.contains(name)) {
@@ -151,35 +450,6 @@ Geometry read_geometry(const Json& config, const GgufCatalog& catalog) {
                "has a Dense FFN to bind");
     }
 
-    // The layer pattern. The release states the interval its exporter used, so a config with no
-    // `layer_types` is still readable -- and a config that does carry them is checked against the
-    // release, which is the answer that matters when the two disagree.
-    const auto interval = catalog.cardinal("qwen35.full_attention_interval");
-    if (!interval) {
-        refuse("dense GGUF plan: the release states no qwen35.full_attention_interval, so which "
-               "blocks are attention and which are GDN is not knowable");
-    }
-    const bool typed = config.contains("layer_types") && config.at("layer_types").is_array() &&
-                       config.at("layer_types").size() == geometry.layers;
-    geometry.full_attention.resize(geometry.layers);
-    for (std::uint64_t layer = 0; layer < geometry.layers; ++layer) {
-        const bool by_interval = (layer + 1) % *interval == 0;
-        if (!typed) {
-            geometry.full_attention[layer] = by_interval;
-            continue;
-        }
-        const auto& kind = config.at("layer_types")[layer];
-        if (kind != "full_attention" && kind != "linear_attention") {
-            refuse("dense GGUF plan: layer " + std::to_string(layer) +
-                   " has a layer_type no Qwen3.5 mixer implements");
-        }
-        geometry.full_attention[layer] = kind == "full_attention";
-        if (geometry.full_attention[layer] != by_interval) {
-            refuse("dense GGUF plan: layer " + std::to_string(layer) +
-                   "'s mixer differs from the release's full_attention_interval of " +
-                   std::to_string(*interval));
-        }
-    }
     return geometry;
 }
 
@@ -365,6 +635,14 @@ public:
         if (stored.shape.size() != 2) {
             refuse("dense GGUF plan: " + std::string(tensor) +
                    " is not a matrix, so it has no rows to pad");
+        }
+        // A table of no rows has no row width to append padding at, and no row to keep either: the
+        // produced object would be all padding, which is a release that states nothing rather than a
+        // model missing its last rows.
+        if (stored.shape[0] == 0) {
+            refuse("dense GGUF plan: " + std::string(tensor) +
+                   " stores no rows at all, so there is no table to pad to the " +
+                   std::to_string(rows) + " rows the model indexes");
         }
         if (stored.bytes % stored.shape[0] || stored.shape[0] >= rows) {
             refuse("dense GGUF plan: " + std::string(tensor) + " stores " +
@@ -803,9 +1081,13 @@ GgufDensePlan plan_dense_gguf(const artifact::Reader& reader, std::string_view h
         refuse("dense GGUF plan: the entry opened is not a GGUF, so it already states its own "
                "components, bindings and uses");
     }
-    auto config = artifact::parse_json(hf_config_json, "checkpoint config");
-    if (!config.is_object()) { refuse("dense GGUF plan: the checkpoint config is not an object"); }
+    const auto checkpoint = artifact::parse_json(hf_config_json, "checkpoint config");
+    if (!checkpoint.is_object()) { refuse("dense GGUF plan: the checkpoint config is not an object"); }
 
+    // The release's plan states the config the model's own parser reads, which is the canonical text
+    // config an artifact carries and not the checkpoint's file: the two differ in the fields each
+    // states and in the extra ones a checkpoint adds around them.
+    auto config = normalize_checkpoint_config(checkpoint, *catalog);
     const Geometry geometry = read_geometry(config, *catalog);
     check_against_release(geometry, *catalog);
 
@@ -884,21 +1166,22 @@ void adopt_gguf_plan(artifact::Reader& reader, const models::LoadOptions& option
     if (!reader.gguf()) {
         return;
     }
-    if (options.gguf_hf_dir.empty()) {
-        throw ArtifactError("loading a GGUF release needs the checkpoint directory that belongs to it "
-                            "(--gguf-hf-dir): the release states widths and head counts, and the norm "
-                            "epsilon, the RoPE parameters, the layer pattern and the tied-or-untied "
-                            "answer are its config.json's");
+    const bool native = options.gguf_hf_dir.empty();
+    std::string config_text;
+    if (native) {
+        config_text = native_qwen35_config(*reader.gguf()).dump();
+    } else {
+        const auto path = options.gguf_hf_dir / "config.json";
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            throw ArtifactError("a GGUF release's checkpoint config: could not read " + path.string());
+        }
+        std::ostringstream buffer;
+        buffer << in.rdbuf();
+        config_text = buffer.str();
     }
-    const auto path = options.gguf_hf_dir / "config.json";
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        throw ArtifactError("a GGUF release's checkpoint config: could not read " + path.string());
-    }
-    std::ostringstream buffer;
-    buffer << in.rdbuf();
 
-    auto plan = plan_dense_gguf(reader, buffer.str());
+    auto plan = plan_dense_gguf(reader, config_text);
     if (!plan.deferred.empty()) {
         // A weight that no binding and no computation covers is not a smaller model: it is a model that
         // computes nonsense in one place and reports no error. Better to name the tensors here, where
@@ -912,6 +1195,10 @@ void adopt_gguf_plan(artifact::Reader& reader, const models::LoadOptions& option
                             names);
     }
     reader.adopt_plan(artifact::LoadPlan{std::move(plan.directory), std::move(plan.derived)});
+    if (native) {
+        reader.adopt_resource_bytes(native_qwen35_frontend(*reader.gguf()));
+        return;
+    }
 
     // The plan gives the release its parameters; these give it the files that turn a request into tokens.
     // They enter as files of the entry rather than as strings the loader happens to hold, because the

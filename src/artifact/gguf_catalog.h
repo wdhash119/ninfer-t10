@@ -178,6 +178,9 @@ public:
 
     [[nodiscard]] const std::filesystem::path& entry() const noexcept { return entry_; }
     [[nodiscard]] bool split() const noexcept { return split_; }
+    [[nodiscard]] std::size_t declared_shard_count() const noexcept {
+        return split_ ? shards_.size() + missing_shards_.size() : 1;
+    }
     // The first shard's records, which describe the model. Each later shard carries the same ones
     // plus its own `split.*`, so the first is the one to read (`gguf-split` writes it that way).
     [[nodiscard]] const std::map<std::string, GgufValue, std::less<>>& metadata() const noexcept {
