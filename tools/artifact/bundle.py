@@ -200,6 +200,9 @@ def create_gguf_bundle(
     components: Mapping[str, str | Path],
     *,
     name: str,
+    architecture: str | None = None,
+    sidecar: str | Path | None = None,
+    slim: bool = False,
     labels: Mapping[str, str] | None = None,
     blobs_dir: str | Path | None = None,
     move_blobs: bool = False,
@@ -295,20 +298,56 @@ def create_gguf_bundle(
                 "xxh3": xxh3_hex,
                 "bytes": size,
             })
-        comp_entries[role] = {**shard_entries[0], "shards": shard_entries}
+        if slim:
+            comp_entries[role] = shard_entries[0]["path"]
+            if role == "text" and len(shard_entries) > 1:
+                comp_entries["shards"] = [entry["path"] for entry in shard_entries]
+        else:
+            comp_entries[role] = {**shard_entries[0], "shards": shard_entries}
+
+    if sidecar is not None:
+        sidecar_path = Path(sidecar)
+        comp_entries["sidecar"] = os.path.relpath(
+            sidecar_path, manifest_path.parent
+        ).replace("\\", "/")
 
     manifest: dict = {
         "format": "gguf-bundle-v1",
         "name": bundle_name,
-        "created_by": "ninfer-v4",
-        "components": comp_entries,
     }
+    if architecture:
+        manifest["architecture"] = architecture
+    if not slim:
+        manifest["created_by"] = "ninfer-v4"
+    manifest["components"] = comp_entries
     if metadata:
         manifest["metadata"] = metadata
     tmp = manifest_path.with_suffix(manifest_path.suffix + ".tmp")
     tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, manifest_path)
     return manifest
+
+
+def _normalize_component_records(role: str, entry: str | list | dict) -> list[tuple[str, dict]]:
+    if isinstance(entry, str):
+        return [(role, {"path": entry})]
+    if isinstance(entry, list):
+        if not entry:
+            raise ValueError(f"{role} must be a nonempty array")
+        out: list[tuple[str, dict]] = []
+        for index, item in enumerate(entry):
+            item_role = f"{role}[{index}]"
+            out.append((item_role, {"path": item} if isinstance(item, str) else item))
+        return out
+    if "shards" in entry:
+        shards = entry["shards"]
+        if not isinstance(shards, list) or not shards:
+            raise ValueError(f"{role}.shards must be a nonempty array")
+        return [
+            (f"{role}.shards[{index}]", {"path": shard} if isinstance(shard, str) else shard)
+            for index, shard in enumerate(shards)
+        ]
+    return [(role, entry)]
 
 
 def load_bundle(manifest_path: str | Path, *, verify: bool = False) -> dict:
@@ -319,9 +358,11 @@ def load_bundle(manifest_path: str | Path, *, verify: bool = False) -> dict:
         raise ValueError(f"{manifest_path}: unsupported bundle format {bundle_format!r}")
     base_dir = manifest_path.parent
     for role, entry in data["components"].items():
-        records = entry.get("shards", [entry])
-        for index, record in enumerate(records, 1):
-            record_role = role if "shards" not in entry else f"{role}.shards[{index - 1}]"
+        if bundle_format == "gguf-bundle-v1" and role == "sidecar":
+            if not isinstance(entry, (str, dict)):
+                raise ValueError("components.sidecar must be a path string or object")
+            continue
+        for record_role, record in _normalize_component_records(role, entry):
             p = Path(record["path"])
             full = p if p.is_absolute() else (base_dir / p)
             if not full.is_file():

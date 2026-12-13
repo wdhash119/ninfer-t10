@@ -209,8 +209,16 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                                                  verify != nullptr && verify[0] == '1');
         weight_artifact = native_bundle->base_artifact;
     }
-    const auto sidecar = models::qwen3_5::loading::gguf_sidecar_options(
+    auto sidecar = models::qwen3_5::loading::gguf_sidecar_options(
         models::load_options(options));
+    if (sidecar.directory.empty() && native_bundle && !native_bundle->sidecar.empty()) {
+        if (native_bundle->sidecar.extension() == ".nids") {
+            const auto parent = native_bundle->sidecar.parent_path();
+            sidecar.directory = parent.empty() ? std::filesystem::path(".") : parent;
+        } else {
+            sidecar.directory = native_bundle->sidecar;
+        }
+    }
     const auto check_shards = [](const artifact::Reader& entry,
                                  const artifact::BundleComponent& component) {
         if (component.shards.empty()) { return; }
@@ -281,6 +289,23 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                                                   "per_layer_token_embd.weight"};
             reader.adopt_entry(mtp, shared, "mtp/");
         }
+    }
+    if (options.enable_vision && !reader.directory().components.contains("vision")) {
+        throw std::invalid_argument(
+            native_bundle
+                ? "--vision requested, but bundle '" + options.artifact_path.string() +
+                      "' does not specify a 'vision' component and the text GGUF shards do not "
+                      "contain embedded vision weights"
+                : "--vision requested, but the artifact does not contain a 'vision' component");
+    }
+    if (options.speculative.backend == SpeculativeBackend::Mtp &&
+        !reader.directory().components.contains("mtp")) {
+        throw std::invalid_argument(
+            native_bundle
+                ? "--spec mtp requested, but bundle '" + options.artifact_path.string() +
+                      "' does not specify an 'mtp'/'draft' component and the text GGUF shards do "
+                      "not contain embedded MTP weights"
+                : "--spec mtp requested, but the artifact does not contain an 'mtp' component");
     }
     const auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
     // Qwen3.8-Flash-Next, Qwen4-35B-A3B or dense Qwen4, in messages.

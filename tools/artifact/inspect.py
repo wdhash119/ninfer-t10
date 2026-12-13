@@ -63,26 +63,58 @@ def main() -> None:
 
     if args.artifact.suffix == ".gguf-bundle":
         manifest = load_bundle(args.artifact, verify=args.verify)
-        details = {
-            role: {
-                "path": component["path"],
-                "sha256": component.get("sha256"),
-                "xxh3": component.get("xxh3"),
-                "bytes": component["bytes"],
-                "shards": len(component.get("shards", [])),
-            }
-            for role, component in manifest["components"].items()
-        }
+        base_dir = args.artifact.parent
+        top_shards = manifest["components"].get("shards")
+
+        def _entry_size(item: str | dict) -> int:
+            if isinstance(item, dict) and "bytes" in item:
+                return int(item["bytes"])
+            rel = Path(item if isinstance(item, str) else item["path"])
+            full = rel if rel.is_absolute() else (base_dir / rel)
+            return full.stat().st_size
+
+        details = {}
+        total_bytes = 0
+        for role, component in manifest["components"].items():
+            if role == "shards":
+                continue
+            if role == "sidecar":
+                details[role] = {
+                    "path": component if isinstance(component, str) else component["path"],
+                }
+                continue
+            if isinstance(component, str):
+                shards = top_shards if (role == "text" and top_shards) else [component]
+                details[role] = {
+                    "path": component,
+                    "bytes": _entry_size(component),
+                    "shards": len(shards),
+                }
+                total_bytes += sum(_entry_size(s) for s in shards)
+            elif isinstance(component, list):
+                details[role] = {
+                    "path": component[0] if isinstance(component[0], str) else component[0]["path"],
+                    "bytes": _entry_size(component[0]),
+                    "shards": len(component),
+                }
+                total_bytes += sum(_entry_size(s) for s in component)
+            else:
+                shards = component.get("shards") or (top_shards if (role == "text" and top_shards) else [component])
+                details[role] = {
+                    "path": component["path"],
+                    "sha256": component.get("sha256"),
+                    "xxh3": component.get("xxh3"),
+                    "bytes": _entry_size(component),
+                    "shards": len(shards),
+                }
+                total_bytes += sum(_entry_size(s) for s in shards)
         print(json.dumps({
             "bundle": str(args.artifact),
             "format": manifest["format"],
-            "name": manifest.get("name"),
+            "name": manifest.get("name") or args.artifact.stem,
+            "architecture": manifest.get("architecture"),
             "verified": args.verify,
-            "total_bytes": sum(
-                shard["bytes"]
-                for component in manifest["components"].values()
-                for shard in component.get("shards", [component])
-            ),
+            "total_bytes": total_bytes,
             "components": details,
         }, ensure_ascii=False, indent=2))
         return

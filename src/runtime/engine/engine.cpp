@@ -1208,6 +1208,13 @@ Engine::Engine(EngineOptions options) {
                 ".gguf-bundle currently supports Qwen4Exp native components only; load a supported "
                 "Qwen3.5 text GGUF directly, or convert the product to .ninfer-bundle");
         }
+        if (!resolved.architecture.empty() &&
+            text.gguf()->architecture() != resolved.architecture) {
+            throw std::invalid_argument(
+                options.artifact_path.string() + ": manifest architecture '" +
+                resolved.architecture + "' disagrees with text GGUF architecture '" +
+                text.gguf()->architecture() + "'");
+        }
     } else if (artifact::is_bundle_path(options.artifact_path)) {
         const char* verify_env  = std::getenv("NINFER_VERIFY_CHECKSUMS");
         const bool verify_bundle = verify_env != nullptr && verify_env[0] == '1';

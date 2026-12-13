@@ -26,10 +26,50 @@ std::uint64_t hash_file_xxh3(const std::filesystem::path& path) {
     return stream.digest();
 }
 
+std::filesystem::path resolve_rel_path(const std::string& raw,
+                                       const std::filesystem::path& base_dir) {
+    const std::filesystem::path rel(raw);
+    return rel.is_absolute() ? rel : (base_dir / rel);
+}
+
+std::filesystem::path parse_sidecar_path(const Json& entry,
+                                         const std::filesystem::path& base_dir) {
+    if (entry.is_string()) {
+        return resolve_rel_path(require_id(entry, "bundle component sidecar"), base_dir);
+    }
+    require_members(entry, {"path"}, {}, "bundle component sidecar");
+    return resolve_rel_path(require_id(entry.at("path"), "sidecar.path"), base_dir);
+}
+
 BundleComponent parse_component(const Json& entry, const std::string& role,
                                 const std::filesystem::path& base_dir,
                                 const std::filesystem::path& manifest_path,
                                 bool verify_checksums, bool allow_shards) {
+    if (entry.is_string()) {
+        BundleComponent bc;
+        bc.path = resolve_rel_path(require_id(entry, role), base_dir);
+        if (!std::filesystem::is_regular_file(bc.path)) {
+            throw ArtifactError(manifest_path.string() + ": missing component '" + role + "' at " +
+                                bc.path.string());
+        }
+        bc.bytes = std::filesystem::file_size(bc.path);
+        return bc;
+    }
+    if (allow_shards && entry.is_array()) {
+        if (entry.empty()) {
+            throw ArtifactError(role + " must be a nonempty array of shard paths");
+        }
+        std::vector<BundleComponent> shards;
+        shards.reserve(entry.size());
+        for (std::size_t index = 0; index < entry.size(); ++index) {
+            shards.push_back(parse_component(entry[index],
+                                             role + "[" + std::to_string(index) + "]", base_dir,
+                                             manifest_path, verify_checksums, false));
+        }
+        BundleComponent bc = shards.front();
+        bc.shards = std::move(shards);
+        return bc;
+    }
     if (allow_shards) {
         require_members(entry, {"path"}, {"sha256", "xxh3", "bytes", "shards"},
                         "bundle component " + role);
@@ -38,8 +78,7 @@ BundleComponent parse_component(const Json& entry, const std::string& role,
                         "bundle component " + role);
     }
     BundleComponent bc;
-    const std::filesystem::path rel(require_id(entry.at("path"), role + ".path"));
-    bc.path = rel.is_absolute() ? rel : (base_dir / rel);
+    bc.path = resolve_rel_path(require_id(entry.at("path"), role + ".path"), base_dir);
     if (!std::filesystem::is_regular_file(bc.path)) {
         throw ArtifactError(manifest_path.string() + ": missing component '" + role + "' at " +
                             bc.path.string());
@@ -120,8 +159,8 @@ BundleManifest load_bundle(const std::filesystem::path& manifest_path, bool veri
     }
     std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     const Json root = parse_json(content, manifest_path.string());
-    require_members(root, {"format", "components"}, {"name", "created_by", "metadata"},
-                    "ninfer-bundle");
+    require_members(root, {"format", "components"},
+                    {"name", "architecture", "created_by", "metadata"}, "ninfer-bundle");
     const std::string fmt = require_id(root.at("format"), "bundle.format");
     if (fmt != "ninfer-bundle-v1" && fmt != "gguf-bundle-v1") {
         throw ArtifactError(manifest_path.string() + ": unsupported bundle format " + fmt);
@@ -132,7 +171,14 @@ BundleManifest load_bundle(const std::filesystem::path& manifest_path, bool veri
     }
     BundleManifest out;
     out.format = fmt;
-    if (root.contains("name")) { out.name = require_id(root.at("name"), "ninfer-bundle.name"); }
+    if (root.contains("name")) {
+        out.name = require_id(root.at("name"), "ninfer-bundle.name");
+    } else {
+        out.name = manifest_path.stem().string();
+    }
+    if (root.contains("architecture")) {
+        out.architecture = require_id(root.at("architecture"), "bundle.architecture");
+    }
     if (root.contains("metadata")) {
         if (!root.at("metadata").is_object()) {
             throw ArtifactError("ninfer-bundle.metadata must be an object");
@@ -144,13 +190,46 @@ BundleManifest load_bundle(const std::filesystem::path& manifest_path, bool veri
         throw ArtifactError(manifest_path.string() + ": components must be a nonempty object");
     }
     const auto base_dir = manifest_path.parent_path();
+    const Json* top_shards = nullptr;
     for (const auto& [role, entry] : comps.items()) {
         (void)require_id(Json(role), "bundle component role");
+        if (gguf && role == "shards") {
+            top_shards = &entry;
+            continue;
+        }
+        if (gguf && role == "sidecar") {
+            out.sidecar = parse_sidecar_path(entry, base_dir);
+            continue;
+        }
         out.components.emplace(role, parse_component(entry, role, base_dir, manifest_path,
                                                      verify_checksums, gguf));
     }
     if (!out.components.contains("text")) {
         throw ArtifactError(manifest_path.string() + ": bundle requires a 'text' base component");
+    }
+    if (top_shards != nullptr) {
+        auto& text = out.components.at("text");
+        if (!text.shards.empty()) {
+            throw ArtifactError(manifest_path.string() +
+                                ": specify text shards either on 'components.text' or "
+                                "'components.shards', not both");
+        }
+        if (!top_shards->is_array() || top_shards->empty()) {
+            throw ArtifactError("components.shards must be a nonempty array");
+        }
+        for (std::size_t index = 0; index < top_shards->size(); ++index) {
+            text.shards.push_back(parse_component((*top_shards)[index],
+                                                  "shards[" + std::to_string(index) + "]", base_dir,
+                                                  manifest_path, verify_checksums, false));
+        }
+        if (text.path.lexically_normal() != text.shards.front().path.lexically_normal()) {
+            throw ArtifactError("components.text must be the same file as components.shards[0]");
+        }
+        const auto& first = text.shards.front();
+        if (text.bytes != first.bytes || (!text.sha256.empty() && text.sha256 != first.sha256) ||
+            (text.xxh3 && first.xxh3 && text.xxh3 != first.xxh3)) {
+            throw ArtifactError("text: path and components.shards[0] describe different bytes or hashes");
+        }
     }
     return out;
 }
@@ -160,6 +239,8 @@ ResolvedBundle resolve_bundle(const std::filesystem::path& manifest_path, bool v
     ResolvedBundle resolved;
     resolved.name          = manifest.name;
     resolved.format        = manifest.format;
+    resolved.architecture  = manifest.architecture;
+    resolved.sidecar       = manifest.sidecar;
     resolved.components    = manifest.components;
     resolved.base_artifact = manifest.components.at("text").path;
     if (manifest.format == "gguf-bundle-v1") {

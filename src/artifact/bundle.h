@@ -25,6 +25,8 @@ using BundleComponents = std::map<std::string, BundleComponent, std::less<>>;
 struct BundleManifest {
     std::string name;
     std::string format;
+    std::string architecture;
+    std::filesystem::path sidecar;
     BundleComponents components;
     Json metadata = Json::object();
 };
@@ -44,9 +46,11 @@ struct BundleManifest {
 struct ResolvedBundle {
     std::filesystem::path base_artifact;
     std::filesystem::path ngram_table;
+    std::filesystem::path sidecar;
     std::vector<std::filesystem::path> overlays;
     std::string name;
     std::string format;
+    std::string architecture;
     // Native GGUF roles, including their complete shard records. Empty overlays for this format:
     // a second GGUF is a separately planned entry, never a NInfer overlay.
     BundleComponents components;

@@ -115,6 +115,96 @@ int main() {
             (void)ninfer::artifact::load_bundle(bad);
         }, "format and extension must agree");
 
+        // Slim GGUF bundle: string paths, top-level architecture, components.shards, sidecar.
+        const auto ple = temp.path / "model-ple.gguf";
+        const auto draft = temp.path / "model-draft.gguf";
+        (void)bytes_of(ple, "GGUF ple table");
+        (void)bytes_of(draft, "GGUF mtp draft");
+        const auto slim = temp.path / "slim.gguf-bundle";
+        write_text(slim, R"({
+  "format": "gguf-bundle-v1",
+  "name": "Qwen4-Slim",
+  "architecture": "qwen4exp",
+  "components": {
+    "text": "model-text-00001-of-00002.gguf",
+    "shards": [
+      "model-text-00001-of-00002.gguf",
+      "model-text-00002-of-00002.gguf"
+    ],
+    "vision": "model-vision.gguf",
+    "ple": "model-ple.gguf",
+    "draft": "model-draft.gguf",
+    "sidecar": "cache/model-sidecar.nids"
+  }
+})");
+        const auto slim_resolved = ninfer::artifact::resolve_bundle(slim);
+        require(slim_resolved.name == "Qwen4-Slim" && slim_resolved.architecture == "qwen4exp" &&
+                    slim_resolved.base_artifact == first &&
+                    slim_resolved.components.at("text").shards.size() == 2 &&
+                    slim_resolved.components.at("text").shards[1].path == second &&
+                    slim_resolved.components.at("vision").path == vision &&
+                    slim_resolved.components.at("ple").path == ple &&
+                    slim_resolved.components.at("draft").path == draft &&
+                    slim_resolved.sidecar == (temp.path / "cache" / "model-sidecar.nids") &&
+                    !slim_resolved.components.contains("shards") &&
+                    !slim_resolved.components.contains("sidecar"),
+                "slim manifest resolves string paths, shards, architecture and sidecar");
+
+        // Minimal GGUF bundle: only format + components.text, omitted name defaults to stem.
+        const auto minimal = temp.path / "minimal-qwen4.gguf-bundle";
+        write_text(minimal, R"({
+  "format": "gguf-bundle-v1",
+  "components": {
+    "text": "model-text-00001-of-00002.gguf"
+  }
+})");
+        const auto min_resolved = ninfer::artifact::resolve_bundle(minimal);
+        require(min_resolved.name == "minimal-qwen4" && min_resolved.architecture.empty() &&
+                    min_resolved.base_artifact == first &&
+                    min_resolved.components.at("text").shards.empty() &&
+                    min_resolved.sidecar.empty() && min_resolved.components.size() == 1,
+                "minimal manifest defaults name to stem and keeps optional roles absent");
+
+        // Shorthand array for text shards.
+        const auto array_text = temp.path / "array-text.gguf-bundle";
+        write_text(array_text, R"({
+  "format": "gguf-bundle-v1",
+  "components": {
+    "text": [
+      "model-text-00001-of-00002.gguf",
+      "model-text-00002-of-00002.gguf"
+    ]
+  }
+})");
+        const auto arr_resolved = ninfer::artifact::resolve_bundle(array_text);
+        require(arr_resolved.base_artifact == first &&
+                    arr_resolved.components.at("text").shards.size() == 2 &&
+                    arr_resolved.components.at("text").shards[1].path == second,
+                "array shorthand for text component populates path and shards");
+
+        // Reject mismatched components.shards[0] and duplicate shard declarations.
+        const auto bad_shards = temp.path / "bad-shards.gguf-bundle";
+        write_text(bad_shards, R"({
+  "format": "gguf-bundle-v1",
+  "components": {
+    "text": "model-text-00001-of-00002.gguf",
+    "shards": ["model-text-00002-of-00002.gguf"]
+  }
+})");
+        refuses([&] { (void)ninfer::artifact::load_bundle(bad_shards); },
+                "components.shards[0] must match components.text");
+
+        const auto dup_shards = temp.path / "dup-shards.gguf-bundle";
+        write_text(dup_shards, R"({
+  "format": "gguf-bundle-v1",
+  "components": {
+    "text": ["model-text-00001-of-00002.gguf", "model-text-00002-of-00002.gguf"],
+    "shards": ["model-text-00001-of-00002.gguf", "model-text-00002-of-00002.gguf"]
+  }
+})");
+        refuses([&] { (void)ninfer::artifact::load_bundle(dup_shards); },
+                "cannot specify shards on both components.text and components.shards");
+
         std::cout << "gguf bundle checks passed\n";
         return 0;
     } catch (const std::exception& error) {
