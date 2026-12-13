@@ -2355,6 +2355,10 @@ struct Executor::Impl {
         for (std::size_t d = 0; d < stage_ranks; ++d) {
             RankBinding rbind(device, stage_begin + d);
             RankState& rank = ranks[stage_begin + d];
+            for (const Part& part : job.parts) {
+                prepare_rank_kv(rank.rank, *part.sequence, part_position(part) + part.offset,
+                                static_cast<std::uint32_t>(part.count), rank.stream);
+            }
             CUDA_CHECK(cudaStreamWaitEvent(rank.stream, rank.copied_ring[job.slot], 0));
             if (job.has_rows) {
                 CUDA_CHECK(cudaStreamWaitEvent(rank.stream, rank.rows_ready[job.slot], 0));
@@ -2451,6 +2455,20 @@ struct Executor::Impl {
             parts.push_back({.sequence = sequence, .column = std::int32_t(j), .count = 1});
             slots_vec[j] = static_cast<std::int32_t>(sequence->slot);
         }
+        for (std::size_t rank = 0; rank < kv_pools.size(); ++rank) {
+            if (is_pipelined_rank(rank)) { continue; }
+            std::uint64_t total_needed = 0;
+            for (const Part& part : parts) {
+                total_needed += kv_pools[rank]->frames_needed_for_write(
+                    *part.sequence->kv_tables[rank], part.sequence->position + part.offset,
+                    static_cast<std::uint32_t>(part.count));
+            }
+            if (total_needed > kv_pools[rank]->available_frames()) {
+                throw RequestError(
+                    RequestErrorKind::Overloaded,
+                    "Qwen4Exp shared KV capacity is exhausted; request was not started");
+            }
+        }
         wait_stage1_slot_free(slot);
         staged_decode_jobs[slot].reset();
         settle_routes();
@@ -2463,6 +2481,14 @@ struct Executor::Impl {
         stage_pass_slots[0]  = slots_vec;
         stage_prompt_pass[0] = false;
         stage_kv_only[0]     = false;
+        for (std::size_t rank = 0; rank < kv_pools.size(); ++rank) {
+            if (is_pipelined_rank(rank)) { continue; }
+            RankBinding bind(device, rank);
+            for (const Part& part : parts) {
+                prepare_rank_kv(rank, *part.sequence, part.sequence->position + part.offset,
+                                static_cast<std::uint32_t>(part.count), ranks[rank].stream);
+            }
+        }
         for (RankState& rank : ranks) {
             rank.projected = nullptr;
             if (!is_pipelined_rank(rank.rank)) { rank.part_slots_staged = false; }
@@ -8450,6 +8476,7 @@ struct Executor::Impl {
             }
         }
         for (std::size_t rank = 0; rank < kv_pools.size(); ++rank) {
+            if (stage1_thread.joinable() && is_pipelined_rank(rank)) { continue; }
             std::uint64_t total_needed = 0;
             for (const Part& part : parts) {
                 total_needed += kv_pools[rank]->frames_needed_for_write(
@@ -8499,6 +8526,7 @@ struct Executor::Impl {
             stage_kv_only[st]     = kv_only_pass;
         }
         for (std::size_t rank = 0; rank < kv_pools.size(); ++rank) {
+            if (async_stage1 && is_pipelined_rank(rank)) { continue; }
             RankBinding bind(device, rank);
             for (const Part& part : parts) {
                 prepare_rank_kv(rank, *part.sequence, part.sequence->position + part.offset,
@@ -9546,6 +9574,7 @@ struct Executor::Impl {
         SequenceState& sequence      = sequences.at(s);
         const std::uint32_t position = sequence.position;
         for (std::size_t rank = 0; rank < kv_pools.size(); ++rank) {
+            if (stage1_thread.joinable() && is_pipelined_rank(rank)) { continue; }
             if (!kv_pools[rank]->can_prepare_write(*sequence.kv_tables[rank], position,
                                                    tokens.size())) {
                 throw RequestError(
@@ -12338,6 +12367,7 @@ struct Executor::Impl {
     SequenceImage save_image(std::uint32_t s, const SequenceSnapshot* at,
                              std::span<std::byte* const> pages, std::size_t page_bytes,
                              std::size_t first_page) {
+        flush_pipe_to_slot0();
         const SequenceState& sequence = sequences.at(s);
         // A snapshot carries two MTP buffers per MTP rank: a pipeline's leader stage holds one
         // per tensor-parallel rank, so the guard counts them the way save and restore do.
@@ -12610,6 +12640,7 @@ void Executor::publish_prefix(std::uint32_t sequence, const SharedKVPrefix& pref
 }
 
 void Executor::unpublish_prefix(const SharedKVPrefix& prefix) {
+    impl_->flush_pipe_to_slot0();
     for (auto& pool : impl_->kv_pools) { pool->unpublish(prefix); }
 }
 
