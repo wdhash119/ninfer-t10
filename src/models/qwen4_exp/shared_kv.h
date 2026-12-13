@@ -73,8 +73,9 @@ public:
     [[nodiscard]] std::uint32_t available_frames() const noexcept;
     [[nodiscard]] Stats stats() const noexcept;
 
-    [[nodiscard]] std::shared_ptr<SharedKVPageTable> make_table(std::uint32_t logical_pages);
-    void reset_table(SharedKVPageTable& table);
+    [[nodiscard]] std::shared_ptr<SharedKVPageTable> make_table(std::uint32_t logical_pages,
+                                                                cudaStream_t stream = nullptr);
+    void reset_table(SharedKVPageTable& table, cudaStream_t stream = nullptr);
 
     // Non-mutating admission check: empty and published pages this call would allocate/COW.
     [[nodiscard]] std::uint32_t frames_needed_for_write(const SharedKVPageTable& table,
@@ -97,7 +98,7 @@ public:
     // Attaches as many published pages as exist, allocates a private tail, and returns whether the
     // exact prefix was registered. `position` is the full image position, including the tail.
     [[nodiscard]] bool attach(SharedKVPageTable& table, const SharedKVPrefix& prefix,
-                              std::uint32_t position);
+                              std::uint32_t position, cudaStream_t stream = nullptr);
 
     // Drops one published identity when its ContextImageStore image is replaced or evicted.
     void unpublish(const SharedKVPrefix& prefix);

@@ -165,23 +165,24 @@ void SharedKVPool::check_table(const SharedKVPageTable& table, std::uint32_t las
     }
 }
 
-std::shared_ptr<SharedKVPageTable> SharedKVPool::make_table(std::uint32_t logical_pages) {
+std::shared_ptr<SharedKVPageTable> SharedKVPool::make_table(std::uint32_t logical_pages,
+                                                            cudaStream_t stream) {
     if (logical_pages == 0) { throw std::invalid_argument("Qwen4Exp sequence needs KV pages"); }
     auto table = std::make_shared<SharedKVPageTable>();
     table->frames.assign(logical_pages, kEmptyFrame);
     table->shared.assign(logical_pages, false);
     table->device = DeviceBuffer(static_cast<std::uint64_t>(logical_pages) * sizeof(std::int32_t));
-    upload(*table);
+    upload(*table, stream);
     return table;
 }
 
-void SharedKVPool::reset_table(SharedKVPageTable& table) {
+void SharedKVPool::reset_table(SharedKVPageTable& table, cudaStream_t stream) {
     for (const auto frame : table.frames) {
         if (frame >= 0) { release(frame); }
     }
     std::fill(table.frames.begin(), table.frames.end(), kEmptyFrame);
     std::fill(table.shared.begin(), table.shared.end(), false);
-    upload(table);
+    upload(table, stream);
 }
 
 std::uint32_t SharedKVPool::frames_needed_for_write(const SharedKVPageTable& table,
@@ -270,10 +271,10 @@ void SharedKVPool::publish(SharedKVPageTable& table, const SharedKVPrefix& prefi
 }
 
 bool SharedKVPool::attach(SharedKVPageTable& table, const SharedKVPrefix& prefix,
-                          std::uint32_t position) {
+                          std::uint32_t position, cudaStream_t stream) {
     const auto pages = (static_cast<std::uint64_t>(position) + 63) / 64;
     check_table(table, pages);
-    reset_table(table);
+    reset_table(table, stream);
     const auto found = published_.find(prefix);
     const auto complete = found == published_.end()
                               ? 0
@@ -288,7 +289,7 @@ bool SharedKVPool::attach(SharedKVPageTable& table, const SharedKVPrefix& prefix
     }
     if (found != published_.end()) { lru_.splice(lru_.end(), lru_, found->second.lru_it); }
     if (tail_pages > available_frames()) {
-        reset_table(table);
+        reset_table(table, stream);
         throw RequestError(RequestErrorKind::Overloaded,
             "Qwen4Exp shared KV capacity is exhausted; another session must release pages, or "
             "--kv-capacity must be increased");
@@ -298,7 +299,7 @@ bool SharedKVPool::attach(SharedKVPageTable& table, const SharedKVPrefix& prefix
         table.frames[page] = allocate_frame();
         table.shared[page] = false;
     }
-    upload(table);
+    upload(table, stream);
     return found != published_.end();
 }
 

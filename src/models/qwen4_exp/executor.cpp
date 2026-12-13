@@ -5201,9 +5201,9 @@ struct Executor::Impl {
         for (std::size_t rank = 0; rank < device.size(); ++rank) {
             RankBinding bind(device, rank);
             if (sequence.kv_tables[rank]) {
-                kv_pools[rank]->reset_table(*sequence.kv_tables[rank]);
+                kv_pools[rank]->reset_table(*sequence.kv_tables[rank], ranks[rank].stream);
             } else {
-                sequence.kv_tables[rank] = kv_pools[rank]->make_table(pages);
+                sequence.kv_tables[rank] = kv_pools[rank]->make_table(pages, ranks[rank].stream);
             }
         }
         sequence.kv_image_attached = false;
@@ -12368,8 +12368,9 @@ struct Executor::Impl {
             RankBinding bind(device, rank);
             auto& page_table = this->page_table(sequence, rank);
             if (!sequence.kv_image_attached) {
-                kv_pools[rank]->reset_table(page_table);
-                kv_pools[rank]->prepare_write(page_table, 0, image.position, {});
+                kv_pools[rank]->reset_table(page_table, ranks[rank].stream);
+                kv_pools[rank]->prepare_write(page_table, 0, image.position, {},
+                                              ranks[rank].stream);
             }
         }
         copy_image(image_regions(sequence, nullptr, image.position, image_blocks(image.position)),
@@ -12623,7 +12624,8 @@ bool Executor::attach_prefix(std::uint32_t sequence, const SharedKVPrefix& prefi
         for (std::size_t rank = 0; rank < impl_->kv_pools.size(); ++rank) {
             RankBinding bind(impl_->device, rank);
             attached |= impl_->kv_pools[rank]->attach(
-                *impl_->sequences.at(sequence).kv_tables[rank], prefix, position);
+                *impl_->sequences.at(sequence).kv_tables[rank], prefix, position,
+                impl_->ranks[rank].stream);
         }
     } catch (...) {
         impl_->reset(sequence);
