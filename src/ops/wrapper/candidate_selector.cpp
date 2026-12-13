@@ -140,10 +140,12 @@ void select_path(const Tensor& candidate_ids, const Tensor& unary_scores,
         edge_softcap, workspace, stream);
 }
 
-void require_q4_codebook(const Weight& codebook, const char* label) {
-    constexpr std::uint64_t kRowBytes = kRank / 32 * 18;
-    if (codebook.qtype != QType::GGUF_Q4_0 || codebook.n < kCandidates || codebook.k != kRank ||
-        codebook.qdata == nullptr || codebook.payload_bytes < kRowBytes * codebook.n ||
+void require_gguf_codebook(const Weight& codebook, const char* label) {
+    const std::uint64_t block_bytes =
+        codebook.qtype == QType::GGUF_Q4_0 ? 18 : codebook.qtype == QType::GGUF_Q8_0 ? 34 : 0;
+    const std::uint64_t row_bytes = (kRank / 32) * block_bytes;
+    if (block_bytes == 0 || codebook.n < kCandidates || codebook.k != kRank ||
+        codebook.qdata == nullptr || codebook.payload_bytes < row_bytes * codebook.n ||
         codebook.input_columns != nullptr || !aligned_to(codebook.qdata, 2)) {
         throw std::invalid_argument(std::string("candidate_selector_path: invalid ") + label);
     }
@@ -165,7 +167,8 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
     require_tensor(predecessor_codebook, DType::BF16, kRank, rows, 1, 1, "predecessor_codebook");
     require_tensor(successor_codebook, DType::BF16, kRank, rows, 1, 1, "successor_codebook");
     const detail::SelectorCodebooks codebooks{predecessor_codebook.data, successor_codebook.data,
-                                              predecessor_codebook.bytes(), false};
+                                              predecessor_codebook.bytes(),
+                                              detail::CodebookFormat::Bf16};
     select_path(candidate_ids, unary_scores, projected_hidden, anchors, codebooks, base_positions,
                 configs, drafts, proposal_q, confidence, edge_softcap, workspace, stream);
 }
@@ -176,15 +179,17 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
                              cudaStream_t stream, Tensor* confidence, float edge_softcap) {
-    require_q4_codebook(predecessor_codebook, "predecessor_codebook");
-    require_q4_codebook(successor_codebook, "successor_codebook");
-    if (predecessor_codebook.n != successor_codebook.n) {
-        throw std::invalid_argument("candidate_selector_path: codebooks differ in rows");
+    require_gguf_codebook(predecessor_codebook, "predecessor_codebook");
+    require_gguf_codebook(successor_codebook, "successor_codebook");
+    if (predecessor_codebook.n != successor_codebook.n ||
+        predecessor_codebook.qtype != successor_codebook.qtype) {
+        throw std::invalid_argument("candidate_selector_path: codebooks differ in rows or format");
     }
-    const detail::SelectorCodebooks codebooks{predecessor_codebook.qdata,
-                                              successor_codebook.qdata,
-                                              std::size_t(kRank / 32 * 18) * predecessor_codebook.n,
-                                              true};
+    const bool is_q8 = predecessor_codebook.qtype == QType::GGUF_Q8_0;
+    const std::size_t row_bytes = static_cast<std::size_t>(kRank / 32) * (is_q8 ? 34 : 18);
+    const detail::SelectorCodebooks codebooks{
+        predecessor_codebook.qdata, successor_codebook.qdata, row_bytes * predecessor_codebook.n,
+        is_q8 ? detail::CodebookFormat::Q8_0 : detail::CodebookFormat::Q4_0};
     select_path(candidate_ids, unary_scores, projected_hidden, anchors, codebooks, base_positions,
                 configs, drafts, proposal_q, confidence, edge_softcap, workspace, stream);
 }
