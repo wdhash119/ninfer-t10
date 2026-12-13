@@ -304,3 +304,51 @@ def test_move_blobs_copies_across_a_file_system_it_cannot_rename_into(
     manifest = create_bundle(tmp_path / "dist" / "m.ninfer-bundle", {"text": src}, name="m", move_blobs=True)
     assert (tmp_path / "dist" / manifest["components"]["text"]["path"]).read_bytes() == data
     assert not src.exists()
+
+
+def test_slim_ninfer_and_gguf_bundles_round_trip(tmp_path: Path):
+    text = _payload(tmp_path / "src" / "text.ninfer", 40)
+    ple = _payload(tmp_path / "src" / "ple.ninfer", 41)
+    vision = _payload(tmp_path / "src" / "vision.ninfer", 42)
+    ninfer_path = tmp_path / "dist" / "Qwen4-Slim.ninfer-bundle"
+    ninfer_manifest = create_bundle(
+        ninfer_path,
+        {"text": text, "ple": ple, "vision": vision},
+        name="Qwen4-Slim",
+        architecture="qwen4exp",
+        slim=True,
+    )
+    assert ninfer_manifest == {
+        "format": "ninfer-bundle-v1",
+        "name": "Qwen4-Slim",
+        "architecture": "qwen4exp",
+        "components": {
+            "text": "Qwen4-Slim-text.ninfer",
+            "ple": "Qwen4-Slim-ple.ninfer",
+            "vision": "Qwen4-Slim-vision.ninfer",
+        },
+    }
+    assert load_bundle(ninfer_path, verify=True) == ninfer_manifest
+
+    g1 = _gguf(tmp_path / "gsrc" / "model-00001-of-00002.gguf", 43)
+    g2 = _gguf(tmp_path / "gsrc" / "model-00002-of-00002.gguf", 44)
+    gple = _gguf(tmp_path / "gsrc" / "ple.gguf", 45)
+    gguf_path = tmp_path / "gdist" / "Qwen4-Slim.gguf-bundle"
+    gguf_manifest = create_gguf_bundle(
+        gguf_path,
+        {"text": g1, "ple": gple},
+        name="Qwen4-Slim",
+        architecture="qwen4exp",
+        sidecar=tmp_path / "gdist" / "sidecar",
+        slim=True,
+    )
+    assert gguf_manifest["architecture"] == "qwen4exp"
+    assert gguf_manifest["components"]["text"] == "Qwen4-Slim-text-00001-of-00002.gguf"
+    assert gguf_manifest["components"]["shards"] == [
+        "Qwen4-Slim-text-00001-of-00002.gguf",
+        "Qwen4-Slim-text-00002-of-00002.gguf",
+    ]
+    assert gguf_manifest["components"]["ple"] == "Qwen4-Slim-ple.gguf"
+    assert gguf_manifest["components"]["sidecar"] == "sidecar"
+    assert load_bundle(gguf_path, verify=True) == gguf_manifest
+

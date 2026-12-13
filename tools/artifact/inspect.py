@@ -123,17 +123,24 @@ def main() -> None:
         manifest = load_bundle(args.artifact, verify=args.verify)
         base_dir = args.artifact.parent
         details = {}
+        total_bytes = 0
         for role, comp in manifest["components"].items():
-            p = Path(comp["path"])
+            if role == "sidecar":
+                details[role] = {
+                    "path": comp if isinstance(comp, str) else comp["path"],
+                }
+                continue
+            comp_path = comp if isinstance(comp, str) else comp["path"]
+            p = Path(comp_path)
             full = p if p.is_absolute() else (base_dir / p)
             with Artifact(full) as art:
                 s = artifact_summary(art)
                 if args.verify:
                     s["verified_objects"] = art.verify_all()
                 details[role] = {
-                    "path": comp["path"],
-                    "sha256": comp.get("sha256"),
-                    "xxh3": comp.get("xxh3"),
+                    "path": comp_path,
+                    "sha256": None if isinstance(comp, str) else comp.get("sha256"),
+                    "xxh3": None if isinstance(comp, str) else comp.get("xxh3"),
                     "version": s["version"],
                     "file_bytes": s["file_bytes"],
                     "directory_stored_bytes": s["directory_stored_bytes"],
@@ -148,12 +155,14 @@ def main() -> None:
                     "xxh3_objects": s["xxh3_objects"],
                     "formats": s["formats"],
                 }
+                total_bytes += s["file_bytes"]
         out = {
             "bundle": str(args.artifact),
             "format": manifest["format"],
-            "name": manifest.get("name"),
+            "name": manifest.get("name") or args.artifact.stem,
+            "architecture": manifest.get("architecture"),
             "verified": args.verify,
-            "total_bytes": sum(c["file_bytes"] for c in details.values()),
+            "total_bytes": total_bytes,
             "components": details,
         }
         print(json.dumps(out, ensure_ascii=False, indent=2))

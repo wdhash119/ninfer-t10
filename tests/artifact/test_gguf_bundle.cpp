@@ -205,6 +205,41 @@ int main() {
         refuses([&] { (void)ninfer::artifact::load_bundle(dup_shards); },
                 "cannot specify shards on both components.text and components.shards");
 
+        // Slim .ninfer-bundle: string paths, optional name/architecture, ngram alias, sidecar.
+        const auto slim_ninfer = temp.path / "slim-model.ninfer-bundle";
+        write_text(slim_ninfer, R"({
+  "format": "ninfer-bundle-v1",
+  "architecture": "qwen4exp",
+  "components": {
+    "text": "model-text-00001-of-00002.gguf",
+    "ngram": "model-ple.gguf",
+    "vision": "model-vision.gguf",
+    "draft": "model-draft.gguf",
+    "sidecar": "cache/sidecar"
+  }
+})");
+        const auto slim_ninfer_resolved = ninfer::artifact::resolve_bundle(slim_ninfer);
+        require(slim_ninfer_resolved.name == "slim-model" &&
+                    slim_ninfer_resolved.architecture == "qwen4exp" &&
+                    slim_ninfer_resolved.base_artifact == first &&
+                    slim_ninfer_resolved.ngram_table == ple &&
+                    slim_ninfer_resolved.overlays ==
+                        std::vector<std::filesystem::path>{vision, draft} &&
+                    slim_ninfer_resolved.sidecar == (temp.path / "cache" / "sidecar"),
+                "slim .ninfer-bundle resolves string paths, ngram alias, overlays and sidecar");
+
+        const auto conflict_ninfer = temp.path / "conflict.ninfer-bundle";
+        write_text(conflict_ninfer, R"({
+  "format": "ninfer-bundle-v1",
+  "components": {
+    "text": "model-text-00001-of-00002.gguf",
+    "ple": "model-ple.gguf",
+    "ngram": "model-ple.gguf"
+  }
+})");
+        refuses([&] { (void)ninfer::artifact::resolve_bundle(conflict_ninfer); },
+                ".ninfer-bundle rejects ple and ngram together");
+
         std::cout << "gguf bundle checks passed\n";
         return 0;
     } catch (const std::exception& error) {

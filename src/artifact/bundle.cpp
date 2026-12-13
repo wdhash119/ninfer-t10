@@ -197,7 +197,7 @@ BundleManifest load_bundle(const std::filesystem::path& manifest_path, bool veri
             top_shards = &entry;
             continue;
         }
-        if (gguf && role == "sidecar") {
+        if (role == "sidecar") {
             out.sidecar = parse_sidecar_path(entry, base_dir);
             continue;
         }
@@ -260,8 +260,17 @@ ResolvedBundle resolve_bundle(const std::filesystem::path& manifest_path, bool v
         }
         return resolved;
     }
+    if (manifest.components.contains("ple") && manifest.components.contains("ngram")) {
+        throw ArtifactError(manifest_path.string() + ": use only one of 'ple' and 'ngram'");
+    }
+    if (manifest.components.contains("mtp") && manifest.components.contains("draft")) {
+        throw ArtifactError(manifest_path.string() + ": use only one of 'mtp' and 'draft'");
+    }
     if (const auto ple = manifest.components.find("ple"); ple != manifest.components.end()) {
         resolved.ngram_table = ple->second.path;
+    } else if (const auto ngram = manifest.components.find("ngram");
+               ngram != manifest.components.end()) {
+        resolved.ngram_table = ngram->second.path;
     }
     // Deterministic overlay attachment order: vision, draft/mtp, loop, then any extra components.
     const std::vector<std::string> preferred{"vision", "draft", "mtp", "loop"};
@@ -271,7 +280,7 @@ ResolvedBundle resolve_bundle(const std::filesystem::path& manifest_path, bool v
         }
     }
     for (const auto& [role, comp] : manifest.components) {
-        if (role == "text" || role == "ple" ||
+        if (role == "text" || role == "ple" || role == "ngram" ||
             std::find(preferred.begin(), preferred.end(), role) != preferred.end()) {
             continue;
         }

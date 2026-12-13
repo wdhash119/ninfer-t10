@@ -74,6 +74,9 @@ def create_bundle(
     components: Mapping[str, str | Path],
     *,
     name: str,
+    architecture: str | None = None,
+    sidecar: str | Path | None = None,
+    slim: bool = False,
     labels: Mapping[str, str] | None = None,
     blobs_dir: str | Path | None = None,
     move_blobs: bool = False,
@@ -159,19 +162,32 @@ def create_bundle(
         # content, is served from the target from here on. A source that is itself a target stays.
         if move_blobs and src_path.exists() and src_path.resolve() not in target_paths:
             src_path.unlink()
-        comp_entries[role] = {
-            "path": os.path.relpath(target, manifest_path.parent).replace("\\", "/"),
-            "sha256": sha256_hex,
-            "xxh3": xxh3_hex,
-            "bytes": size,
-        }
+        rel_path = os.path.relpath(target, manifest_path.parent).replace("\\", "/")
+        if slim:
+            comp_entries[role] = rel_path
+        else:
+            comp_entries[role] = {
+                "path": rel_path,
+                "sha256": sha256_hex,
+                "xxh3": xxh3_hex,
+                "bytes": size,
+            }
+
+    if sidecar is not None:
+        sidecar_path = Path(sidecar)
+        comp_entries["sidecar"] = os.path.relpath(
+            sidecar_path, manifest_path.parent
+        ).replace("\\", "/")
 
     manifest: dict = {
         "format": "ninfer-bundle-v1",
         "name": bundle_name,
-        "created_by": "ninfer-v4",
-        "components": comp_entries,
     }
+    if architecture:
+        manifest["architecture"] = architecture
+    if not slim:
+        manifest["created_by"] = "ninfer-v4"
+    manifest["components"] = comp_entries
     if metadata:
         manifest["metadata"] = metadata
     tmp = manifest_path.with_suffix(manifest_path.suffix + ".tmp")
@@ -358,7 +374,7 @@ def load_bundle(manifest_path: str | Path, *, verify: bool = False) -> dict:
         raise ValueError(f"{manifest_path}: unsupported bundle format {bundle_format!r}")
     base_dir = manifest_path.parent
     for role, entry in data["components"].items():
-        if bundle_format == "gguf-bundle-v1" and role == "sidecar":
+        if role == "sidecar":
             if not isinstance(entry, (str, dict)):
                 raise ValueError("components.sidecar must be a path string or object")
             continue
