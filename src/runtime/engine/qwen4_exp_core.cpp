@@ -212,12 +212,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     auto sidecar = models::qwen3_5::loading::gguf_sidecar_options(
         models::load_options(options));
     if (sidecar.directory.empty() && native_bundle && !native_bundle->sidecar.empty()) {
-        if (native_bundle->sidecar.extension() == ".nids") {
-            const auto parent = native_bundle->sidecar.parent_path();
-            sidecar.directory = parent.empty() ? std::filesystem::path(".") : parent;
-        } else {
-            sidecar.directory = native_bundle->sidecar;
-        }
+        sidecar.directory = native_bundle->sidecar;
+    }
+    {
+        auto observer = options.diagnostic_observer;
+        sidecar.progress = [observer = std::move(observer)](std::string_view message) {
+            publish_diagnostic(observer, DiagnosticLevel::Info, "%.*s",
+                               static_cast<int>(message.size()), message.data());
+        };
     }
     const auto check_shards = [](const artifact::Reader& entry,
                                  const artifact::BundleComponent& component) {

@@ -6,10 +6,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ninfer::artifact {
 
@@ -41,11 +45,13 @@ inline constexpr std::uint64_t kSidecarPayloadOffset = 4096;
 // wrong -- which only `refresh` can tell.
 inline constexpr std::uint64_t kSidecarPayloadHashOffset = 32;
 
-// A cache directory, and what to do with it. An empty directory means no cache at all, whatever the
+// A cache directory or explicit `.nids` pack file path, what to do with it, and an optional
+// progress callback for long cold-cache builds. An empty path means no cache at all, whatever the
 // mode says: there is nowhere to put a byte.
 struct SidecarOptions {
     SidecarPath directory;
     SidecarMode mode = kSidecarDefaultMode;
+    std::function<void(std::string_view)> progress;
 };
 
 // What a cached copy is a copy of. A sidecar entry is reusable only for the same entry, the same
@@ -64,18 +70,21 @@ struct SidecarKey {
     std::string readable;
 };
 
-// A cached copy the sidecar found, before its payload has been read.
+// A cached copy the sidecar found inside its single-file pack, before its payload has been read.
 struct SidecarHit {
     SidecarPath path;
-    // The span the payload occupies in the file, which is its length rounded up to the object alignment
-    // so that the next entry -- or a positional read -- starts on a boundary.
+    // Aligned byte offset where this weight's payload begins inside `path`.
+    std::uint64_t payload_offset = kSidecarPayloadOffset;
+    // The span this weight's payload occupies in the pack, rounded up to the object alignment.
     std::uint64_t payload_bytes = 0;
     // The declared length of the weight itself, before that rounding.
     std::uint64_t object_bytes = 0;
     // The hash of the payload, which the Reader puts on the object it materializes so that the ordinary
     // checksum path can verify the cached bytes exactly as it verifies an artifact's own.
     std::uint64_t xxh3 = 0;
-    // The whole file's length, header included, which is what the entry's byte count gains.
+    // Total payload region size of the pack file (`index_offset - kSidecarPayloadOffset`).
+    std::uint64_t pack_payload_bytes = 0;
+    // The whole pack file's length, header and index included.
     std::uint64_t file_bytes = 0;
 };
 
@@ -104,53 +113,68 @@ struct SidecarStats {
 // leave the wrong bytes sitting there, to be silently recomputed past forever.
 class Sidecar {
 public:
-    // `entry` is the identity of the entry whose weights are cached, spelled as text. Two entries with
-    // different ids share a directory and never share an entry in it.
-    Sidecar(std::filesystem::path directory, std::string entry, SidecarMode mode);
+    // `location` is either a directory (in which one `<entry_hash>.nids` pack file is stored per
+    // entry) or an explicit `.nids` pack file path (which can hold multiple entries together).
+    Sidecar(std::filesystem::path location, std::string entry, SidecarMode mode);
+    ~Sidecar();
+
+    Sidecar(const Sidecar&)            = delete;
+    Sidecar& operator=(const Sidecar&) = delete;
+    Sidecar(Sidecar&&)                 = delete;
+    Sidecar& operator=(Sidecar&&)      = delete;
 
     [[nodiscard]] SidecarMode mode() const noexcept { return mode_; }
     [[nodiscard]] const SidecarPath& directory() const noexcept { return directory_; }
+    [[nodiscard]] const SidecarPath& pack_path() const noexcept { return pack_path_; }
     [[nodiscard]] SidecarStats stats() const noexcept { return stats_; }
 
-    // The cache did not have it usable, or `refresh` did not trust what it had, and a fresh copy is being
-    // written. Counted here so a caller can tell a rebuilt entry from one nothing was wrong with.
     void replaced_one() const noexcept { ++stats_.replaced; }
 
-    // The key for one computed object of this entry: what it is, which bytes of the source it comes
-    // from, and which transformation produced them. `source_xxh3` is the hash of the source object's
-    // own bytes, and it is required exactly when the transformation reads them (`derived_reads_source`):
-    // a copy that is a function of the source's values has to name them, while a copy that follows from
-    // the source's shape alone must not pay to hash bytes it never reads.
     [[nodiscard]] SidecarKey key_for(const DerivedObject& object, std::string_view source_id,
                                      std::optional<std::uint64_t> source_xxh3,
                                      std::string_view second_source_id = {},
                                      std::optional<std::uint64_t> second_xxh3 = std::nullopt) const;
 
-    // Whether a cached copy of `key` is present. A miss is a file that does not exist. A file that
-    // exists and is not a copy of `key` is an `ArtifactError` naming the file and what it disagrees with
-    // -- except in `refresh`, where a copy that cannot be used is the thing the mode exists to replace:
-    // it is removed, counted, and reported as a miss, so that the caller writes fresh bytes over it.
-    // `payload` is the byte count the plan declares for the object.
     [[nodiscard]] std::optional<SidecarHit> locate(const SidecarKey& key, std::uint64_t payload) const;
 
-    // A hit's payload, verified against the hash its header carries. Only `refresh` needs it: it is the
-    // mode that compares cached bytes with the ones just computed. A payload that fails verification is
-    // refused -- unless the mode is `refresh`, which removes the copy and reports that there is nothing
-    // to use, because a corrupt payload is exactly what that mode was asked to fix.
     [[nodiscard]] std::optional<Bytes> read(const SidecarHit& hit) const;
 
-    // Store computed bytes under `key`, creating the directory if it is not there. Returns false when
-    // they could not be written -- a read-only path, a directory where the cache wanted a file -- which
-    // is not a failure to load: the bytes stay computed, and `stats()` says so.
+    // Stage computed bytes into the pending single-file pack. Call `commit()` after staging a
+    // batch (e.g. at the end of `Reader::adopt_plan`) to atomically publish the pack file.
     bool write(const SidecarKey& key, std::span<const std::byte> bytes) const;
 
+    // Atomically publishes all staged writes (preserving untouched entries from an existing pack).
+    bool commit() const;
+
 private:
-    [[nodiscard]] SidecarPath path_for(const SidecarKey& key) const;
+    struct PackEntry {
+        std::uint64_t payload_offset = 0;
+        std::uint64_t payload_bytes  = 0;
+        std::uint64_t object_bytes   = 0;
+        std::uint64_t xxh3           = 0;
+    };
+
+    void ensure_loaded() const;
+    void discard_staged() const noexcept;
 
     SidecarPath directory_;
+    SidecarPath pack_path_;
     std::string entry_;
     SidecarMode mode_ = kSidecarDefaultMode;
     mutable SidecarStats stats_;
+
+    mutable bool loaded_ = false;
+    mutable std::uint64_t pack_payload_bytes_ = 0;
+    mutable std::uint64_t pack_file_bytes_    = 0;
+    mutable std::map<std::string, PackEntry, std::less<>> index_;
+
+    mutable std::ofstream staged_stream_;
+    mutable SidecarPath staged_tmp_path_;
+    mutable std::uint64_t staged_offset_ = 0;
+    mutable std::vector<std::pair<std::string, PackEntry>> staged_order_;
+    mutable std::map<std::string, PackEntry, std::less<>> staged_entries_;
+    mutable bool staged_failed_ = false;
+    mutable bool staged_preserved_existing_ = false;
 };
 
 } // namespace ninfer::artifact

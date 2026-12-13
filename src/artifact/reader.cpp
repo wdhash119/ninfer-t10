@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -18,6 +20,7 @@
 #include <set>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -426,6 +429,7 @@ struct Reader::Impl {
     // The cache of computed weights, when the caller named one. Only an entry that takes a plan has one,
     // because only a plan computes: a `.ninfer` artifact states its own weights and has nothing to keep.
     std::optional<Sidecar> sidecar;
+    std::function<void(std::string_view)> sidecar_progress;
 
     Impl(const std::filesystem::path& path, std::span<const std::filesystem::path> overlays,
          const SidecarOptions& sidecar_options)
@@ -497,6 +501,7 @@ struct Reader::Impl {
                 sidecar.emplace(std::move(directory), id_text(id), sidecar_options.mode);
             }
         }
+        sidecar_progress = sidecar_options.progress;
         geometries.resize(directory.objects.size());
         derived.assign(directory.objects.size(), std::nullopt);
         computed.resize(directory.objects.size());
@@ -604,6 +609,18 @@ void Reader::adopt_plan(const LoadPlan& incoming) {
     prospective.reserve(incoming.derived.size());
     produced.reserve(incoming.derived.size());
     kept.reserve(incoming.derived.size());
+    const auto derived_start = std::chrono::steady_clock::now();
+    auto last_report         = derived_start;
+    std::size_t computed_cnt = 0;
+    const auto emit_progress = [&](const std::string& message) {
+        if (impl_->sidecar_progress) { impl_->sidecar_progress(message); }
+    };
+    if (impl_->sidecar && !incoming.derived.empty()) {
+        emit_progress("sidecar: checking " + std::to_string(incoming.derived.size()) +
+                      " derived weights (mode=" +
+                      std::string(sidecar_mode_name(impl_->sidecar->mode())) + ", file=" +
+                      impl_->sidecar->pack_path().filename().string() + ")");
+    }
     for (std::size_t index = 0; index < incoming.derived.size(); ++index) {
         const auto& spec    = incoming.derived[index];
         const auto id       = std::string(spec.object.id);
@@ -758,10 +775,46 @@ void Reader::adopt_plan(const LoadPlan& incoming) {
         }
         // Nothing usable was cached: compute it, and leave a copy for the next load if the mode writes.
         auto bytes = compute();
+        ++computed_cnt;
         if (impl_->sidecar) { (void) impl_->sidecar->write(*key, bytes); }
         prospective.emplace_back(spec.object);
         produced.emplace_back(std::move(bytes));
         kept.emplace_back(std::nullopt);
+        if (impl_->sidecar_progress) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_report >= std::chrono::seconds(2)) {
+                last_report = now;
+                const double sec = std::chrono::duration<double>(now - derived_start).count();
+                char buf[160];
+                std::snprintf(buf, sizeof(buf),
+                              "sidecar: %zu/%zu derived weights (hits=%zu, computed=%zu, %.1fs)",
+                              index + 1, incoming.derived.size(),
+                              impl_->sidecar ? impl_->sidecar->stats().hits : std::size_t{0},
+                              computed_cnt, sec);
+                emit_progress(buf);
+            }
+        }
+    }
+    if (impl_->sidecar) {
+        if (impl_->sidecar->stats().writes > 0) {
+            emit_progress("sidecar: committing " +
+                          std::to_string(impl_->sidecar->stats().writes) + " weights to " +
+                          impl_->sidecar->pack_path().filename().string());
+        }
+        (void) impl_->sidecar->commit();
+        if (!incoming.derived.empty()) {
+            const double sec =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - derived_start)
+                    .count();
+            const auto st = impl_->sidecar->stats();
+            char buf[224];
+            std::snprintf(buf, sizeof(buf),
+                          "sidecar: ready %zu/%zu derived weights (hits=%zu, written=%zu, "
+                          "replaced=%zu, %.1fs)",
+                          incoming.derived.size(), incoming.derived.size(), st.hits, st.writes,
+                          st.replaced, sec);
+            emit_progress(buf);
+        }
     }
 
     // A planned Binding may name a computed object that is not in the entry yet, so a handle resolves
@@ -846,25 +899,28 @@ void Reader::adopt_plan(const LoadPlan& incoming) {
     // plan numbered them with, and their bytes are kept because a weight is read more than once.
     std::uint64_t window       = directory.payload_bytes;
     std::uint64_t cached_bytes = 0;
+    // All cached weights from a single `.nids` pack file share ONE FileRecord and ONE FD.
+    std::map<std::string, std::uint64_t, std::less<>> pack_logical_base;
     for (std::size_t index = 0; index < incoming.derived.size(); ++index) {
         auto& object = prospective[index];
         if (kept[index]) {
-            // A cached copy is a weight in a file of its own, so it joins the entry the way the shards of
-            // a split release do: as a file record whose payload begins after that file's header, with the
-            // object placed where its window lies in the logical payload. It is not marked computed, so
-            // positional reads, mapping, and the checksum path all apply to it like they do to any other
-            // weight -- which is what a weight that a disk-resident Op may read needs.
             const auto& hit = *kept[index];
-            window          = align_up(window, kObjectAlignment, "cached weight placement");
-            object.offset   = window;
-            object.xxh3     = hit.xxh3;
-            directory.files.push_back(FileRecord{.path          = hit.path.string(),
-                                                 .payload_bytes = hit.payload_bytes,
-                                                 .logical_begin = window});
-            impl_->payload_starts.push_back(kSidecarPayloadOffset);
-            impl_->files.push_back(nullptr); // opened on the first read of it
-            window       = checked_add(window, hit.payload_bytes, "cached weight window");
-            cached_bytes = checked_add(cached_bytes, hit.file_bytes, "cached weight bytes");
+            const std::string pack_key = hit.path.string();
+            auto [it, inserted] = pack_logical_base.emplace(pack_key, 0);
+            if (inserted) {
+                window     = align_up(window, kObjectAlignment, "cached weight placement");
+                it->second = window;
+                directory.files.push_back(FileRecord{.path          = pack_key,
+                                                     .payload_bytes = hit.pack_payload_bytes,
+                                                     .logical_begin = window});
+                impl_->payload_starts.push_back(kSidecarPayloadOffset);
+                impl_->files.push_back(nullptr); // opened lazily on first read: 1 FD per pack
+                window       = checked_add(window, hit.pack_payload_bytes, "cached weight window");
+                cached_bytes = checked_add(cached_bytes, hit.file_bytes, "cached weight bytes");
+            }
+            object.offset = checked_add(it->second, hit.payload_offset - kSidecarPayloadOffset,
+                                        "cached weight offset");
+            object.xxh3   = hit.xxh3;
             impl_->derived.emplace_back(std::nullopt);
             impl_->computed.emplace_back();
         } else {

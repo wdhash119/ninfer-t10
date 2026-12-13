@@ -1154,9 +1154,16 @@ static ConstructedModel construct_model_impl(const EngineOptions& requested, Dev
     // A loop adapter overlay joins the artifact's directory: its components replace the
     // artifact's of the same names (artifact::Reader).
     const auto load_options = models::load_options(options);
+    auto sidecar_options = models::qwen3_5::loading::gguf_sidecar_options(load_options);
+    {
+        auto observer = options.diagnostic_observer;
+        sidecar_options.progress = [observer = std::move(observer)](std::string_view message) {
+            publish_diagnostic(observer, DiagnosticLevel::Info, "%.*s",
+                               static_cast<int>(message.size()), message.data());
+        };
+    }
     const auto retained_reader = std::make_shared<artifact::Reader>(
-        options.artifact_path, all_artifact_overlays(options),
-        models::qwen3_5::loading::gguf_sidecar_options(load_options));
+        options.artifact_path, all_artifact_overlays(options), std::move(sidecar_options));
     // A `.gguf` names tensors and states widths; the parameters, the config and the computed weights
     // come from the plan, and they enter the entry here so that every reader of the directory -- this
     // function's stage sizing, the Bindings, the materializer, the residency paths -- sees one set of

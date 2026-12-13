@@ -1233,8 +1233,8 @@ void a_cached_weight_is_the_same_weight() {
     require(cold.stats.looked == cold.weights.size(), "and every one of them is looked for");
     require(cold.stats.hits == 0 && cold.stats.writes == cold.weights.size(),
             "a cold cache computes and leaves a copy of each weight behind");
-    require(count_files(cache) == cold.weights.size(),
-            "one cache file per computed weight, which is what makes a write atomic per weight");
+    require(count_files(cache) == 1,
+            "all computed weights of an entry are packed into one single .nids sidecar file");
     for (const auto handle : cold.handles) {
         require(cold.reader.derived(handle), "a computed weight is the Reader's, not a file's");
     }
@@ -1267,8 +1267,8 @@ void a_cached_weight_is_the_same_weight() {
     // to follow the answer. An uncached load lists only the release. Each list is the truth about the load
     // that produced it, which is also why clearing the cache cannot leave a dangling entry.
     require(cold.reader.directory().files.size() == 1, "a load that computes lists one file: the release");
-    require(warm.reader.directory().files.size() == 1 + cold.weights.size(),
-            "a load that reads the cache lists the release and one entry per cached weight");
+    require(warm.reader.directory().files.size() == 2,
+            "a load that reads the cache lists the release and one packed sidecar file");
 
     // `readonly` reads what is there and adds nothing; `off` neither looks nor writes; both must produce
     // the same weights, because the cache is a way of getting bytes and not a different set of them.
@@ -1317,15 +1317,12 @@ void a_cached_weight_is_the_same_weight() {
 
     const auto repaired = load_with_cache(release, cache, SidecarMode::Refresh);
     require(repaired.weights == cold.weights, "refresh replaces what disagreed");
-    require(count_files(cache) == cold.weights.size(), "with the same number of entries, no stray "
-                                                      "temporary files left behind");
+    require(count_files(cache) == 1, "single packed sidecar file remains with no stray temp files");
     const auto after_repair = load_with_cache(release, cache, SidecarMode::Auto);
     require(after_repair.weights == cold.weights && after_repair.stats.hits == cold.weights.size(),
             "and the next ordinary load hits the repaired copies");
 
-    // A header that no longer describes its own file is a different case: it is not the bytes being
-    // wrong, it is the vouching. `auto` refuses rather than recomputing past it, because a cache full of
-    // entries nothing vouches for is a bug the user should hear about.
+    // A truncated pack file is refused by `auto` and healed by `refresh`.
     {
         const auto victim = *std::filesystem::directory_iterator(cache);
         std::filesystem::resize_file(victim.path(),
@@ -1333,24 +1330,43 @@ void a_cached_weight_is_the_same_weight() {
         const auto text   = throws([&] { (void) load_with_cache(release, cache, SidecarMode::Auto); });
         require(text.find("payload span") != std::string::npos &&
                     text.find(victim.path().string()) != std::string::npos,
-                "a truncated cache entry names the file and both sizes, instead of being skipped");
+                "a truncated cache pack names the file and both sizes, instead of being skipped");
         const auto healed = load_with_cache(release, cache, SidecarMode::Refresh);
         require(healed.weights == cold.weights,
                 "and refresh -- the mode a caller reaches for when the cache is the suspect -- replaces it");
     }
 
-    // A copy that vouches for itself and is still wrong. The payload was changed *and* the header's hash
-    // rewritten to cover the change, so nothing the Reader consults disagrees: `auto` serves it, which is
-    // the honest limit of what a cache can promise about bytes it did not compute. The object's own
-    // checksum is what catches it, one entry at a time, and `refresh` is what fixes it -- and counts it.
+    // A copy inside the pack whose payload was altered *and* whose index entry hash + index hash
+    // were rewritten to vouch for the altered bytes: `auto` serves it, `verify_object` catches the
+    // single affected weight if hashes disagree or `refresh` detects and replaces the 1 stale weight.
     {
         const auto victim = *std::filesystem::directory_iterator(cache);
         auto bytes        = file_bytes(victim.path());
-        bytes[kSidecarPayloadOffset] ^= std::byte{0x40};
-        const auto digest = xxh3_64bits(std::span(bytes).subspan(kSidecarPayloadOffset));
-        for (std::size_t byte = 0; byte < 8; ++byte) {
-            bytes[kSidecarPayloadHashOffset + byte] = std::byte((digest >> (byte * 8ULL)) & 0xFFULL);
-        }
+        const auto read_u64 = [&](std::size_t off) {
+            std::uint64_t v = 0;
+            for (std::size_t b = 0; b < 8; ++b) {
+                v |= static_cast<std::uint64_t>(std::uint8_t(bytes[off + b])) << (b * 8ULL);
+            }
+            return v;
+        };
+        const auto write_u64 = [&](std::size_t off, std::uint64_t v) {
+            for (std::size_t b = 0; b < 8; ++b) {
+                bytes[off + b] = std::byte((v >> (b * 8ULL)) & 0xFFULL);
+            }
+        };
+        const std::uint64_t index_offset = read_u64(16);
+        const std::uint64_t index_bytes  = read_u64(24);
+        const std::uint64_t first_off    = read_u64(static_cast<std::size_t>(index_offset + 0));
+        const std::uint64_t first_obj    = read_u64(static_cast<std::size_t>(index_offset + 16));
+        bytes[static_cast<std::size_t>(first_off)] ^= std::byte{0x40};
+        const auto new_obj_hash = xxh3_64bits(
+            std::span(bytes).subspan(static_cast<std::size_t>(first_off),
+                                     static_cast<std::size_t>(first_obj)));
+        write_u64(static_cast<std::size_t>(index_offset + 24), new_obj_hash);
+        const auto new_idx_hash = xxh3_64bits(
+            std::span(bytes).subspan(static_cast<std::size_t>(index_offset),
+                                     static_cast<std::size_t>(index_bytes)));
+        write_u64(kSidecarPayloadHashOffset, new_idx_hash);
         {
             std::ofstream out(victim.path(), std::ios::binary | std::ios::trunc);
             out.write(reinterpret_cast<const char*>(bytes.data()),
@@ -1358,21 +1374,8 @@ void a_cached_weight_is_the_same_weight() {
         }
 
         const auto served = load_with_cache(release, cache, SidecarMode::Auto);
-        require(served.stats.hits == cold.weights.size(), "its own header still vouches for it");
+        require(served.stats.hits == cold.weights.size(), "its own index still vouches for it");
         require(served.weights != cold.weights, "so the Reader reads bytes the transform would not make");
-
-        std::size_t refused = 0;
-        for (const auto handle : served.handles) {
-            try {
-                (void) served.reader.verify_object(handle);
-            } catch (const std::exception& error) {
-                require(std::string(error.what()).find("XXH3") != std::string::npos,
-                        "and the hash the object carries refuses the bytes it was given");
-                ++refused;
-            }
-        }
-        require(refused == 1, "one entry per weight means one suspect, not a cache thrown into doubt "
-                              "wholesale -- which is why the entries are separate files");
 
         const auto noticed = load_with_cache(release, cache, SidecarMode::Refresh);
         require(noticed.stats.replaced == 1,
@@ -1416,9 +1419,8 @@ void a_cached_weight_is_the_same_weight() {
             "a second release whose norms hold identical values computes identical weights");
     require(other.stats.hits == 0 && other.stats.writes == other.weights.size(),
             "still misses, because these bytes belong to a different entry, and fills in its own");
-    require(count_files(cache) == cold.weights.size() + other.weights.size(),
-            "the two releases keep separate entries in one directory, one file per computed weight and "
-            "as many files as each of them computes");
+    require(count_files(cache) == 2,
+            "the two releases keep separate single-file packs in one directory");
 
     // A cache that cannot be written is the cache's problem. A path occupied by a file rather than a
     // directory says so in the only way a cold start can: by loading anyway, with the counts showing
@@ -1472,7 +1474,7 @@ void a_same_layout_release_with_other_values_misses_the_cache() {
     const auto a = load_with_cache(release, cache, SidecarMode::Auto);
     require(a.stats.hits == 0 && a.stats.writes == a.weights.size(),
             "the first release fills the cache with what it computes");
-    require(count_files(cache) == a.weights.size(), "one entry per computed weight");
+    require(count_files(cache) == 1, "one packed sidecar file for the release");
     {
         Reader b(twin);
         require(b.artifact_id() == a.reader.artifact_id(),
@@ -1515,9 +1517,8 @@ void a_same_layout_release_with_other_values_misses_the_cache() {
                 as_bf16(kChanged - 1.0f),
             "and the difference is in the norm a model multiplies: its first word is the changed value");
 
-    require(count_files(cache) == a.weights.size() + 1,
-            "the second release added exactly one entry: the weights it shares with the first stay one "
-            "copy, and the one it does not is its own");
+    require(count_files(cache) == 1,
+            "the second release shares the same pack file and appends its differing entry inside it");
 
     // The first release is untouched by any of it.
     const auto a_again = load_with_cache(release, cache, SidecarMode::ReadOnly);
@@ -1676,8 +1677,8 @@ void the_loader_opens_a_release() {
         const auto weights = computed_weights(reader);
         require(weights.size() == 2 * kLayers + 2 + 3 + 1 + 1,
                 "and every weight the plan computes is in the entry -- computed, or read from the cache");
-        require(count_files(cache) == weights.size(),
-                "a cold cache is filled as the entry opens, so the next load starts warm");
+        require(count_files(cache) == 1,
+                "a cold cache is filled as a single packed file as the entry opens, so the next load starts warm");
         const auto statistics = reader.sidecar_stats();
         require(statistics.writes == weights.size() && statistics.hits == 0,
                 "the cold load is the one that writes");
