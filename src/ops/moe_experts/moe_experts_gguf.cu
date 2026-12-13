@@ -1393,9 +1393,10 @@ void moe_experts_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& wei
                            const GgufMoeSide* side) {
     const Shape g             = check_stage_inputs(m, ids, weights, banks);
     const std::int32_t tokens = m.ne[1];
-    require(fixed.dtype == DType::I64 && fixed.is_contiguous() && fixed.data != nullptr &&
-                fixed.numel() == std::int64_t(g.hidden) * tokens,
-            "fixed must be I64 [hidden, tokens]");
+    const bool direct_fp32    = fixed.dtype == DType::FP32;
+    require((fixed.dtype == DType::I64 || direct_fp32) && fixed.is_contiguous() &&
+                fixed.data != nullptr && fixed.numel() == std::int64_t(g.hidden) * tokens,
+            "fixed must be I64 or FP32 [hidden, tokens]");
     require(expert_begin >= 0 && expert_begin <= expert_end && expert_end <= banks.experts,
             "the expert range must lie in the bank");
     auto scope               = workspace.scope();
@@ -1405,16 +1406,27 @@ void moe_experts_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& wei
         static_cast<const std::int32_t*>(ids.data), pairs, expert_begin, expert_end,
         static_cast<std::int32_t*>(kept.data));
     CUDA_CHECK(cudaGetLastError());
-    const std::size_t bytes = std::size_t(g.hidden) * tokens * sizeof(unsigned long long);
+    const std::int64_t count = std::int64_t(g.hidden) * tokens;
+    const std::size_t bytes  = static_cast<std::size_t>(count) * sizeof(unsigned long long);
     if (moe_experts_gguf_decode_supported(banks, tokens)) {
         const auto state = decode_begin(m, kept, shared, banks, workspace, stream, side, nullptr);
         decode_down(state, kept, nullptr, weights, banks, nullptr, stream);
+        if (direct_fp32) {
+            store_fixed_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+                state.fixed, static_cast<float*>(fixed.data), count);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         CUDA_CHECK(
             cudaMemcpyAsync(fixed.data, state.fixed, bytes, cudaMemcpyDeviceToDevice, stream));
         return;
     }
     const auto stage = moe_experts_gguf_begin(m, workspace, stream);
     moe_experts_gguf_add(stage, m, kept, weights, shared, banks, workspace, stream);
+    if (direct_fp32) {
+        moe_experts_gguf_finish(stage, fixed, stream);
+        return;
+    }
     CUDA_CHECK(cudaMemcpyAsync(fixed.data, stage.fixed, bytes, cudaMemcpyDeviceToDevice, stream));
 }
 
