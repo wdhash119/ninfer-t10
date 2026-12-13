@@ -94,7 +94,7 @@ struct Geometry {
     // hidden 5120, whose twenty warps' staged runs of four rows would pass the 48 KiB of static
     // shared memory.
     static constexpr int kDownQ8Warps = kWidth / kQ8Values / 32;
-    static constexpr int kDownQ8Rows  = Hidden <= 2560 ? 4 : 2;
+    static constexpr int kDownQ8Rows  = 2;
     // The narrow up product: eight hidden indices per CTA, as hc_up_mix_kernel, a warp per stream
     // staging its eight contiguous rows, four lanes per row.
     static constexpr int kUpQ8Rows    = kUpRows;
@@ -510,15 +510,6 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
 #pragma unroll
     for (int r = 0; r < G::kDownQ8Rows; ++r) { store_q8_run(runs[r], staged[warp][r], lane); }
     __syncwarp();
-    Q8Quad quads[8][G::kDownQ8Rows];
-#pragma unroll
-    for (int m = 0; m < 8; ++m) {
-        const int vector = lane + 32 * m;
-#pragma unroll
-        for (int r = 0; r < G::kDownQ8Rows; ++r) {
-            quads[m][r] = read_q8x4(staged[warp][r] + (vector >> 3) * kQ8Bytes, vector & 7);
-        }
-    }
     ninfer::pdl::arch_wait_release();
     const float* x0              = ninfer::pdl::arch_coherent(normalized) + warp * 32 * kQ8Values;
     float acc[G::kDownQ8Rows][T] = {};
@@ -527,7 +518,9 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
         const int vector = lane + 32 * m;
         float4 w[G::kDownQ8Rows];
 #pragma unroll
-        for (int r = 0; r < G::kDownQ8Rows; ++r) { w[r] = quads[m][r].values(); }
+        for (int r = 0; r < G::kDownQ8Rows; ++r) {
+            w[r] = decode_q8x4(staged[warp][r] + (vector >> 3) * kQ8Bytes, vector & 7);
+        }
 #pragma unroll
         for (int j = 0; j < T; ++j) {
             const float4 x = *reinterpret_cast<const float4*>(x0 + std::int64_t(j) * G::kWidth + 4 * vector);
@@ -591,12 +584,6 @@ __global__ void __launch_bounds__(kStreams * 32)
     __syncwarp();
     constexpr int kQuads    = G::kLowrank / 4 / kUpLanes;
     const std::uint8_t* row = staged_rows[c] + r * int(G::kUpQ8RowBytes);
-    float4 w[kQuads];
-#pragma unroll
-    for (int m = 0; m < kQuads; ++m) {
-        const int vector = part + kUpLanes * m;
-        w[m]             = decode_q8x4(row + (vector >> 3) * kQ8Bytes, vector & 7);
-    }
     ninfer::pdl::arch_wait_release();
     normalized = ninfer::pdl::arch_coherent(normalized);
     low        = ninfer::pdl::arch_coherent(low);
@@ -608,9 +595,10 @@ __global__ void __launch_bounds__(kStreams * 32)
 #pragma unroll
     for (int m = 0; m < kQuads; ++m) {
         const int vector = part + kUpLanes * m;
+        const float4 w   = decode_q8x4(row + (vector >> 3) * kQ8Bytes, vector & 7);
 #pragma unroll
         for (int j = 0; j < T; ++j) {
-            acc[j] = dot4(w[m], *reinterpret_cast<const float4*>(&staged[j][4 * vector]), acc[j]);
+            acc[j] = dot4(w, *reinterpret_cast<const float4*>(&staged[j][4 * vector]), acc[j]);
         }
     }
 #pragma unroll
