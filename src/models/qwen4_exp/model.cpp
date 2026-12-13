@@ -1596,6 +1596,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     if (mtp_config && dir_uses.contains({"text/output_head", "mtp/final_hidden"})) {
         head_uses.emplace_back("mtp/final_hidden");
     }
+    if (dflash2_config && !options.proposal &&
+        dir_uses.contains({"text/output_head", "dflash2/final_hidden"})) {
+        head_uses.emplace_back("dflash2/final_hidden");
+    }
     if (tensor_parallel) {
         // Every rank projects its rows of the head for the text and the shared draft heads,
         // in proportion to the split and ending on the head's stored row bounds and on whole
@@ -1630,23 +1634,17 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         dir_uses.contains({"text/output_head", "dflash2/final_hidden"})) {
         head_uses.emplace_back("dflash2/final_hidden");
     }
-    if (tensor_parallel && stage_count > 1 && !dflash2_config) {
+    if (tensor_parallel && stage_count > 1) {
         const std::size_t head = (stage_count - 1) * group_size;
         weights.pipeline_head = replica(b, "text/output_head",
                                         {config.vocab_size, config.hidden_size},
-                                        {"text/final_hidden"}, {}, head);
+                                        std::move(head_uses), {}, head);
         // The pipeline head is also the only whole head this configuration executes; do not keep a
         // second full vocabulary matrix on physical rank 0.
         weights.output_head = *weights.pipeline_head;
     } else {
         weights.output_head = b.parameter("text/output_head", {config.vocab_size, config.hidden_size},
                                           std::move(head_uses));
-        if (tensor_parallel && stage_count > 1) {
-            const std::size_t head = (stage_count - 1) * group_size;
-            weights.pipeline_head = replica(b, "text/output_head",
-                                            {config.vocab_size, config.hidden_size},
-                                            {"text/final_hidden"}, {}, head);
-        }
     }
     weights.final_mixer = bind_hc(b, config, "text/final_mixer/", false);
     std::vector<TensorShare> shares;
@@ -1708,7 +1706,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     for (std::size_t rank = 1; tensor_parallel && rank < options.ranks; ++rank) {
         const TensorShare& share = shares[rank % group_size];
         weights.rank_embeddings.push_back(
-            rank < group_size || (mtp_config && rank == (stage_count - 1) * group_size)
+            rank < group_size || ((mtp_config || dflash2_config) && rank == (stage_count - 1) * group_size)
                 ? replica(b, "text/token_embedding", {config.vocab_size, config.hidden_size}, {}, {},
                           rank)
                 : WeightId{});
@@ -1855,7 +1853,12 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         if (dflash2_weights) {
             const auto drafter = dflash2_parameters(*dflash2_weights);
-            head.insert(head.end(), drafter.begin(), drafter.end());
+            if (!tensor_parallel) {
+                head.insert(head.end(), drafter.begin(), drafter.end());
+            } else if (stage_count > 1) {
+                const std::size_t head_rank = (stage_count - 1) * group_size;
+                for (const WeightId id : drafter) { b.place(id, head_rank); }
+            }
         }
         if (!tensor_parallel) {
             for (const WeightId id : head) { b.place(id, stages.stages() - 1); }

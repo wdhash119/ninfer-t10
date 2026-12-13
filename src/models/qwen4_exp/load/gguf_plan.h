@@ -19,6 +19,8 @@ void adopt_qwen4exp_gguf(artifact::Reader& reader, bool include_embedded_ngram =
 // text component config, so rope/expert/hash constants are derived once, not copied from another file.
 [[nodiscard]] artifact::LoadPlan plan_qwen4exp_mtp(const artifact::Reader& reader,
                                                    const artifact::Json& text_config);
+[[nodiscard]] artifact::LoadPlan plan_qwen4exp_dflash2(const artifact::Reader& reader,
+                                                       const artifact::Json& text_config);
 [[nodiscard]] artifact::LoadPlan plan_qwen4exp_ngram(const artifact::Reader& reader,
                                                      const artifact::Json& text_config,
                                                      std::string_view table_sha256 = {},

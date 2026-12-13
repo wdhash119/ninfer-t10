@@ -291,6 +291,15 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                                                   "per_layer_token_embd.weight"};
             reader.adopt_entry(mtp, shared, "mtp/");
         }
+        if (options.speculative.backend == SpeculativeBackend::DFlash2 &&
+            native_bundle->components.contains("draft")) {
+            auto dflash2 = adopt_component("draft");
+            dflash2.adopt_plan(
+                models::qwen4_exp::plan_qwen4exp_dflash2(dflash2, native_text_config));
+            const std::vector<std::string> shared{"output.weight", "token_embd.weight",
+                                                  "per_layer_token_embd.weight"};
+            reader.adopt_entry(dflash2, shared, "dflash2/");
+        }
     }
     if (options.enable_vision && !reader.directory().components.contains("vision")) {
         throw std::invalid_argument(
@@ -349,9 +358,25 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     const bool dflash2 = speculative.backend == SpeculativeBackend::DFlash2;
     const bool dspine  = speculative.backend == SpeculativeBackend::DSpine;
     const bool drafts  = mtp || dflash2 || dspine;
-    if (options.tensor_parallel && options.stage_layers.size() > 1 && (dflash2 || dspine)) {
+    if (options.tensor_parallel && options.stage_layers.size() > 1 && dspine) {
         throw std::invalid_argument(
-            "Qwen4 TP+pipeline supports only --spec none or mtp; DFlash2/DSpine are not supported");
+            "Qwen4 TP+pipeline supports only --spec none, mtp or dflash2; DSpine is not supported");
+    }
+    if (options.tensor_parallel && options.stage_layers.size() > 1 && dflash2) {
+        const auto& components = reader.directory().components;
+        if (components.contains("dflash2")) {
+            const auto df_cfg = models::qwen4_exp::parse_dflash2_config(
+                components.at("dflash2").config, text);
+            const std::uint32_t last_stage_begin =
+                text.num_hidden_layers - options.stage_layers.back();
+            for (const std::uint32_t tap : df_cfg.target_layer_ids) {
+                if (tap < last_stage_begin) {
+                    throw std::invalid_argument(
+                        "Qwen4 TP+pipeline DFlash2 requires all target_layer_ids on the last "
+                        "pipeline stage (e.g. --stage-layers 19,21 for target layers >= 19)");
+                }
+            }
+        }
     }
     const float floor  = speculative.draft_min_p.value_or(0.0F);
     if (!std::isfinite(floor) || floor < 0 || floor > 1 || (!drafts && floor != 0)) {
@@ -2116,10 +2141,36 @@ struct Qwen4ExpCore::Impl {
                     tokens = packed_prefill_step(prefilling);
                 } else {
                     prefill_step(prefilling);
+                    tokens = lead_tokens;
+                }
+                // Under 2PP, a single prefill chunk followed immediately by decode drains stage 1
+                // on every chunk, throwing away stage0/stage1 overlap. Run a small burst of
+                // consecutive full chunks while stage 1 is in flight and debit decode_run
+                // proportionally so decode share stays balanced.
+                if (decoding && executor.supports_pipelined_decode() && plain_prompt(*prefilling) &&
+                    !prefilling->decoding && !prefilling->cancelled &&
+                    prefilling->prefilled < prefilling->prompt_tokens.size() &&
+                    lead_tokens >= executor.options().prefill_chunk) {
+                    constexpr std::uint32_t kPipePrefillBurst = 4;
+                    for (std::uint32_t burst = 1; burst < kPipePrefillBurst; ++burst) {
+                        if (prefilling->decoding || prefilling->cancelled ||
+                            prefilling->prefilled >= prefilling->prompt_tokens.size()) {
+                            break;
+                        }
+                        const PromptStep next = prompt_step(*prefilling, true);
+                        if (next.tokens == 0) { break; }
+                        if (executor.packs_prompts()) {
+                            tokens += packed_prefill_step(prefilling);
+                        } else {
+                            prefill_step(prefilling);
+                            tokens += next.tokens;
+                        }
+                    }
                 }
             } catch (...) { fail(prefilling, std::current_exception()); }
-            // A packed step computed more than the lead's tokens, which its wait was sized for:
-            // the next prefill step waits for the rest of their decode rounds too.
+            // A packed or pipelined-burst step computed more than the lead's tokens, which its
+            // wait was sized for: the next prefill step waits for the rest of their decode rounds
+            // too.
             if (decoding && tokens > lead_tokens) {
                 decode_run = -double(decode_rounds_before(tokens) - decode_rounds_before(lead_tokens));
             }

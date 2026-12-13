@@ -571,6 +571,8 @@ artifact::LoadPlan plan_qwen4exp_gguf(const artifact::Reader& reader) {
     plan.whole("text/token_embedding", "token_embd.weight");
     plan.whole("text/output_head", "output.weight");
     plan.read_by("text/output_head", "text/final_hidden", "output.weight");
+    plan.read_by("text/output_head", "mtp/final_hidden", "output.weight");
+    plan.read_by("text/output_head", "dflash2/final_hidden", "output.weight");
     plan_hc(plan, geometry, "text/final_mixer/", "output_hc_", false);
     for (std::uint64_t layer = 0; layer < geometry.layers; ++layer) {
         const auto gguf = "blk." + std::to_string(layer) + ".";
@@ -626,6 +628,176 @@ artifact::LoadPlan plan_qwen4exp_mtp(const artifact::Reader& reader,
     plan_hc(plan, geometry_of(text_config), "mtp/layer/mlp_hc/", gguf + "hc_ffn_", true);
     plan_attention(plan, geometry_of(text_config), gguf, "mtp/layer/");
     plan_moe(plan, geometry_of(text_config), gguf, "mtp/layer/");
+    return plan.result();
+}
+
+artifact::LoadPlan plan_qwen4exp_dflash2(const artifact::Reader& reader,
+                                         const artifact::Json& text_config) {
+    if (!reader.gguf()) { refuse("Qwen4Exp DFlash2 plan: entry is not GGUF"); }
+    const auto& catalog = *reader.gguf();
+    if (catalog.architecture() != "dflash") {
+        refuse("Qwen4Exp DFlash2 plan: expected general.architecture=dflash, got '" +
+               catalog.architecture() + "'");
+    }
+    const auto count = [&](std::string_view key) -> std::uint64_t {
+        const auto value = catalog.cardinal(key);
+        if (!value || *value == 0) {
+            refuse("Qwen4Exp DFlash2 plan: metadata lacks positive " + std::string(key));
+        }
+        return *value;
+    };
+    const auto real_val = [&](std::string_view key) -> double {
+        const auto value = catalog.real(key);
+        if (!value) {
+            refuse("Qwen4Exp DFlash2 plan: metadata lacks real " + std::string(key));
+        }
+        return *value;
+    };
+    const auto layers        = count("dflash.block_count");
+    const auto hidden        = count("dflash.embedding_length");
+    const auto text_hidden   = field(text_config, "hidden_size");
+    if (hidden != text_hidden) {
+        refuse("Qwen4Exp DFlash2 plan: hidden_size mismatch with text model");
+    }
+    const auto intermediate  = count("dflash.feed_forward_length");
+    const auto heads         = count("dflash.attention.head_count");
+    const auto kv_heads      = count("dflash.attention.head_count_kv");
+    const auto head_dim      = count("dflash.attention.key_length");
+    if (count("dflash.attention.value_length") != head_dim) {
+        refuse("Qwen4Exp DFlash2 plan: key_length and value_length differ");
+    }
+    const auto max_pos       = count("dflash.context_length");
+    const auto rms_eps       = real_val("dflash.attention.layer_norm_rms_epsilon");
+    const auto rope_theta    = real_val("dflash.rope.freq_base");
+    const auto conv_kernel   = count("dflash.conv_kernel_size");
+    const auto conv_group    = count("dflash.conv_group_size");
+    const auto selector_rank = count("dflash.selector_rank");
+    const auto selector_topk = count("dflash.selector_top_k");
+    const auto mask_token    = catalog.cardinal("tokenizer.ggml.mask_token_id");
+    if (!mask_token) {
+        refuse("Qwen4Exp DFlash2 plan: metadata lacks tokenizer.ggml.mask_token_id");
+    }
+    const auto taps_arr = catalog.array("dflash.target_layers");
+    if (!taps_arr || taps_arr->empty()) {
+        refuse("Qwen4Exp DFlash2 plan: metadata lacks dflash.target_layers");
+    }
+    Json target_layer_ids = Json::array();
+    for (const auto& entry : *taps_arr) {
+        const auto idx = entry.cardinal();
+        if (!idx || *idx == 0) {
+            refuse("Qwen4Exp DFlash2 plan: invalid 1-based layer index in dflash.target_layers");
+        }
+        target_layer_ids.push_back(*idx - 1);
+    }
+    const auto pattern_arr = catalog.array("dflash.attention.sliding_window_pattern");
+    if (!pattern_arr || pattern_arr->size() != layers) {
+        refuse("Qwen4Exp DFlash2 plan: invalid dflash.attention.sliding_window_pattern");
+    }
+    Json layer_types = Json::array();
+    bool has_sliding = false;
+    for (const auto& entry : *pattern_arr) {
+        const auto sliding = entry.flag();
+        if (!sliding) {
+            refuse("Qwen4Exp DFlash2 plan: non-boolean entry in sliding_window_pattern");
+        }
+        if (*sliding) {
+            layer_types.push_back("sliding_attention");
+            has_sliding = true;
+        } else {
+            layer_types.push_back("full_attention");
+        }
+    }
+    Json dflash_cfg{
+        {"target_layer_ids", std::move(target_layer_ids)},
+        {"mask_token_id", *mask_token},
+        {"conv_kernel_size", conv_kernel},
+        {"conv_group_size", conv_group},
+        {"selector_rank", selector_rank},
+        {"selector_top_k", selector_topk},
+    };
+    if (const auto causal = catalog.flag("dflash.attention.causal"); causal && *causal) {
+        dflash_cfg["causal"] = true;
+        // SGLang/SpecForge Qwen4Exp causal DFlash2 drafters tap block l+1's HC attention read.
+        dflash_cfg["target_feature"] = "attention_read";
+    }
+    if (const auto feat = catalog.text("dflash.target_feature"); feat && !feat->empty()) {
+        dflash_cfg["target_feature"] = std::string(*feat);
+    }
+    Json config{
+        {"architectures", Json::array({"DFlash2DraftModel"})},
+        {"model_type", "qwen3"},
+        {"intermediate_size", intermediate},
+        {"num_attention_heads", heads},
+        {"num_key_value_heads", kv_heads},
+        {"head_dim", head_dim},
+        {"num_hidden_layers", layers},
+        {"max_position_embeddings", max_pos},
+        {"rms_norm_eps", rms_eps},
+        {"rope_parameters", Json{{"rope_theta", rope_theta}}},
+        {"layer_types", std::move(layer_types)},
+        {"dflash_config", std::move(dflash_cfg)},
+    };
+    if (has_sliding) {
+        config["sliding_window"] = count("dflash.attention.sliding_window");
+    }
+
+    Plan plan(reader.directory(), catalog);
+    plan.component("dflash2", std::move(config));
+
+    const std::string n = "dflash2/";
+    plan.whole(n + "feature_projection", "fc.weight");
+    plan.read_by(n + "feature_projection", n + "target_features", "fc.weight");
+    plan.computed(n + "context_norm", "enc.output_norm.weight", {hidden}, "bf16",
+                  DerivedTransform::CastWidth);
+    plan.computed(n + "final_norm", "output_norm.weight", {hidden}, "bf16",
+                  DerivedTransform::CastWidth);
+
+    for (std::uint64_t l = 0; l < layers; ++l) {
+        const auto g = "blk." + std::to_string(l) + ".";
+        const auto p = n + "layers/" + std::to_string(l) + "/";
+        plan.computed(p + "input_norm", g + "attn_norm.weight", {hidden}, "bf16",
+                      DerivedTransform::CastWidth);
+        plan.computed(p + "post_attention_norm", g + "ffn_norm.weight", {hidden}, "bf16",
+                      DerivedTransform::CastWidth);
+        plan.whole(p + "attention/query", g + "attn_q.weight");
+        plan.read_by(p + "attention/query", p + "query_projection_input", g + "attn_q.weight");
+        plan.whole(p + "attention/key", g + "attn_k.weight");
+        plan.read_by(p + "attention/key", p + "query_projection_input", g + "attn_k.weight");
+        plan.whole(p + "attention/value", g + "attn_v.weight");
+        plan.read_by(p + "attention/value", p + "query_projection_input", g + "attn_v.weight");
+        plan.whole(p + "attention/context_key", g + "attn_k.weight");
+        plan.read_by(p + "attention/context_key", n + "context_input", g + "attn_k.weight");
+        plan.whole(p + "attention/context_value", g + "attn_v.weight");
+        plan.read_by(p + "attention/context_value", n + "context_input", g + "attn_v.weight");
+        plan.computed(p + "attention/query_norm", g + "attn_q_norm.weight", {head_dim}, "bf16",
+                      DerivedTransform::CastWidth);
+        plan.computed(p + "attention/key_norm", g + "attn_k_norm.weight", {head_dim}, "bf16",
+                      DerivedTransform::CastWidth);
+        plan.whole(p + "attention/output", g + "attn_output.weight");
+        plan.read_by(p + "attention/output", p + "attention_output", g + "attn_output.weight");
+        plan.whole(p + "mlp/gate", g + "ffn_gate.weight");
+        plan.read_by(p + "mlp/gate", p + "mlp_input", g + "ffn_gate.weight");
+        plan.whole(p + "mlp/up", g + "ffn_up.weight");
+        plan.read_by(p + "mlp/up", p + "mlp_input", g + "ffn_up.weight");
+        plan.whole(p + "mlp/down", g + "ffn_down.weight");
+        plan.read_by(p + "mlp/down", p + "mlp_product", g + "ffn_down.weight");
+        plan.computed(p + "attention_conv/base_kernel", g + "attn_conv_base",
+                      {2, conv_kernel, hidden}, "bf16", DerivedTransform::CastWidth);
+        plan.whole(p + "attention_conv/kernel_projection", g + "attn_conv_proj.weight");
+        plan.read_by(p + "attention_conv/kernel_projection", p + "attention_conv_input",
+                     g + "attn_conv_proj.weight");
+        plan.computed(p + "mlp_conv/base_kernel", g + "ffn_conv_base",
+                      {2, conv_kernel, hidden}, "bf16", DerivedTransform::CastWidth);
+        plan.whole(p + "mlp_conv/kernel_projection", g + "ffn_conv_proj.weight");
+        plan.read_by(p + "mlp_conv/kernel_projection", p + "mlp_conv_input",
+                     g + "ffn_conv_proj.weight");
+    }
+
+    plan.whole(n + "candidate_selector/hidden_projection", "selector_hidden.weight");
+    plan.read_by(n + "candidate_selector/hidden_projection", n + "final_hidden",
+                 "selector_hidden.weight");
+    plan.whole(n + "candidate_selector/predecessor_codebook", "selector_predecessor.weight");
+    plan.whole(n + "candidate_selector/successor_codebook", "selector_successor.weight");
     return plan.result();
 }
 
