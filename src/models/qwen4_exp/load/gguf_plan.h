@@ -21,7 +21,8 @@ void adopt_qwen4exp_gguf(artifact::Reader& reader, bool include_embedded_ngram =
                                                    const artifact::Json& text_config);
 [[nodiscard]] artifact::LoadPlan plan_qwen4exp_ngram(const artifact::Reader& reader,
                                                      const artifact::Json& text_config,
-                                                     std::string_view table_sha256 = {});
+                                                     std::string_view table_sha256 = {},
+                                                     bool full_sha256 = false);
 
 // CLIP/mmproj as a Vision component, including its two temporal patch slices and the bf16 tower.
 [[nodiscard]] artifact::LoadPlan plan_qwen4exp_vision(const artifact::Reader& reader);

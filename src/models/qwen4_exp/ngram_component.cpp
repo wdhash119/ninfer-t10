@@ -343,7 +343,7 @@ NgramTableSource ngram_table_source(const artifact::Reader& reader,
             throw ArtifactError(artifact.string() + ": native GGUF table needs the text component's config");
         }
         other.adopt_plan(plan_qwen4exp_ngram(other, reader.directory().component("text").config,
-                                             table_sha256));
+                                             table_sha256, /*full_sha256=*/model.has_value()));
     }
     if (!other.directory().bindings.contains(kTableBinding) &&
         !has_tiered_storage(other.directory())) {

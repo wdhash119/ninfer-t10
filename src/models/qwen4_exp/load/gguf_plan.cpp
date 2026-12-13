@@ -631,7 +631,8 @@ artifact::LoadPlan plan_qwen4exp_mtp(const artifact::Reader& reader,
 
 artifact::LoadPlan plan_qwen4exp_ngram(const artifact::Reader& reader,
                                        const artifact::Json& text_config,
-                                       std::string_view table_sha256) {
+                                       std::string_view table_sha256,
+                                       bool full_sha256) {
     if (!reader.gguf()) { refuse("Qwen4Exp n-gram plan: entry is not GGUF"); }
     const auto text = parse_text_config(text_config);
     const auto expected = derive_ngram_hash_constants(text.ngram);
@@ -650,7 +651,7 @@ artifact::LoadPlan plan_qwen4exp_ngram(const artifact::Reader& reader,
             refuse("Qwen4Exp n-gram plan: the bundle's table SHA-256 must be 64 lowercase hex digits");
         }
         digest = table_sha256;
-    } else {
+    } else if (full_sha256) {
         models::qwen3_5::frontend::Sha256Stream stream;
         constexpr std::size_t window_bytes = 64ULL << 20;
         artifact::Bytes window(window_bytes);
@@ -662,6 +663,42 @@ artifact::LoadPlan plan_qwen4exp_ngram(const artifact::Reader& reader,
             stream.update(std::span<const std::uint8_t>(
                 reinterpret_cast<const std::uint8_t*>(destination.data()), destination.size()));
             offset += count;
+        }
+        digest = models::qwen3_5::frontend::sha256_hex(stream.finish());
+    } else {
+        // Fast structural + head/mid/tail sampled fingerprint for native GGUF tables when no
+        // expected cryptographic table_sha256 needs to be verified against a .ninfer model.
+        models::qwen3_5::frontend::Sha256Stream stream;
+        const auto feed_str = [&](std::string_view s) {
+            stream.update(std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(s.data()), s.size()));
+        };
+        const auto feed_u64 = [&](std::uint64_t v) {
+            std::uint8_t buf[8];
+            for (int i = 0; i < 8; ++i) { buf[i] = static_cast<std::uint8_t>((v >> (i * 8)) & 0xff); }
+            stream.update(buf);
+        };
+        feed_str("gguf-ngram-fast-v1");
+        feed_str(object.format);
+        feed_u64(object.shape[0]);
+        feed_u64(object.shape[1]);
+        feed_u64(object.bytes);
+        constexpr std::uint64_t kSampleBytes = 1ULL << 20;
+        if (object.bytes <= 3 * kSampleBytes) {
+            artifact::Bytes buf(static_cast<std::size_t>(object.bytes));
+            reader.read_object_range(tensor, 0, buf);
+            stream.update(std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(buf.data()), buf.size()));
+        } else {
+            artifact::Bytes buf(static_cast<std::size_t>(kSampleBytes));
+            const std::array<std::uint64_t, 3> offsets{
+                0, (object.bytes - kSampleBytes) / 2, object.bytes - kSampleBytes};
+            for (const std::uint64_t off : offsets) {
+                feed_u64(off);
+                reader.read_object_range(tensor, off, buf);
+                stream.update(std::span<const std::uint8_t>(
+                    reinterpret_cast<const std::uint8_t*>(buf.data()), buf.size()));
+            }
         }
         digest = models::qwen3_5::frontend::sha256_hex(stream.finish());
     }
