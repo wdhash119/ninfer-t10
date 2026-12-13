@@ -1,3 +1,8 @@
+ninfer_add_test(ninfer_qwen4_exp_shared_kv_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_shared_kv.cpp"
+  LIBRARIES ninfer_model_runtime)
+set_tests_properties(ninfer_qwen4_exp_shared_kv_test PROPERTIES SKIP_RETURN_CODE 77)
+
 ninfer_add_test(ninfer_qwen4_exp_ngram_hash_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_hash.cpp"
   LIBRARIES ninfer_model_loading)

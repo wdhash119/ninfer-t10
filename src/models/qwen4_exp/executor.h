@@ -31,6 +31,7 @@
 #include "models/qwen4_exp/model.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_hash.h"
+#include "models/qwen4_exp/shared_kv.h"
 #include "models/qwen3_5/program/vision_control.h"
 
 #include <atomic>
@@ -46,6 +47,10 @@ namespace ninfer::models::qwen4_exp {
 
 struct ExecutorOptions {
     std::uint32_t max_context = 32768;
+    // Total physical QSA KV pages shared by every sequence. Zero preserves the old total of
+    // max_context * sequences; a smaller explicit value enables on-demand sharing and a hard
+    // global admission limit, while max_context remains each sequence's logical ceiling.
+    std::uint64_t kv_capacity_tokens = 0;
     // Tokens per forward call: a prompt is fed in calls of at most this many.
     std::uint32_t prefill_chunk = 2048;
     std::uint32_t sequences     = 1;
@@ -360,6 +365,15 @@ public:
     // Makes the sequence hold the image's state; returns once the copies are done.
     void load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes);
+    // Publishes or withdraws the complete QSA pages of an exact token+media prefix. Publication
+    // does not keep the source session alive; the registry owns independent references.
+    void publish_prefix(std::uint32_t sequence, const SharedKVPrefix& prefix);
+    void unpublish_prefix(const SharedKVPrefix& prefix);
+    // Attaches a matching published prefix before load_image(), including a private tail. False
+    // means no exact match, so the image restores into private pages.
+    [[nodiscard]] bool attach_prefix(std::uint32_t sequence, const SharedKVPrefix& prefix,
+                                     std::uint32_t position);
+    [[nodiscard]] std::vector<SharedKVPool::Stats> shared_kv_stats() const;
     // Vision: encodes the media of the prompt the sequence prefills next from its position (a
     // prefix of the prompt it holds, or none), whose image and video tokens then take the items'
     // merged embeddings in place of the token embedding; items wholly inside that prefix are not

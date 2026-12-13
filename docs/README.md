@@ -19,6 +19,7 @@ spelling and defaults.
 | [Weight conversion](weight-conversion.md) | official recipes, custom formats and sources, conversion methods, optional components and artifact output |
 | [Weight files](weight-files.md) | correctly opening GGUF, native `.gguf-bundle`, sidecar `.nids`, v3/v4 `.ninfer`, split files and `.ninfer-bundle`, including moves, verification and common mistakes |
 | [Native GGUF A/B](gguf-native-ab.md) | measured Qwen4Exp native-GGUF versus same-source NInfer v3 text/full products, including output-equivalence limits |
+| [Unified KV cache](unified-kv-cache.md) | Qwen4Exp shared physical pages, full-prefix reuse, COW isolation and overloaded admission |
 | [GGUF block formats](gguf.md) | GGUF releases with a ggml type per tensor: the twenty block formats, their products, serving and measurements |
 | [Looped Qwen3.8](looped-qwen.md) | Jason Titus's loop adapters over Qwen3.8-27B, Ternary Bonsai 2 and 2.5, Qwen3.8-Flash-Next, Qwen4-35B-A3B and DeepSeek-V4.1-Flash: their mathematics, converting, the published adapter overlays, `--loop-adapter`, `--loop-passes` and LoopCD, several GPUs, drafting and measurements |
 | [Experimental GGUF MXFP8 prefill](gguf-mxfp8-prefill.md) | opt-in Blackwell block-scaled prefill, numerical tradeoffs, width limits and qualification |

@@ -44,7 +44,6 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -189,6 +188,9 @@ struct ContextImageStoreOptions {
     // The stable bytes at the start of an image at a position (see above), in which images of one
     // state share pages; without a function, each image has pages of its own.
     std::function<std::uint64_t(std::uint32_t)> stable_bytes;
+    // Called only when an identity is erased (not when merely spilled to disk), so a model's
+    // device-side prefix registry can release the corresponding published frames.
+    std::function<void(std::span<const TokenId>, std::span<const ContextMediaMark>)> on_drop;
 };
 
 // One record: this header, the profile, the family's fields, the tokens, the media units, the
@@ -303,6 +305,7 @@ public:
         image_bytes_  = std::move(image_bytes);
         sync_         = std::move(sync);
         stable_bytes_ = options.stable_bytes;
+        on_drop_      = std::move(options.on_drop);
         if (host_budget_ == 0 || options.disk_dir.empty()) { return; }
         disk_dir_     = options.disk_dir;
         disk_budget_  = options.disk_budget;
@@ -462,6 +465,7 @@ public:
         for (std::size_t i = images_.size(); i-- > 0;) {
             Image& image = images_[i];
             if (!drop(static_cast<const Image&>(image))) { continue; }
+            if (on_drop_) { on_drop_(image.tokens, image.media); }
             remove_file(image);
             give_back(image);
             images_.erase(images_.begin() + static_cast<std::ptrdiff_t>(i));
@@ -843,6 +847,13 @@ private:
     }
 
     void drop_dead() {
+        if (on_drop_) {
+            for (const auto& image : images_) {
+                if (image.pages.empty() && image.file.empty()) {
+                    on_drop_(image.tokens, image.media);
+                }
+            }
+        }
         std::erase_if(images_,
                       [](const Image& image) { return image.pages.empty() && image.file.empty(); });
     }
@@ -1039,6 +1050,7 @@ private:
     std::string profile_;
     std::filesystem::path disk_dir_;
     std::function<std::uint64_t(std::uint32_t)> image_bytes_, stable_bytes_;
+    std::function<void(std::span<const TokenId>, std::span<const ContextMediaMark>)> on_drop_;
     std::function<void()> sync_;
     std::function<std::optional<std::uint64_t>()> pinnable_;
     std::vector<std::unique_ptr<HostPages>> chunks_;

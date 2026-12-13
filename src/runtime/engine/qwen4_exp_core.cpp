@@ -6,7 +6,6 @@
 #include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
-#include "core/host_pages.h"
 #include "core/file_read_error.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
@@ -54,7 +53,6 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -138,6 +136,17 @@ struct FlashNextImageHeader {
         return true;
     }
 };
+
+models::qwen4_exp::SharedKVPrefix shared_prefix(std::span<const TokenId> tokens,
+                                                std::span<const MediaMark> media) {
+    models::qwen4_exp::SharedKVPrefix out;
+    out.tokens.assign(tokens.begin(), tokens.end());
+    out.media.reserve(media.size());
+    for (const auto& mark : media) {
+        out.media.push_back({.begin = mark.begin, .count = mark.count, .key = mark.key});
+    }
+    return out;
+}
 
 std::uint64_t unit_key(const models::qwen3_5::VisionItem& item, std::size_t unit) {
     std::uint64_t key = 1469598103934665603ULL; // FNV-1a
@@ -520,13 +529,16 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::qwen4_exp::ExecutorOptions executor;
-    executor.max_context     = options.max_context;
-    executor.sequences       = options.max_concurrency;
-    executor.draft_tokens    = drafts ? speculative.draft_tokens : 0;
-    executor.lookup_tokens   = lookup_drafts;
-    executor.dflash2         = dflash2;
-    executor.dspine          = dspine;
-    executor.draft_min_p     = speculative.draft_min_p.value_or(0.0F);
+    executor.max_context        = options.max_context;
+    executor.kv_capacity_tokens = options.kv_capacity.mode == KvCapacityMode::Explicit
+                                      ? options.kv_capacity.explicit_tokens
+                                      : 0;
+    executor.sequences          = options.max_concurrency;
+    executor.draft_tokens       = drafts ? speculative.draft_tokens : 0;
+    executor.lookup_tokens      = lookup_drafts;
+    executor.dflash2            = dflash2;
+    executor.dspine             = dspine;
+    executor.draft_min_p        = speculative.draft_min_p.value_or(0.0F);
     // The rotation past the native window, as every family resolves it (rope_scaling.h): YaRN
     // reaches every rotation this model makes (sparse attention, its indexer, the MTP block);
     // linear position interpolation is refused.
@@ -1220,14 +1232,17 @@ struct Qwen4ExpCore::Impl {
                 : 0;
             const std::string profile = profile_name(options);
             auto* executor            = i.executor.get();
+            auto store_options        = context_image_store_options(
+                cache, budget, reserve, profile, device, [executor](std::uint32_t position) {
+                    return executor->image_stable_bytes(position);
+                });
+            store_options.on_drop = [executor](std::span<const TokenId> tokens,
+                                               std::span<const MediaMark> media) {
+                executor->unpublish_prefix(shared_prefix(tokens, media));
+            };
             store.configure(
-                context_image_store_options(cache, budget, reserve, profile, device,
-                                            [executor](std::uint32_t position) {
-                                                return executor->image_stable_bytes(position);
-                                            }),
-                profile,
-                [executor](std::uint32_t position) { return executor->image_bytes(position); },
-                {});
+                store_options, profile,
+                [executor](std::uint32_t position) { return executor->image_bytes(position); }, {});
             lineages.resize(slots.size());
             host_refused = store.pin_reserve();
             cache_file     = cache.hybrid.persistent_file;
@@ -1460,6 +1475,24 @@ struct Qwen4ExpCore::Impl {
                     // The sequence still needs cleanup, but no second terminal.
                     if (request) { finish_now(request, FinishReason::Cancelled); }
                 } catch (...) { fail_engine(std::current_exception()); }
+            } catch (const RequestError&) {
+                const auto current = std::find_if(slots.begin(), slots.end(), [](const Slot& slot) {
+                    return slot.request != nullptr;
+                });
+                if (current == slots.end()) {
+                    fail_engine(std::current_exception());
+                } else {
+                    fail(current->request, std::current_exception());
+                }
+            } catch (const std::invalid_argument&) {
+                const auto current = std::find_if(slots.begin(), slots.end(), [](const Slot& slot) {
+                    return slot.request != nullptr;
+                });
+                if (current == slots.end()) {
+                    fail_engine(std::current_exception());
+                } else {
+                    fail(current->request, std::current_exception());
+                }
             } catch (const FileReadError&) {
                 // A model file read failed (expert or n-gram table bytes): the round cannot finish,
                 // but the readers kept nothing the failed read would have supplied.
@@ -1574,6 +1607,7 @@ struct Qwen4ExpCore::Impl {
     // A request failed on its own: it completes with the error, and its sequence keeps nothing
     // for the context cache, since the sequence may have stopped anywhere.
     void fail(const std::shared_ptr<Request>& request, std::exception_ptr error) {
+        if (!request) { return; }
         if (!request_error(error)) { std::rethrow_exception(error); }
         if (pending_wave && in_pending_wave(request.get())) { cancel_pending_wave(); }
         clear_prompt_progress(*request);
@@ -1749,6 +1783,7 @@ struct Qwen4ExpCore::Impl {
                 return executor.save_image(s, at, pages, page_bytes, first);
             });
         if (!bytes) { return; }
+        if (at == nullptr) { executor.publish_prefix(s, shared_prefix(tokens, media)); }
         std::lock_guard lock(stats_mutex);
         stats.state_d2h_count += 1;
         stats.state_d2h_bytes += *bytes;
@@ -1774,12 +1809,23 @@ struct Qwen4ExpCore::Impl {
     // tier when it is only there; false when the store no longer holds it.
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                         const std::vector<MediaMark>& media) {
-        auto& executor   = *instance.executor;
+        auto& executor      = *instance.executor;
+        const bool attached = executor.attach_prefix(s, shared_prefix(tokens, media),
+                                                     static_cast<std::uint32_t>(tokens.size()));
+        if (attached) {
+            publish_diagnostic(diagnostics, DiagnosticLevel::Info,
+                               "sequence %u attached %zu shared QSA prefix tokens", s,
+                               tokens.size());
+        }
         const auto bytes = store.load(
             tokens, media, lineages[s],
             [&](const models::qwen4_exp::SequenceImage& header, std::span<std::byte* const> pages,
                 std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
-        if (!bytes) { return false; }
+        if (!bytes) {
+            executor.reset(s);
+            return false;
+        }
+        executor.publish_prefix(s, shared_prefix(tokens, media));
         std::lock_guard lock(stats_mutex);
         stats.state_h2d_count += 1;
         stats.state_h2d_bytes += *bytes;
@@ -3018,6 +3064,10 @@ struct Qwen4ExpCore::Impl {
         r.position         = prompt_n;
         r.decoding         = true;
         r.progress         = Clock::now();
+        if (reuse_prefixes && r.reusable) {
+            store_image(r.slot, slots[r.slot].fed, slots[r.slot].media, nullptr,
+                        PrefixReusePath::SharedStablePrefix);
+        }
         // The first token's mask began with the request; when it is not done yet, the prompt's
         // last logits wait for it instead of the worker.
         if (r.branches) {
@@ -3498,7 +3548,12 @@ struct Qwen4ExpCore::Impl {
             Request& r = *request;
             // A structured row without its mask yet starts it now, to fill while the step runs.
             if (r.constrained && !r.mask) { schedule_mask(r); }
-            executor.forward(r.slot, r.feed, 1);
+            try {
+                executor.forward(r.slot, r.feed, 1);
+            } catch (...) {
+                fail(request, std::current_exception());
+                continue;
+            }
             Slot& slot = slots[r.slot];
             slot.fed.insert(slot.fed.end(), r.feed.begin(), r.feed.end());
             r.position += static_cast<std::uint32_t>(r.feed.size());
@@ -3518,8 +3573,20 @@ struct Qwen4ExpCore::Impl {
                 next_mask(request);
             } catch (...) { fail(request, std::current_exception()); }
         }
-        if (!batch.empty()) { plain_step(batch); }
-        if (!speculative.empty()) { speculative_round(speculative); }
+        if (!batch.empty()) {
+            try {
+                plain_step(batch);
+            } catch (...) {
+                for (const auto& request : batch) { fail(request, std::current_exception()); }
+            }
+        }
+        if (!speculative.empty()) {
+            try {
+                speculative_round(speculative);
+            } catch (...) {
+                for (const auto& request : speculative) { fail(request, std::current_exception()); }
+            }
+        }
         {
             std::lock_guard lock(stats_mutex);
             stats.decode_rounds += 1;
@@ -4548,9 +4615,11 @@ MemorySummary Qwen4ExpCore::memory_summary() const {
                            .expert_cache_bytes = rank.expert_cache_bytes});
     }
     MemorySummary out;
-    out.device                    = devices.front().device;
-    out.max_context               = impl_->max_context;
-    out.kv_capacity               = device_kv_capacity(*impl_);
+    out.device      = devices.front().device;
+    out.max_context = impl_->max_context;
+    out.kv_capacity = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(impl_->instance.executor->options().kv_capacity_tokens,
+                                std::numeric_limits<std::uint32_t>::max()));
     out.kv_cache                      = impl_->instance.executor->options().kv_cache;
     out.host_kv_capacity_bytes        = impl_->store.host_budget();
     out.host_cache_refused_bytes      = impl_->host_refused;
