@@ -9,8 +9,9 @@ Qwen3.5 核心已有的共享分页池不在本次改动范围内，其他专用
 - `--kv-capacity N` 是**所有会话共享**的物理 token 容量，必须不小于 `max_context`。
 - 未显式指定容量时，保持兼容：总容量为 `max_context × max_concurrency`。
 - 每个 rank 有独立的物理帧分配器；同一 rank 上所有 QSA 层共享帧编号，每个会话只保存自己的逻辑页表。
-- 容量不足时，执行入口在排队 CUDA 工作之前返回 `server_overloaded`。当前请求失败不会停止 Engine，
-  后续请求可以继续使用已释放的容量。
+- 容量不足时，执行入口在排队 CUDA 工作之前返回 `server_overloaded`。预检以**整批**为单位：一批里
+  所有会话的写入窗口加起来超过容量时，这一批里的每个请求都会收到 `server_overloaded`，即使单看其中
+  任何一个都装得下。当前请求失败不会停止 Engine，后续请求可以继续使用已释放的容量。
 
 ## 完整前缀复用
 
@@ -34,5 +35,12 @@ ContextImageStore 保存完整模型状态，因此相同前缀不仅能减少�
 - `ninfer_qwen4_exp_shared_kv_test`：容量复用、发布后源 reset、精确前缀 attach、COW、私有尾页、
   缺帧回退、容量预检及 media 隔离。
 - 真实 4×T10、4 级 pipeline、双 slot：第二个会话 attach 已发布前缀并命中 cached tokens；后续请求继续成功。
-- 容量耗尽实测：先返回 HTTP 429 `server_overloaded`，随后另一个请求正常返回 `hello`。
+- 容量耗尽实测（2026-12-13，4×T10，`--kv-capacity 2048 --max-context 2048 --max-concurrency 2`，
+  942-token prompt、`max_tokens 600`）：这条请求单独执行返回 200（6.6 s）；隔 0.4 s 并发两条时两条都
+  返回 HTTP 429，`code=server_overloaded`、`type=rate_limit_error`、message 为
+  `Qwen4Exp shared KV capacity is exhausted; request was not started`；紧随其后的短请求返回 200
+  `hello`（147 ms），Engine 未退出。放宽到 `--kv-capacity 3072` 后，同样的并发两条都返回 200
+  （各 12.8 s），说明被拒的是那一批的总窗口而不是请求本身。运行记录：
+  `/tmp/ninfer-shared-429-serve.log`、`/tmp/ninfer-shared-429-solo2048.json`、
+  `/tmp/ninfer-shared-429-stagger2.json`。
 - 共享池单测通过 ASan/UBSan 与 leak 检查。
