@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -69,12 +70,16 @@ public:
     explicit SharedKVPool(std::uint32_t capacity_frames);
 
     [[nodiscard]] std::uint32_t capacity() const noexcept { return capacity_; }
+    [[nodiscard]] std::uint32_t available_frames() const noexcept;
     [[nodiscard]] Stats stats() const noexcept;
 
     [[nodiscard]] std::shared_ptr<SharedKVPageTable> make_table(std::uint32_t logical_pages);
     void reset_table(SharedKVPageTable& table);
 
     // Non-mutating admission check: empty and published pages this call would allocate/COW.
+    [[nodiscard]] std::uint32_t frames_needed_for_write(const SharedKVPageTable& table,
+                                                        std::uint32_t first_token,
+                                                        std::uint32_t token_count) const;
     [[nodiscard]] bool can_prepare_write(const SharedKVPageTable& table,
                                          std::uint32_t first_token,
                                          std::uint32_t token_count) const;
@@ -99,21 +104,32 @@ public:
 
 private:
     struct Frame {
-        std::uint32_t references = 0;
+        std::uint32_t references     = 0;
+        std::uint32_t published_refs = 0;
     };
     struct Published {
         SharedKVFrameList frames;
+        std::list<SharedKVPrefix>::iterator lru_it;
     };
 
+    [[nodiscard]] static bool is_reclaimable(const Frame& slot) noexcept {
+        return slot.references > 0 && slot.references == slot.published_refs;
+    }
+    void update_reclaimable(const Frame& slot, bool was_reclaimable) noexcept;
+    void evict_for(std::uint32_t needed);
     [[nodiscard]] std::int32_t allocate_frame();
     void retain(std::int32_t frame);
     void release(std::int32_t frame);
+    void retain_published(std::int32_t frame);
+    void release_published(std::int32_t frame);
     void upload(SharedKVPageTable& table, cudaStream_t stream = nullptr);
     void check_table(const SharedKVPageTable& table, std::uint32_t last_page) const;
 
-    std::uint32_t capacity_ = 0;
+    std::uint32_t capacity_    = 0;
+    std::uint32_t reclaimable_ = 0;
     std::vector<Frame> frames_;
     SharedKVFrameList free_;
+    std::list<SharedKVPrefix> lru_;
     std::unordered_map<SharedKVPrefix, Published, SharedKVPrefixHash> published_;
 };
 

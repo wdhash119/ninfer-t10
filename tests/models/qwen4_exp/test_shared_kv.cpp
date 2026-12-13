@@ -124,6 +124,73 @@ void capacity_is_a_hard_shared_limit() {
     pool.reset_table(*second);
 }
 
+void published_prefixes_evict_lru_under_pressure() {
+    SharedKVPool pool(2);
+    auto first = pool.make_table(2);
+    pool.prepare_write(*first, 0, 128, {});
+    const auto old_key = prefix(128, 1);
+    pool.publish(*first, old_key);
+    pool.reset_table(*first);
+    require(pool.stats().used == 2 && pool.stats().prefixes == 1 && pool.available_frames() == 2,
+            "idle published frames remain cached yet reclaimable");
+
+    auto second = pool.make_table(2);
+    require(pool.can_prepare_write(*second, 0, 128),
+            "preflight counts reclaimable published frames toward capacity");
+    pool.prepare_write(*second, 0, 128, {});
+    require(pool.stats().prefixes == 0 && pool.stats().used == 2 && pool.available_frames() == 0,
+            "writing a new session evicts the idle published prefix instead of failing 429");
+    pool.reset_table(*second);
+    require(pool.stats().used == 0 && pool.available_frames() == 2,
+            "pool returns to full capacity after active session releases");
+}
+
+void batch_preflight_sums_across_sessions() {
+    SharedKVPool pool(3);
+    auto a = pool.make_table(2);
+    auto b = pool.make_table(2);
+    const auto need_a = pool.frames_needed_for_write(*a, 0, 128);
+    const auto need_b = pool.frames_needed_for_write(*b, 0, 128);
+    require(need_a == 2 && need_b == 2, "each session needs two frames");
+    require(need_a <= pool.available_frames() && need_b <= pool.available_frames(),
+            "each session fits individually");
+    require(need_a + need_b > pool.available_frames(),
+            "batch preflight rejects when combined demand exceeds available frames");
+}
+
+void attach_rolls_back_on_tail_overflow() {
+    SharedKVPool pool(2);
+    auto first = pool.make_table(2);
+    pool.prepare_write(*first, 0, 65, {});
+    const auto key = prefix(65, 42);
+    pool.publish(*first, key);
+    // first still holds frame 0 (shared) + frame 1 (private tail) => 0 free, 0 reclaimable.
+    auto second = pool.make_table(2);
+    bool refused = false;
+    try {
+        (void)pool.attach(*second, key, 65);
+    } catch (const ninfer::RequestError&) { refused = true; }
+    require(refused, "attach refuses when private tail cannot fit");
+    require(second->frames[0] == -1 && second->frames[1] == -1 && !second->shared[0],
+            "failed attach leaves the target table cleanly reset without leaking references");
+    pool.reset_table(*first);
+    pool.unpublish(key);
+    require(pool.stats().used == 0, "no frames leaked after failed attach");
+}
+
+void prepare_write_noop_keeps_existing_frame() {
+    SharedKVPool pool(2);
+    auto table = pool.make_table(2);
+    pool.prepare_write(*table, 0, 1, {});
+    const auto frame = table->frames[0];
+    require(pool.frames_needed_for_write(*table, 1, 63) == 0,
+            "writing within an already private page needs zero new frames");
+    pool.prepare_write(*table, 1, 63, {});
+    require(table->frames[0] == frame && pool.stats().used == 1,
+            "no-op prepare_write preserves the existing frame");
+    pool.reset_table(*table);
+}
+
 } // namespace
 
 int main() {
@@ -134,6 +201,10 @@ int main() {
         tails_and_media_stay_private_and_exact();
         incomplete_prefixes_do_not_publish();
         capacity_is_a_hard_shared_limit();
+        published_prefixes_evict_lru_under_pressure();
+        batch_preflight_sums_across_sessions();
+        attach_rolls_back_on_tail_overflow();
+        prepare_write_noop_keeps_existing_frame();
         std::cout << "shared KV pool checks passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -40,6 +40,10 @@ SharedKVPool::SharedKVPool(std::uint32_t capacity_frames) : capacity_(capacity_f
     for (std::uint32_t index = capacity_; index-- > 0;) { free_.push_back(index); }
 }
 
+std::uint32_t SharedKVPool::available_frames() const noexcept {
+    return static_cast<std::uint32_t>(free_.size()) + reclaimable_;
+}
+
 SharedKVPool::Stats SharedKVPool::stats() const noexcept {
     Stats out{.capacity = capacity_, .used = capacity_ - static_cast<std::uint32_t>(free_.size()),
               .prefixes = published_.size()};
@@ -49,7 +53,44 @@ SharedKVPool::Stats SharedKVPool::stats() const noexcept {
     return out;
 }
 
+void SharedKVPool::update_reclaimable(const Frame& slot, bool was_reclaimable) noexcept {
+    const bool now_reclaimable = is_reclaimable(slot);
+    if (!was_reclaimable && now_reclaimable) {
+        ++reclaimable_;
+    } else if (was_reclaimable && !now_reclaimable) {
+        --reclaimable_;
+    }
+}
+
+void SharedKVPool::evict_for(std::uint32_t needed) {
+    while (free_.size() < needed && reclaimable_ > 0 && !lru_.empty()) {
+        auto victim = lru_.end();
+        for (auto it = lru_.begin(); it != lru_.end(); ++it) {
+            const auto found = published_.find(*it);
+            if (found == published_.end()) { continue; }
+            const bool frees_now = std::any_of(
+                found->second.frames.begin(), found->second.frames.end(), [&](std::int32_t f) {
+                    const auto& slot = frames_.at(f);
+                    return slot.references == 1 && slot.published_refs == 1;
+                });
+            if (frees_now) {
+                victim = it;
+                break;
+            }
+            if (victim == lru_.end() &&
+                std::any_of(found->second.frames.begin(), found->second.frames.end(),
+                            [&](std::int32_t f) { return is_reclaimable(frames_.at(f)); })) {
+                victim = it;
+            }
+        }
+        if (victim == lru_.end()) { break; }
+        const auto key = *victim;
+        unpublish(key);
+    }
+}
+
 std::int32_t SharedKVPool::allocate_frame() {
+    if (free_.empty()) { evict_for(1); }
     if (free_.empty()) {
         throw RequestError(RequestErrorKind::Overloaded,
             "Qwen4Exp shared KV capacity is exhausted; another session must release pages, or "
@@ -58,7 +99,9 @@ std::int32_t SharedKVPool::allocate_frame() {
     const auto frame = free_.back();
     free_.pop_back();
     auto& slot = frames_.at(frame);
-    if (slot.references != 0) { throw std::logic_error("Qwen4Exp free KV frame is still referenced"); }
+    if (slot.references != 0 || slot.published_refs != 0) {
+        throw std::logic_error("Qwen4Exp free KV frame is still referenced");
+    }
     slot.references = 1;
     return frame;
 }
@@ -69,13 +112,40 @@ void SharedKVPool::retain(std::int32_t frame) {
     if (slot.references == std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("Qwen4Exp shared KV reference count overflow");
     }
+    const bool was = is_reclaimable(slot);
     ++slot.references;
+    update_reclaimable(slot, was);
 }
 
 void SharedKVPool::release(std::int32_t frame) {
     auto& slot = frames_.at(frame);
     if (slot.references == 0) { throw std::logic_error("Qwen4Exp shared KV reference underflow"); }
+    const bool was = is_reclaimable(slot);
     if (--slot.references == 0) { free_.push_back(frame); }
+    update_reclaimable(slot, was);
+}
+
+void SharedKVPool::retain_published(std::int32_t frame) {
+    auto& slot = frames_.at(frame);
+    if (slot.references == 0) { throw std::logic_error("Qwen4Exp cannot retain a free KV frame"); }
+    if (slot.references == std::numeric_limits<std::uint32_t>::max()) {
+        throw std::overflow_error("Qwen4Exp shared KV reference count overflow");
+    }
+    const bool was = is_reclaimable(slot);
+    ++slot.references;
+    ++slot.published_refs;
+    update_reclaimable(slot, was);
+}
+
+void SharedKVPool::release_published(std::int32_t frame) {
+    auto& slot = frames_.at(frame);
+    if (slot.references == 0 || slot.published_refs == 0) {
+        throw std::logic_error("Qwen4Exp shared KV published reference underflow");
+    }
+    const bool was = is_reclaimable(slot);
+    --slot.published_refs;
+    if (--slot.references == 0) { free_.push_back(frame); }
+    update_reclaimable(slot, was);
 }
 
 void SharedKVPool::upload(SharedKVPageTable& table, cudaStream_t stream) {
@@ -114,10 +184,10 @@ void SharedKVPool::reset_table(SharedKVPageTable& table) {
     upload(table);
 }
 
-bool SharedKVPool::can_prepare_write(const SharedKVPageTable& table,
-                                     std::uint32_t first_token,
-                                     std::uint32_t token_count) const {
-    if (token_count == 0) { return true; }
+std::uint32_t SharedKVPool::frames_needed_for_write(const SharedKVPageTable& table,
+                                                    std::uint32_t first_token,
+                                                    std::uint32_t token_count) const {
+    if (token_count == 0) { return 0; }
     const auto first = first_token / 64;
     const auto last = (static_cast<std::uint64_t>(first_token) + token_count + 63) / 64;
     check_table(table, last);
@@ -125,31 +195,46 @@ bool SharedKVPool::can_prepare_write(const SharedKVPageTable& table,
     for (std::uint32_t page = first; page < last; ++page) {
         if (table.frames[page] < 0 || table.shared[page]) { ++needed; }
     }
-    return needed <= free_.size();
+    return needed;
+}
+
+bool SharedKVPool::can_prepare_write(const SharedKVPageTable& table,
+                                     std::uint32_t first_token,
+                                     std::uint32_t token_count) const {
+    return frames_needed_for_write(table, first_token, token_count) <= available_frames();
 }
 
 void SharedKVPool::prepare_write(SharedKVPageTable& table, std::uint32_t first_token,
                                  std::uint32_t token_count, const CopyFrame& copy_frame,
                                  cudaStream_t stream) {
-    if (token_count == 0) { return; }
+    const auto needed = frames_needed_for_write(table, first_token, token_count);
+    if (needed == 0) { return; }
+    if (needed > available_frames()) {
+        throw RequestError(RequestErrorKind::Overloaded,
+            "Qwen4Exp shared KV capacity is exhausted; another session must release pages, or "
+            "--kv-capacity must be increased");
+    }
+    evict_for(needed);
     const auto first = first_token / 64;
-    const auto last = (static_cast<std::uint64_t>(first_token) + token_count + 63) / 64;
-    check_table(table, last);
+    const auto last  = (static_cast<std::uint64_t>(first_token) + token_count + 63) / 64;
+    bool dirty       = false;
     for (std::uint32_t page = first; page < last; ++page) {
         auto& mapped = table.frames[page];
         if (mapped < 0) {
-            mapped = allocate_frame();
+            mapped             = allocate_frame();
             table.shared[page] = false;
+            dirty              = true;
             continue;
         }
         if (!table.shared[page]) { continue; }
         const auto replacement = allocate_frame();
         if (copy_frame) { copy_frame(replacement, mapped); }
         release(mapped);
-        mapped = replacement;
+        mapped             = replacement;
         table.shared[page] = false;
+        dirty              = true;
     }
-    upload(table, stream);
+    if (dirty) { upload(table, stream); }
 }
 
 void SharedKVPool::publish(SharedKVPageTable& table, const SharedKVPrefix& prefix) {
@@ -163,18 +248,24 @@ void SharedKVPool::publish(SharedKVPageTable& table, const SharedKVPrefix& prefi
     const auto old = published_.find(prefix);
     if (old != published_.end()) {
         const auto current = SharedKVFrameList(table.frames.begin(), table.frames.begin() + complete);
-        if (old->second.frames == current) { return; }
-        for (const auto frame : old->second.frames) { release(frame); }
+        if (old->second.frames == current) {
+            lru_.splice(lru_.end(), lru_, old->second.lru_it);
+            return;
+        }
+        for (const auto frame : old->second.frames) { release_published(frame); }
+        lru_.erase(old->second.lru_it);
         published_.erase(old);
     }
     Published next;
     next.frames.reserve(complete);
     for (std::uint32_t page = 0; page < complete; ++page) {
         const auto frame = table.frames[page];
-        retain(frame); // the published identity owns one reference of its own
+        retain_published(frame); // the published identity owns one reference of its own
         next.frames.push_back(frame);
         table.shared[page] = true;
     }
+    lru_.push_back(prefix);
+    next.lru_it = std::prev(lru_.end());
     published_.emplace(prefix, std::move(next));
 }
 
@@ -188,12 +279,21 @@ bool SharedKVPool::attach(SharedKVPageTable& table, const SharedKVPrefix& prefix
                               ? 0
                               : std::min<std::uint32_t>(prefix.tokens.size() / 64,
                                                         found->second.frames.size());
+    const auto tail_pages = static_cast<std::uint32_t>(pages - complete);
     for (std::uint32_t page = 0; page < complete; ++page) {
         const auto frame = found->second.frames[page];
         retain(frame);
         table.frames[page] = frame;
         table.shared[page] = true;
     }
+    if (found != published_.end()) { lru_.splice(lru_.end(), lru_, found->second.lru_it); }
+    if (tail_pages > available_frames()) {
+        reset_table(table);
+        throw RequestError(RequestErrorKind::Overloaded,
+            "Qwen4Exp shared KV capacity is exhausted; another session must release pages, or "
+            "--kv-capacity must be increased");
+    }
+    evict_for(tail_pages);
     for (std::uint32_t page = complete; page < pages; ++page) {
         table.frames[page] = allocate_frame();
         table.shared[page] = false;
@@ -205,7 +305,8 @@ bool SharedKVPool::attach(SharedKVPageTable& table, const SharedKVPrefix& prefix
 void SharedKVPool::unpublish(const SharedKVPrefix& prefix) {
     const auto found = published_.find(prefix);
     if (found == published_.end()) { return; }
-    for (const auto frame : found->second.frames) { release(frame); }
+    for (const auto frame : found->second.frames) { release_published(frame); }
+    lru_.erase(found->second.lru_it);
     published_.erase(found);
 }
 

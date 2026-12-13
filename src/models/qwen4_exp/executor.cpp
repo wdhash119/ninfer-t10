@@ -4005,6 +4005,56 @@ struct Executor::Impl {
         return *sequence.kv_tables.at(rank);
     }
 
+    void prepare_rank_kv(std::size_t rank, SequenceState& sequence, std::uint32_t first_token,
+                         std::uint32_t token_count, cudaStream_t stream) {
+        auto& pt = this->page_table(sequence, rank);
+        kv_pools[rank]->prepare_write(
+            pt, first_token, token_count,
+            [&](std::uint32_t destination, std::uint32_t source) {
+                for (auto& layer : shared_layers[rank]) {
+                    for (auto& plane : layer.kv) {
+                        if (plane.p == nullptr) { continue; }
+                        const auto bytes = plane.bytes / pool_pages;
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::byte*>(plane.p) + destination * bytes,
+                            static_cast<const std::byte*>(plane.p) + source * bytes, bytes,
+                            cudaMemcpyDefault, stream));
+                    }
+                }
+            },
+            stream);
+    }
+
+    void copy_streamed_kv_to_staging(const SequenceState& sequence, const LayerState& state,
+                                     RankState& rank, std::uint64_t used, cudaMemcpyKind kind,
+                                     cudaStream_t stream) const {
+        if (used == 0) { return; }
+        const auto& shared = storage(state);
+        const auto& pt     = this->page_table(sequence, rank.rank);
+        for (std::size_t i = 0; i < shared.size(); ++i) {
+            const KvPlane& plane = shared[i];
+            if (plane.p == nullptr) { continue; }
+            const auto frame_bytes = plane.bytes / pool_pages;
+            for (std::uint64_t page = 0; page < used;) {
+                const auto frame = pt.frames[page];
+                if (frame < 0) {
+                    ++page;
+                    continue;
+                }
+                std::uint64_t run = 1;
+                while (page + run < used &&
+                       pt.frames[page + run] == frame + static_cast<std::int32_t>(run)) {
+                    ++run;
+                }
+                CUDA_CHECK(cudaMemcpyAsync(
+                    static_cast<std::byte*>(rank.kv_staging[i].p) + frame_bytes * page,
+                    static_cast<const std::byte*>(plane.p) + frame_bytes * frame,
+                    frame_bytes * run, kind, stream));
+                page += run;
+            }
+        }
+    }
+
     // A sparse-attention layer's QSA planes live once per rank, not once per sequence. The
     // sequence owns only its indexer state and, for a streamed layer, its device residency map.
     void allocate_attention_state(LayerState& state, const LayerPlan& plan, std::size_t rank,
@@ -4102,21 +4152,16 @@ struct Executor::Impl {
 
     // MFlashKV-inspired async H2D staging: overlap copying the next QSA layer's host KV into
     // `rank.kv_staging` on `rank.kv_copy_stream` while preceding GDN layers run on `rank.stream`.
-    void prefetch_qsa_stage(const LayerState& state, RankState& rank, std::uint32_t first) {
+    void prefetch_qsa_stage(const SequenceState& sequence, const LayerState& state, RankState& rank,
+                            std::uint32_t first) {
         if (rank.kv_copy_stream == nullptr || first == 0) { return; }
         if (rank.kv_staged == &state && rank.kv_staged_end >= first) { return; }
         const std::uint64_t used = (std::uint64_t(first) + kPagedKVPageSize - 1) / kPagedKVPageSize;
         if (used == 0) { return; }
         RankBinding bind(device, rank.rank);
         CUDA_CHECK(cudaStreamWaitEvent(rank.kv_copy_stream, rank.kv_stage_free, 0));
-        const auto& shared = storage(state);
-        for (std::size_t i = 0; i < shared.size(); ++i) {
-            const KvPlane& plane = shared[i];
-            if (plane.p == nullptr) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(rank.kv_staging[i].p, plane.p,
-                                       plane.bytes / pool_pages * used, cudaMemcpyHostToDevice,
-                                       rank.kv_copy_stream));
-        }
+        copy_streamed_kv_to_staging(sequence, state, rank, used, cudaMemcpyHostToDevice,
+                                    rank.kv_copy_stream);
         CUDA_CHECK(cudaEventRecord(rank.kv_copy_done, rank.kv_copy_stream));
         rank.kv_staged       = &state;
         rank.kv_staged_end   = first;
@@ -4126,7 +4171,8 @@ struct Executor::Impl {
     // Before a prompt chunk of a streamed layer: the rank's staging copy holds the layer's
     // positions before `first`, copied from its host copy unless the copy is still there from the
     // layer's previous chunk or already arriving on `kv_copy_stream`.
-    void stage(const LayerState& state, RankState& rank, std::uint32_t first) {
+    void stage(const SequenceState& sequence, const LayerState& state, RankState& rank,
+               std::uint32_t first) {
         if (rank.kv_staged == &state && rank.kv_staged_end >= first) {
             if (rank.kv_copy_pending) {
                 CUDA_CHECK(cudaStreamWaitEvent(rank.stream, rank.kv_copy_done, 0));
@@ -4139,14 +4185,7 @@ struct Executor::Impl {
             rank.kv_copy_pending = false;
         }
         const std::uint64_t used = (std::uint64_t(first) + kPagedKVPageSize - 1) / kPagedKVPageSize;
-        const auto& shared       = storage(state);
-        for (std::size_t i = 0; i < shared.size(); ++i) {
-            const KvPlane& plane = shared[i];
-            if (plane.p == nullptr || used == 0) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(rank.kv_staging[i].p, plane.p,
-                                       plane.bytes / pool_pages * used, cudaMemcpyDefault,
-                                       rank.stream));
-        }
+        copy_streamed_kv_to_staging(sequence, state, rank, used, cudaMemcpyDefault, rank.stream);
         rank.kv_staged = &state;
     }
 
@@ -5160,6 +5199,7 @@ struct Executor::Impl {
         auto& sequence    = sequences.at(s);
         if (sequence.kv_tables.empty()) { sequence.kv_tables.resize(device.size()); }
         for (std::size_t rank = 0; rank < device.size(); ++rank) {
+            RankBinding bind(device, rank);
             if (sequence.kv_tables[rank]) {
                 kv_pools[rank]->reset_table(*sequence.kv_tables[rank]);
             } else {
@@ -6489,26 +6529,12 @@ struct Executor::Impl {
         // at most stream_width tokens reads its device pool once kv_stream_resolve has made the
         // call's blocks resident there; a wider call (a prompt chunk) reads the rank's staging
         // copy, into which it appends as well, and then drops the blocks it wrote from the pool.
-        auto& page_table = this->page_table(*part.sequence, rank.rank);
-        kv_pools[rank.rank]->prepare_write(
-            page_table, in.first, n,
-            [&](std::uint32_t destination, std::uint32_t source) {
-                for (auto& layer : shared_layers[rank.rank]) {
-                    for (auto& plane : layer.kv) {
-                        if (plane.p == nullptr) { continue; }
-                        const auto bytes = plane.bytes / pool_pages;
-                        CUDA_CHECK(
-                            cudaMemcpyAsync(static_cast<std::byte*>(plane.p) + destination * bytes,
-                                            static_cast<const std::byte*>(plane.p) + source * bytes,
-                                            bytes, cudaMemcpyDefault, s));
-                    }
-                }
-            },
-            s);
-        const auto& shared     = storage(state);
-        const auto paged_count = static_cast<std::int32_t>(pages);
+        auto& page_table          = this->page_table(*part.sequence, rank.rank);
+        const auto& shared        = storage(state);
+        const auto physical_count = static_cast<std::int32_t>(pool_pages);
+        const auto paged_count    = static_cast<std::int32_t>(pages);
         const PagedKVLayerView cache =
-            kv_view([&](std::size_t i) { return shared[i].p; }, kPagedKVPageSize, paged_count,
+            kv_view([&](std::size_t i) { return shared[i].p; }, kPagedKVPageSize, physical_count,
                     page_table.device.p, paged_count, nk);
         const bool streamed = state.map.table != nullptr;
         const bool pooled_read = streamed && n <= static_cast<std::int32_t>(stream_width);
@@ -6573,7 +6599,7 @@ struct Executor::Impl {
                            static_cast<std::int32_t>(stream_slots), state.map.table,
                            state.map.blocks, nk);
         } else if (streamed) {
-            stage(state, rank, in.first);
+            stage(*part.sequence, state, rank, in.first);
             read = kv_view([&](std::size_t i) { return rank.kv_staging[i].p; }, kPagedKVPageSize,
                            paged_count, rank.block_table.p, paged_count, nk);
             ops::kv_cache_append(ko, v3, positions, read, s);
@@ -7335,7 +7361,7 @@ struct Executor::Impl {
             for (std::size_t j = from; j < segment.end; ++j) {
                 if (!layers[j].qsa) { continue; }
                 if (kv_only_pass && j + 1 == layers.size()) { break; }
-                prefetch_qsa_stage(parts.front().sequence->layers[j], rank,
+                prefetch_qsa_stage(*parts.front().sequence, parts.front().sequence->layers[j], rank,
                                    part_position(parts.front()));
                 break;
             }
@@ -7802,7 +7828,8 @@ struct Executor::Impl {
                 if (seg_kv_only && j + 1 == layers.size()) { break; }
                 for (std::size_t r = 0; r < model.attention_ranks(); ++r) {
                     on(r, [&](RankState& rank) {
-                        prefetch_qsa_stage(state_of(*parts.front().sequence, base + r, j), rank,
+                        prefetch_qsa_stage(*parts.front().sequence,
+                                           state_of(*parts.front().sequence, base + r, j), rank,
                                            part_position(parts.front()));
                     });
                 }
@@ -8421,14 +8448,18 @@ struct Executor::Impl {
                 options.max_context) {
                 throw std::invalid_argument("qwen4_exp forward: the sequence exceeds max_context");
             }
-            for (std::size_t rank = 0; rank < kv_pools.size(); ++rank) {
-                if (!kv_pools[rank]->can_prepare_write(*part.sequence->kv_tables[rank],
-                                                       part.sequence->position + part.offset,
-                                                       part.count)) {
-                    throw RequestError(
-                        RequestErrorKind::Overloaded,
-                        "Qwen4Exp shared KV capacity is exhausted; request was not started");
-                }
+        }
+        for (std::size_t rank = 0; rank < kv_pools.size(); ++rank) {
+            std::uint64_t total_needed = 0;
+            for (const Part& part : parts) {
+                total_needed += kv_pools[rank]->frames_needed_for_write(
+                    *part.sequence->kv_tables[rank], part.sequence->position + part.offset,
+                    static_cast<std::uint32_t>(part.count));
+            }
+            if (total_needed > kv_pools[rank]->available_frames()) {
+                throw RequestError(
+                    RequestErrorKind::Overloaded,
+                    "Qwen4Exp shared KV capacity is exhausted; request was not started");
             }
         }
         std::vector<std::int32_t> slots_vec(tokens.size(), 0);
@@ -8460,14 +8491,19 @@ struct Executor::Impl {
         if (!async_stage1) { flush_pipe_to_slot0(); }
         const std::size_t slot = pipelined ? pipe_slot : 0;
         if (async_stage1) { wait_stage1_slot_free(slot); }
-        stage_pass_slots[0]  = slots_vec;
-        stage_prompt_pass[0] = prompt_pass;
-        stage_kv_only[0]     = kv_only_pass;
-        if (!async_stage1) {
-            const auto second_stage         = stage_of_rank(1);
-            stage_pass_slots[second_stage]  = slots_vec;
-            stage_prompt_pass[second_stage] = prompt_pass;
-            stage_kv_only[second_stage]     = kv_only_pass;
+        const std::size_t num_stages = std::max<std::size_t>(1, model.stages().stages());
+        for (std::size_t st = 0; st < num_stages; ++st) {
+            if (async_stage1 && st == 1) { continue; }
+            stage_pass_slots[st]  = slots_vec;
+            stage_prompt_pass[st] = prompt_pass;
+            stage_kv_only[st]     = kv_only_pass;
+        }
+        for (std::size_t rank = 0; rank < kv_pools.size(); ++rank) {
+            RankBinding bind(device, rank);
+            for (const Part& part : parts) {
+                prepare_rank_kv(rank, *part.sequence, part.sequence->position + part.offset,
+                                static_cast<std::uint32_t>(part.count), ranks[rank].stream);
+            }
         }
         for (RankState& rank : ranks) {
             if (async_stage1 && is_pipelined_rank(rank.rank)) { continue; }
@@ -10525,6 +10561,8 @@ struct Executor::Impl {
                         DeviceBuffer& scratch = r == 0
                                                     ? sequence.mtp_scratch_tail
                                                     : sequence.mtp_scratch_tail_replicas[r - 1];
+                        prepare_rank_kv(rank.rank, sequence, part.first,
+                                        static_cast<std::uint32_t>(part.count), rank.stream);
                         qsa_part(*plan.qsa, state, rank, cells[k], n,
                                  {.positions = rank_positions + part.column,
                                   .rope = rank_rope + part.column,
@@ -10707,6 +10745,8 @@ struct Executor::Impl {
             for (std::size_t k = 0; k < parts.size(); ++k) {
                 const MtpPart& part     = parts[k];
                 SequenceState& sequence = *part.sequence;
+                prepare_rank_kv(rank.rank, sequence, part.first,
+                                static_cast<std::uint32_t>(part.count), rank.stream);
                 qsa_part(*plan.qsa, sequence.mtp, rank, cells[k], n,
                          {.positions = positions + part.column,
                           .rope      = rope + part.column,
@@ -11427,11 +11467,14 @@ struct Executor::Impl {
         mtp_enter(f.ids, n, true);
         const Part cells{.sequence = &sequence, .column = 0, .count = n};
         qsa_project(a, rank, std::span(&cells, 1), n, follow_index.p, f.rope, nullptr, true, false);
+        prepare_rank_kv(rank.rank, sequence, sequence.position,
+                        static_cast<std::uint32_t>(n + options.draft_tokens), s);
         qsa_part(a, sequence.mtp, rank, cells, n,
                  {.positions = f.positions,
                   .rope      = f.rope,
                   .index     = follow_index.p,
                   .tail      = sequence.mtp.tail.p,
+                  .first     = sequence.position,
                   .keep_tail = true},
                  true);
         const Tensor column(f.column, DType::I32, {1}), kept(f.cells, DType::I32, {1});
@@ -11459,12 +11502,13 @@ struct Executor::Impl {
         }};
         ops::take_columns(row, column, s);
         const Part one{.sequence = &sequence, .column = 0, .count = 1};
-        const auto paged_count = static_cast<std::int32_t>(pages);
-        const auto& mtp_storage = storage(sequence.mtp);
+        const auto physical_count = static_cast<std::int32_t>(pool_pages);
+        const auto paged_count    = static_cast<std::int32_t>(pages);
+        const auto& mtp_storage   = storage(sequence.mtp);
         qsa_attend(a, sequence.mtp, rank, one, 1, Tensor(p.q, DType::BF16, {a.index.rows, 1}),
                    Tensor(f.step_positions, DType::I32, {1}),
                    kv_view([&](std::size_t i) { return mtp_storage[i].p; }, kPagedKVPageSize,
-                           paged_count, page_table(sequence, rank.rank).device.p, paged_count,
+                           physical_count, page_table(sequence, rank.rank).device.p, paged_count,
                            a.kv_heads));
         qsa_output(a, rank, std::span(&one, 1), 1, nullptr);
         mtp_leave(1, true);
@@ -12268,7 +12312,7 @@ struct Executor::Impl {
                 std::min<std::uint64_t>(region.bytes, begin > at ? begin - at : 0));
             at += held;
             if (!save && region.shared) {
-                at += region.bytes;
+                at += region.bytes - held;
                 continue;
             }
             if (held == region.bytes) { continue; }
@@ -12321,6 +12365,7 @@ struct Executor::Impl {
             throw std::invalid_argument("qwen4_exp image: the image does not fit the sequence");
         }
         for (std::size_t rank = 0; rank < device.size(); ++rank) {
+            RankBinding bind(device, rank);
             auto& page_table = this->page_table(sequence, rank);
             if (!sequence.kv_image_attached) {
                 kv_pools[rank]->reset_table(page_table);
@@ -12574,9 +12619,15 @@ bool Executor::attach_prefix(std::uint32_t sequence, const SharedKVPrefix& prefi
     }
     impl_->flush_pipe_to_slot0();
     bool attached = false;
-    for (std::size_t rank = 0; rank < impl_->kv_pools.size(); ++rank) {
-        attached |= impl_->kv_pools[rank]->attach(*impl_->sequences.at(sequence).kv_tables[rank],
-                                                  prefix, position);
+    try {
+        for (std::size_t rank = 0; rank < impl_->kv_pools.size(); ++rank) {
+            RankBinding bind(impl_->device, rank);
+            attached |= impl_->kv_pools[rank]->attach(
+                *impl_->sequences.at(sequence).kv_tables[rank], prefix, position);
+        }
+    } catch (...) {
+        impl_->reset(sequence);
+        throw;
     }
     impl_->sequences.at(sequence).kv_image_attached = true;
     return attached;

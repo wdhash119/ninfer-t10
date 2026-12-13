@@ -1615,6 +1615,7 @@ struct Qwen4ExpCore::Impl {
         if (slot.request == request) {
             slot.request = nullptr;
             forget(slot);
+            instance.executor->reset(request->slot);
         }
         complete(request, std::move(error));
     }
@@ -1809,9 +1810,12 @@ struct Qwen4ExpCore::Impl {
     // tier when it is only there; false when the store no longer holds it.
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                         const std::vector<MediaMark>& media) {
-        auto& executor      = *instance.executor;
-        const bool attached = executor.attach_prefix(s, shared_prefix(tokens, media),
-                                                     static_cast<std::uint32_t>(tokens.size()));
+        auto& executor = *instance.executor;
+        bool attached  = false;
+        try {
+            attached = executor.attach_prefix(s, shared_prefix(tokens, media),
+                                              static_cast<std::uint32_t>(tokens.size()));
+        } catch (const RequestError&) { return false; }
         if (attached) {
             publish_diagnostic(diagnostics, DiagnosticLevel::Info,
                                "sequence %u attached %zu shared QSA prefix tokens", s,
