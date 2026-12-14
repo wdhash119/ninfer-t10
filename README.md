@@ -36,7 +36,7 @@ T10.
 | Interconnect | PCIe Gen3, P2P available, no NVLink; bandwidth inside one bridge differs from bandwidth across bridges |
 | Host | Debian 13, Xeon E5-2698 v3, 48 GB RAM |
 | Build | CUDA 13.4 / NVCC 13.4.92, CMake, Ninja, GCC 14, `libzstd` (optional `liblz4`, `libxxhash`, `libcufile`) |
-| Main models | Qwen4-35B-A3B (`jumping-omni-qwen4-35b-a3b-uncensored` v4 bundle); Qwen3.8-27B Coder390 q4lynn (and QUASAR NVFP4 comparison) |
+| Main models | Qwen4-35B-A3B (`Qwen4-35B-A3B-OpenUncensored` native split `.gguf-bundle` + `-dflash2.gguf-bundle`, plus `.ninfer` v4 bundle support); Qwen3.8-27B Coder390 q4lynn (and QUASAR NVFP4 comparison) |
 | Main runtime | `build/apps/ninfer-serve`, with no NCCL dependency |
 
 SM75 has none of the SM80 machinery: no `cp.async`, no `m16n8k16` or `m16n8k32`, no TF32 MMA, no
@@ -95,16 +95,16 @@ serving:
 | 2TP+2PP (`21,19`), `--spec none` (ZH) | `87.7 tok/s` decode, `25.78 GiB` GPU weights, `22.86 ms` PLE stalls | **`89.9 tok/s`** decode (`RamHot`), **`23.43 GiB`** GPU weights, **`0.31 ms`** PLE stalls | -2.35 GiB VRAM, 74× less PLE stall |
 | Multimodal Vision (`hero_banner.jpg`) | — | Vision encode `1.2 s` (`1,073` tok), text prefill **`2.07k tok/s`**, decode **`134.8 tok/s`** (`52.2%` MTP3 acc) | 111 SM75 FP16 views + Zstd overlay verified |
 
-#### Three production serving tiers for Qwen4-35B-A3B (4× Tesla T10, `ninfer-serve`)
+#### Four production serving tiers for Qwen4-35B-A3B (4× Tesla T10, `ninfer-serve`)
 
-All three tiers launch the single `.ninfer-bundle` with `--ngram-residency ram-hot --ngram-ram-mib 2048`
-and `--vision --vision-residency overlay` (measured live via `/v1/chat/completions`, wall HTTP tok/s):
+All four tiers run `Qwen4-35B-A3B-OpenUncensored.gguf-bundle` (native split GGUF: `UD-Q4_K_XL` text + `Q8_0` PLE/MTP + `FP16` vision + `.nids` sidecar; `single` uses the companion `-dflash2.gguf-bundle`) via `/public/llm/ninfer-qwen4-35b-a3b.sh` with `--vision --vision-residency overlay --vision-embedding-cache`, `--prefill-cublas --prefill-chunk 2048 --concurrent-prefill`, `--expert-residency device`, `--ngram-ram-mib 2048`, and `NINFER_GGUF_MARLIN=0` (live `/v1/chat/completions`, `2,101` prompt / `256` output tokens, greedy; see [the 2026-12-14 report](docs/performance/tesla-t10-upstream-merge-2026-12-14.md)):
 
-| Tier (`PROFILE`) | Goal | Lanes | Context / lane (total KV) | Topology & precision | Spec | Startup | Measured C1 / C*n* wall | Min free VRAM |
-|---|---|---:|---|---|---|---|---|---|
-| `fast` | 2-lane speed & precision | 2 | **256K** (`262,144` / 512K GPU) | `4TP`, `int8` KV, `fp32` partials | `MTP3` adaptive | `24.2 s` | **`114.5`** / **`190.9 tok/s`** (`102.4`/lane) | `2,332 MiB` |
-| `balanced` *(default)* | 4-lane speed, precision & context | 4 | **512K** (`524,288` / 2M GPU) | `2TP+2PP (21,19)`, `rk8v4` KV, `bf16` partials | `none` | `24.7 s` | `80.6` / **`232.2 tok/s`** (`59.3`/lane) | `2,070 MiB` |
-| `long` | 4-lane max context | 4 | **1M** (`1,048,576` / 4M, `--kv-resident 32768`) | `2TP+2PP (21,19)`, `rk4v4` KV, `int8` partials | `none` | `33.6 s` | `79.7` / **`192.8 tok/s`** (`49.2`/lane) | `4,348 MiB` |
+| Tier (`PROFILE`) | Goal | Lanes | Context / lane (GPU KV pool) | Topology & precision | Spec | Startup | C1 Prefill / Decode | C*n* Decode (sum / wall) | Min free VRAM |
+|---|---|---:|---|---|---|---|---|---|---:|
+| `single` (`turbo`) | 1-lane max decode speed | 1 | **1M** (`1,048,576` GPU) | `2TP+2PP (19,21)`, `rk8v4`, `bf16/int8` | `dflash2` (7) | `26.1 s` | `1,852.9` / **`93.5 tok/s`** *(acc 0.22)* | — | `2,828 MiB` |
+| `fast` | 2-lane speed & huge KV | 2 | **1M** (`2,097,152` GPU) | `2TP+2PP (21,19)`, `rk8v4`, `bf16/bf16` | `none` | `24.0 s` | `1,907.7` / `90.5 tok/s` | **C2**: **`169.2`** / `161.2 tok/s` (`84.6`/lane) | `1,928 MiB` |
+| `balanced` *(default)* | 4-lane speed, precision & context | 4 | **512K** (`2,097,152` GPU) | `2TP+2PP (21,19)`, `rk8v4`, `bf16/bf16` | `none` | `23.0 s` | **`2,088.5`** / `90.5 tok/s` | **C4**: **`263.1`** / `242.1 tok/s` (`65.8`/lane) | `1,810 MiB` |
+| `long` | 4-lane max GPU-resident context | 4 | **768K** (`3,145,728` GPU) | `2TP+2PP (21,19)`, `rk4v4`, `bf16/int8` | `none` | `23.0 s` | `2,082.2` / `90.4 tok/s` | **C4**: **`262.1`** / `240.6 tok/s` (`65.5`/lane) | `1,050 MiB` |
 
 ### Qwen3.8-27B production route
 
@@ -206,22 +206,25 @@ PYTHONPATH=. python3 -m tools.artifact.inspect --verify \
   /path/to/output-dir/jumping-omni-qwen4-35b-a3b-uncensored.ninfer-bundle
 ```
 
-### Start Qwen4-35B-A3B v4 bundle (default `balanced` 4-lane 512K tier)
+### Start Qwen4-35B-A3B (default `balanced` 4-lane 512K tier)
 
 ```bash
-BUNDLE=/path/to/jumping-omni-qwen4-35b-a3b-uncensored.ninfer-bundle
+BUNDLE=/path/to/Qwen4-35B-A3B-OpenUncensored.gguf-bundle
 
-build/apps/ninfer-serve "$BUNDLE" \
+NINFER_GGUF_MARLIN=0 build/apps/ninfer-serve "$BUNDLE" \
   --model-id Qwen4-35B-A3B --host 0.0.0.0 --port 8123 \
   --devices 0,1,2,3 --tensor-parallel --tensor-split 1,1,1,1 \
-  --expert-residency device --ngram-residency ram-hot --ngram-ram-mib 2048 \
-  --vision --vision-residency overlay \
+  --expert-residency device --ngram-ram-mib 2048 \
+  --vision --vision-residency overlay --vision-embedding-cache \
   --tensor-parallel-prompt-partials bf16 --tensor-parallel-decode-partials bf16 \
   --prefill-cublas --prefill-chunk 2048 \
   --max-context 524288 --kv-capacity auto --kv-headroom-mib 1024 --kv-dtype rk8v4 \
-  --max-concurrency 4 --device-state-slots 1 \
+  --max-concurrency 4 --device-state-slots 2 \
   --concurrent-prefill --decode-rounds-per-prefill 8 \
   --stage-layers 21,19 --spec none
+
+# Or use the 4-tier launcher directly:
+PROFILE=single|fast|balanced|long /public/llm/ninfer-qwen4-35b-a3b.sh
 ```
 
 ### Start the Qwen3.8-27B C1 optimized configuration
@@ -270,7 +273,19 @@ build/apps/ninfer-serve /path/to/qwen3_8_27b_nvfp4-quasar-proposal.ninfer \
 ## What changed upstream
 
 Upstream moves fast; this fork takes it in whole merges and measures what lands on a Turing card.
-The most recent batch is **69 commits through `0d4225d0d` (upstream `2026-12-08.2` → `2026-12-10.1`),
+The most recent batch is **165 commits / 64 PRs through `63d1f4663` (upstream `2026-12-14.3` +
+PR #831), merged as `723ec0eea`**: Qwen4 gains `KvPages` shared live KV and retained prefix
+branches (PR #828), concurrent prefill turns on by default (PR #814), QSA indexer scores are
+bounded for device-resident experts at any KV residency (PR #813), `--vision-embedding-cache`
+caches encoded vision embeddings in host RAM (PR #805), and upstream adds optional DMTP draft
+models, the `banned_scripts` filter, Ada FP8 opt-in flags, and strict Qwen tool-call delimiters.
+The route catalog digest stayed at `be91e7e60c67d763` (`144 routed keys`), so the calibrated T10
+profile survived without re-measuring. Preceding T10-side work (`2bec46191..53ef65575`) reduced
+register pressure in `hyper_connection` Q8 up-mix, added `Q8_0` GGUF codebooks in the candidate
+selector and direct FP32 output in `moe_experts_gguf_part`, and brought native GGUF DFlash2
+(`4TP`/`2TP+2PP`) alongside 2PP pipelined decode CUDA graphs; see
+[the 2026-12-14 merge & 4-tier serving report](docs/performance/tesla-t10-upstream-merge-2026-12-14.md).
+Before it, **69 commits through `0d4225d0d` (upstream `2026-12-08.2` → `2026-12-10.1`),
 merged as `4a3a6b0d6`**: Pascal `sm_60`/`sm_61` becomes a build tier of its own, with SIMT linear,
 GGUF FlashAttention, the 48 KiB shared-memory guards, GTX 1080 Ti and Tesla P40 profiles and CUDA
 12.9 packaging; an `sm_89` optimization branch arrives behind strict opt-in guards; MTP and DFlash2
@@ -350,6 +365,9 @@ thresholds and SM80's async pipeline all stop being true on T10.
 
 Recent T10 reports live in `docs/performance/`:
 
+- `tesla-t10-upstream-merge-2026-12-14.md`: 2026-12-14 upstream merge (`723ec0eea`, 165 commits /
+  64 PRs, catalog digest unchanged at `be91e7e60c67d763`), T10 SM75 & native GGUF DFlash2 updates,
+  and live 4-tier (`single`/`fast`/`balanced`/`long`) VRAM and throughput verification on 4× T10
 - `tesla-t10-qwen4-opt-2026-12-08.md`: 4× T10 Qwen4-35B-A3B 2TP+2PP (`21,19`) 2-wave decode & 1M streamed KV optimization
 - `tesla-t10-qwen4-speculative-decoding-2026-12-07.md`: Qwen4-35B-A3B speculative decoding ladder on T10
 - `tesla-t10-qwen4-vision-overlay-2026-12-07.md`: Qwen4-35B-A3B Vision overlay streaming on 4× T10
