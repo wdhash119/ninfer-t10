@@ -1,3 +1,4 @@
+#include "models/expert_routing.h"
 #include "models/qwen4_exp/model.h"
 
 #include "artifact/binder.h"
@@ -1053,6 +1054,23 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
         out.final_mixer = bind_hc(b, c, "mtp/final_mixer/", false);
         return out;
     }
+    // Host and disk placements serve every expert layer as GGUF banks or, when the text experts
+    // are native, every one as native host banks. Native MTP experts beside GGUF text experts
+    // (Unsloth's UD-Q8_K_XL: BF16 beside Q8_0, 1.5 GiB) stay on the device, where the block runs
+    // them (Executor's mtp_expert_layer).
+    const auto& reader  = b.binder.reader();
+    const auto in_blocks = [&](const std::string& name) {
+        const auto found = reader.directory().bindings.find(name);
+        if (found == reader.directory().bindings.end()) { return false; }
+        const auto& parts = found->second.parts;
+        return std::all_of(parts.begin(), parts.end(), [&](const auto& part) {
+            return is_gguf(reader.geometry(part.object).format);
+        });
+    };
+    if (residency != ExpertResidency::Device && in_blocks("text/layers/0/moe/experts/0/gate") &&
+        !in_blocks(p + "moe/experts/0/gate")) {
+        residency = ExpertResidency::Device;
+    }
     if (split.empty() && physical == 0) {
         out.layer.moe = bind_moe(b, experts, p, residency, split);
     } else {
@@ -1492,6 +1510,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             "the artifact's text component is not Qwen4ExpForCausalLM or Qwen4ForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory(), options.loop_depth);
+    override_experts_per_token(config.num_experts_per_tok, config.num_experts,
+                               options.experts_per_token);
     const std::string family = family_name(config);
     if (options.ranks == 0 || options.ranks != device.size()) {
         throw std::invalid_argument(family + " stages must match the device ranks");
@@ -1567,6 +1587,15 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         dflash2_config = parse_dflash2_config(reader.directory().component("dflash2").config,
                                               config);
+    }
+    if (!options.dmtp.empty() &&
+        (!options.mtp || options.dflash2 || !options.dspine.empty() || options.proposal ||
+         options.ranks != 1 || options.host_embedding || options.vision ||
+         config.hidden_size != 2048 || config.num_hidden_layers != 40 ||
+         config.vocab_size != 248320 || config.hc_count != 4 || config.num_experts != 256 ||
+         config.moe_intermediate_size != 512 || config.loop)) {
+        throw std::invalid_argument("DMTP requires Qwen4-35B-A3B with MTP, device embeddings, "
+                                    "the full head and one GPU, without Vision or a loop adapter");
     }
     if (!options.dspine.empty()) {
         if (options.ranks > 1 && !tensor_parallel) {
@@ -1905,6 +1934,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->pipeline_mtp_weights_ = std::move(pipeline_mtp_weights);
     model->dflash2_config_  = std::move(dflash2_config);
     model->dflash2_weights_ = std::move(dflash2_weights);
+    if (!options.dmtp.empty()) {
+        model->dmtp_ = std::make_unique<DmtpModel>(options.dmtp, device, observer);
+    }
     if (!options.dspine.empty()) {
         model->dspine_ = dspine::load_model(options.dspine, device, observer);
     }

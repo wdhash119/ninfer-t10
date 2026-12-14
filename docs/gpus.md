@@ -36,6 +36,12 @@ and verification status.
   their shared memory ([Pascal](build-linux.md#pascal-sm_60-sm_61),
   [Turing](build-linux.md#turing-sm_75),
   [Tesla V100](build-linux.md#tesla-v100-sm_70)).
+- **Ada's FP8 A8 route.** An `89` build (but not an `86` build running on the same card, whose image
+  has no e4m3 tensor-core instructions) can compile and route the plain-E4M3 tensor-core A8 prefill route
+  for `FP8_E4M3FN_ROW_BF16` weights, behind the `NINFER_SM89_FP8` option (off by default;
+  `-DNINFER_SM89_FP8=ON` compiles the units) and the runtime flag `--ada-fp8`, which an sm_89 rank
+  needs to keep a stored A8 permission. Token widths below each shape's measured
+  boundary still run the dequantizing A16 route, and the TMA A8 route stays `120a`-only.
 
 ## What fits by memory
 
@@ -89,7 +95,7 @@ means the card calibrates once at its first start.
 
 | | GPU | Memory | Line | Profile | Models run |
 |:-:|---|---:|---|---|---|
-| ✅ | RTX 5090 | 32 GB | GeForce | ✓ | Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, Flash-Next, 35B-A3B NVFP4, Flint, DeepSeek-V4.1-Flash (experts in host memory, on disk), Edge0 (three-layer slices; the 145B NVFP4 under Windows in a [field report](performance/field-reports.md#rtx-4090-d-and-rtx-5090-edge0-under-windows)), Inkling 2 Mini |
+| ✅ | RTX 5090 | 32 GB | GeForce | ✓ | Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, Flash-Next, 35B-A3B NVFP4, Flint, DeepSeek-V4.1-Flash (experts in host memory, on disk), Edge0 (three-layer slices; the 145B NVFP4 under Windows in a [field report](performance/field-reports.md#rtx-4090-d-and-rtx-5090-edge0-under-windows)), [Inkling 2 Mini](performance/field-reports.md#inkling-2-on-rtx-3090-and-rtx-5090) |
 | ⬜ | RTX 5090 D | 32 GB | GeForce | | |
 | ⬜ | RTX 5090 D V2 | 24 GB | GeForce | ✓ | |
 | ✅ | RTX 5080 | 16 GB | GeForce | ✓ | IQ3_S under WSL2 ([field report](performance/field-reports.md#rtx-5080-wsl2)), Inkling 2 Mini (experts in host memory, also under WSL2 in that report) |
@@ -100,7 +106,7 @@ means the card calibrates once at its first start.
 | ⬜ | RTX 5050 | 8 GB | GeForce | | |
 | ✅ | RTX PRO 6000 Blackwell Workstation Edition | 96 GB | Workstation | ✓ | Bonsai 2 and 2.5, Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash (experts in host memory, on disk; DSpark drafts), Inkling 2 Mini |
 | ⬜ | RTX PRO 6000 Blackwell Max-Q | 96 GB | Workstation | ✓ | |
-| ⬜ | RTX PRO 5000 Blackwell | 72 / 48 GB | Workstation | 48 GB | |
+| ✅ | RTX PRO 5000 Blackwell | 72 / 48 GB | Workstation | 48 GB | Qwen4-35B-A3B Q8_0 on the 48 GB card |
 | ✅ | RTX PRO 4500 Blackwell | 32 GB | Workstation | ✓ | Inkling 2 Mini |
 | ✅ | RTX PRO 4000 Blackwell | 24 GB | Workstation | ✓ | Qwen3.8-27B NVFP4 and a 27B with FP8 layers, on one card and with tensor parallelism over two |
 | ⬜ | RTX PRO 4000 Blackwell SFF | 24 GB | Workstation | | |
@@ -112,7 +118,7 @@ means the card calibrates once at its first start.
 
 | | GPU | Memory | Line | Profile | Models run |
 |:-:|---|---:|---|---|---|
-| ✅ | RTX 4090 | 24 GB | GeForce | ✓ | Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, Flash-Next, Flint (experts in host memory), DeepSeek-V4.1-Flash (experts in host memory, on disk) and its loop adapter, Inkling 2 Mini; Swift 1.5 IQ3_S ([field reports](performance/field-reports.md#rtx-4090-qwen-code-with-dflash2)); Qwen3.8-27B UD-Q3_K_XL ([field report](performance/field-reports.md#rtx-4090-llmprobe-hard-suite)); Inkling 2 Mini under WSL2 ([field report](performance/field-reports.md#rtx-4090-wsl2)) |
+| ✅ | RTX 4090 | 24 GB | GeForce | ✓ | Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, Flash-Next, Flint (experts in host memory), DeepSeek-V4.1-Flash (experts in host memory, on disk) and its loop adapter, Inkling 2 Mini; Swift 1.5 IQ3_S ([field reports](performance/field-reports.md#rtx-4090-qwen-code-with-dflash2)); Qwen3.8-27B UD-Q3_K_XL ([field report](performance/field-reports.md#rtx-4090-llmprobe-hard-suite)); Inkling 2 Mini under WSL2 ([field report](performance/field-reports.md#rtx-4090-wsl2)), [Qwen4 Heretic V2 on a modified card](performance/field-reports.md#rtx-4090-qwen4-heretic-v2) |
 | ✅ | RTX 4090 D | 24 GB | GeForce | | Edge0-145B NVFP4 under Windows on a 48 GB board (experts in host memory; [field report](performance/field-reports.md#rtx-4090-d-and-rtx-5090-edge0-under-windows)) |
 | ✅ | RTX 4080 Super | 16 GB | GeForce | ✓ | Inkling 2 Mini (experts in host memory); UD-Q3_K_XL with DSpark and DFlash2 ([field report](performance/field-reports.md#rtx-4080-super-inkling-2-speculation)) |
 | ✅ | RTX 4080 | 16 GB | GeForce | ✓ | IQ3_S ([field report](performance/field-reports.md#rtx-4080-and-rtx-4090-windows-11)) |
@@ -135,18 +141,21 @@ means the card calibrates once at its first start.
 | ⬜ | L20 | 48 GB | Data center | | |
 | ⬜ | L4 | 24 GB | Data center | ✓ | |
 
+The [FP8 A8 measurements](performance/rtx-4090-fp8-a8-2026-11.md) use a modified
+48 GB RTX 4090. They do not establish throughput on a standard 24 GB card.
+
 ### Ampere (8.6, build `86`)
 
 | | GPU | Memory | Line | Profile | Models run |
 |:-:|---|---:|---|---|---|
 | ✅ | RTX 3090 Ti | 24 GB | GeForce | ✓ | Flash-Next over two cards |
-| ✅ | RTX 3090 | 24 GB | GeForce | ✓ | Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, 35B-A3B, Flash-Next, Gemma 4, Flint, DeepSeek-V4.1-Flash (experts in host memory, on disk; the reference card), Inkling 2 Mini (experts on the GPU, in host memory, on disk) |
+| ✅ | RTX 3090 | 24 GB | GeForce | ✓ | Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, 35B-A3B, Flash-Next, Gemma 4, Flint, DeepSeek-V4.1-Flash (experts in host memory, on disk; the reference card), [Inkling 2 Mini](performance/field-reports.md#inkling-2-on-rtx-3090-and-rtx-5090) (experts on the GPU, in host memory, on disk) |
 | ⬜ | RTX 3080 Ti | 12 GB | GeForce | ✓ | |
 | ⬜ | RTX 3080 | 12 / 10 GB | GeForce | 10 GB (68 SMs) | |
 | ✅ | RTX 3070 Ti | 8 GB | GeForce | ✓ | Inkling 2 Mini under Windows 11 (experts in host memory; [field report](performance/field-reports.md#rtx-3070-ti-windows-11)) |
 | ⬜ | RTX 3070 | 8 GB | GeForce | ✓ | |
 | ✅ | RTX 3060 Ti | 8 GB | GeForce | ✓ | Bonsai 2, Flash-Next (experts in host memory, on disk) |
-| ✅ | RTX 3060 | 12 GB | GeForce | ✓ | Bonsai 2, IQ3_S, Flash-Next (experts in host memory, on disk), Inkling 2 Mini (experts in host memory; under WSL2 in a [field report](performance/field-reports.md#rtx-3060-wsl2)), Qwen4-35B-A3B (experts in host memory under Windows in a [field report](performance/field-reports.md#rtx-3060-qwen4-35b-a3b-under-windows)) |
+| ✅ | RTX 3060 | 12 GB | GeForce | ✓ | Bonsai 2, IQ3_S, Flash-Next (experts in host memory, on disk), Inkling 2 Mini (experts in host memory; under WSL2 in a [field report](performance/field-reports.md#rtx-3060-wsl2)), Qwen4-35B-A3B (experts in host memory under Windows [alone](performance/field-reports.md#rtx-3060-qwen4-35b-a3b-under-windows) and [with an RTX A2000](performance/field-reports.md#rtx-3060-and-rtx-a2000-with-prefix-reuse)) |
 | ⬜ | RTX 3060 | 8 GB | GeForce | the 12 GB card's (28 SMs) | |
 | ⬜ | RTX 3050 | 8 GB | GeForce | ✓ | |
 | ✅ | RTX A6000 | 48 GB | Workstation | ✓ | Flash-Next (experts on the GPU, in host memory, on disk), Inkling 2 Mini, [Qwen4-35B-A3B](qwen4-35b-a3b.md#checks-on-the-release) |

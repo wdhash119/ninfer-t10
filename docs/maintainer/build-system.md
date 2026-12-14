@@ -129,14 +129,37 @@ tier); those kernels' `mma.m8n8k4` bodies exist in the Volta image only. Its pro
 panel layout on the ranks whose device runs Volta's code (`apply_device_layouts`). Its route
 catalog holds the GDN prefill switches alone.
 
+### Ada FP8 (`89`)
+
+Early Ada (`sm_89`) is the only Ampere-tier architecture with FP8 tensor cores. A build carrying
+`89` can carry the FP8 A8 units (`NINFER_SM89_FP8`, off by default; a standard build is the
+A16-only dequantizing behavior): with the option on, the A8 MMA runs as the plain
+`mma.sync...m16n8k32` E4M3 form in the `sm_89` image
+(`ops/common/mma.cuh`, gated by `__CUDA_ARCH__`), and the A8 quantizer and the legacy A8 GEMM
+launch with it; the rest of the Ampere tier (sm_80/86) leaves the units out, and the A8
+launchers refuse the call on a card without FP8 tensor cores (`ops/common/blackwell_routes.h`).
+At run time the sm_89 A8 routes also take `--ada-fp8`: the load applies a per-rank policy
+(`apply_rank_policies` in the Qwen3.5 family), and a
+non-Blackwell rank keeps a stored A8 permission only where the build carries the unit and the
+rank is an sm_89 card (cc 89); a load with `--ada-fp8` set refuses a build without the unit, or
+a pipeline rank that is neither Blackwell nor sm_89. A card running an
+`80`/`86` image in the same build keeps nothing. The unified shapes' A8 TMA schedules
+stay `120a`-only (`cp.async.bulk.tensor`, block-scaled MMA); a card without the `120a` image
+routes FP8 A8 through the legacy table's plain schedules at every width for the registered
+shapes (`ops/linear/common/route_table.h`). NVFP4 has no `sm_89` path and stays `120a`-only. The
+runtime-shape A8 route (a tensor-parallel rank's share of a projection, `fp8_general_a8`) is the
+unified TMA route alone, so Ada uses A16 for those shapes.
+
 ### Blackwell tier (`120a`)
 
 A card that runs the `120a` code also takes the FP8 A8 and NVFP4 W4A4 routes and the fast NVFP4
 prompt kernel (`NINFER_SM120_FP8`, `NINFER_SM120_NVFP4`: the build carries them). A stored A8 or
 A4 permission is kept only for a weight on such a rank (`apply_rank_policies`); elsewhere the
-weight runs its A16 route. The warp-specialized TMA kernels are compiled for `120a` alone
-(`ninfer_nvfp4_non_rdc`); the other Blackwell-only instructions compile as traps in the other
-images of the build (`NINFER_PRE_BLACKWELL_DEVICE`), which no launch reaches.
+weight runs its A16 route. The FP8 A8 MMA here is the block-scaled `kind::f8f6f4` form, against
+the plain E4M3 `m16n8k32` form the `sm_89` image runs ([Ada FP8](#ada-fp8-89)). The
+warp-specialized TMA kernels are compiled for `120a` alone (`ninfer_nvfp4_non_rdc`); the other
+Blackwell-only instructions compile as traps in the other images of the build
+(`NINFER_PRE_BLACKWELL_DEVICE`), which no launch reaches.
 
 ### Builds of several architectures
 
@@ -150,7 +173,7 @@ same card in any build that runs it on the same tier. `DeviceContext` admits ran
 compute capabilities when each runs the build's code (`docs/maintainer/pipeline-stages.md`).
 Compile time and binary size grow with the number of architectures.
 
-Objects carry machine code for every listed architecture, with one exception. A card of `sm_89`
+Most objects carry machine code for each listed architecture. A card of `sm_89`
 runs `sm_86` code, and the compiler emits the same instructions for both except where a kernel
 converts FP8 values: one instruction on `sm_89`, a software routine on `sm_86` that makes an FP8
 kernel up to eight times as long. A build that lists both 86 and 89 therefore compiles `sm_89` code
@@ -185,6 +208,13 @@ stub of a template kernel (`-static-global-template-stub`). CUDA 12 merges the s
 instantiations, and the runtime may then look a kernel up in the module that has fewer
 architectures, so under CUDA 12 (the Volta family) a kernel template that such a unit instantiates
 must not be launched on another tier's card from any other unit.
+
+In multi-tier builds with PTX off and CUDA 12.9 or later, the unified-only Q4, Q5, Q8 and
+BF16 Linear and fused projection units omit images for Pascal and Turing. Both routers select
+legacy schedules on those cards, even when a caller forces the unified table. The other tiers
+keep their images. CUDA 12.9 sets `--static-global-template-stub=true` on these units to keep
+their template launches local. NVFP4 retains its images because its INT8 policy can reach
+unified launches from legacy schedules.
 
 Windows releases enable `NINFER_WINDOWS_KERNEL_DLL` (local default OFF). The GGML kernels
 and the INT8-family small-T attention units use a shared library, `ninfer_kernels`, with the same

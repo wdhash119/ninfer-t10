@@ -17,6 +17,7 @@
 #include "text/bad_words.h"
 #include "product/kvmem_cli_options.h"
 #include "kvmem/token_options.hpp"
+#include "text/banned_scripts.h"
 
 #include <cerrno>
 #include <cmath>
@@ -299,7 +300,7 @@ std::string usage_text(const char* argv0) {
            std::string(product::kLoopKvHelp) + std::string(product::kLoopDepthHelp) +
            "\n"
            "SPECULATIVE DECODING\n"
-           "  --spec none|mtp|dflash|dflash2|dspark|dspine\n"
+           "  --spec none|mtp|dmtp|dflash|dflash2|dspark|dspine\n"
            "                                speculative decoding backend (default: dflash2\n"
            "                                with 4 drafts for Flash-Next host experts on one\n"
            "                                device whose artifact has that drafter, mtp with\n"
@@ -315,8 +316,9 @@ std::string usage_text(const char* argv0) {
            "                                incoai's DFlash2 drafter; dflash and dspark on\n"
            "                                the Gemma 4 31B: the artifact's DFlash or DSpark\n"
            "                                drafter;\n"
-           "                                dspine: the DSpine drafter --draft-model names)\n"
-           "  --draft-model PATH            dspine: the DSpine drafter artifact, trained for\n"
+           "                                dmtp: Qwen4-35B-A3B MTP and 1..6 more drafts\n"
+           "                                (7 total by default); dspine: DSpine)\n"
+           "  --draft-model PATH            DMTP or DSpine drafter artifact trained for\n"
            "                                this model\n"
            "  --draft-tokens N              drafts per round, 1..15 (Flash-Next dflash2: 1..7;\n"
            "                                Inkling 2 dflash2: 1..7, 7 the default;\n"
@@ -360,9 +362,11 @@ std::string usage_text(const char* argv0) {
            "                                proposal would be (default 0: off; without\n"
            "                                --spec 8 on Flint and beside Qwen4-35B-A3B's MTP)\n"
            "  --lookup-draft-tokens N       drafts a context lookup proposes a round, apart\n"
-           "                                from --draft-tokens: 1..15, 1..7 where a family\n"
-           "                                verifies at most 7 (default 7; 3 on Inkling 2,\n"
-           "                                DeepSeek-V4.1 and Hy4-Flash)\n"
+           "                                from --draft-tokens: 1..63 on Flash-Next's family\n"
+           "                                (past 15 one request of device experts on one\n"
+           "                                device), 1..7 where a family verifies at most 7\n"
+           "                                (default 31 on a wide route, 7 elsewhere, 3 on\n"
+           "                                Inkling 2, DeepSeek-V4.1 and Hy4-Flash)\n"
            "\n"
            "PRECISION & KERNELS (off by default)\n"
            "  --lm-head-q4 | --lm-head-q6   store the output head as Q4 or Q6 while loading\n"
@@ -377,6 +381,13 @@ std::string usage_text(const char* argv0) {
            "  --no-prefill-a8               return full prefill tiles to their A16 routes,\n"
            "                                which is how the integer routes are measured on\n"
            "                                a whole request\n"
+           "  --fp8-fuse-rmsnorm            fuse attention and MLP norms with FP8 A8 quantization\n"
+           "  --fp8-fuse-gated-norm         fuse GDN output norm with FP8 A8 quantization\n"
+           "  --ada-fp8                     enable Qwen3.5-family FP8 A8 routes on sm_89\n"
+           "                                cards where their shape is registered; a load with\n"
+           "                                it set refuses a build without the sm_89 A8 unit\n"
+           "                                (NINFER_SM89_FP8), or a pipeline rank that is\n"
+           "                                neither Blackwell nor sm_89\n"
            "  --nvfp4-w4a8-int              NVFP4 weights on int8 tensor cores (W4A8): the\n"
            "                                stored E2M1 codes feed an s8 MMA mainloop, prefill\n"
            "                                and decode alike; the route band picks MMQ (own)\n"
@@ -466,6 +477,9 @@ std::string usage_text(const char* argv0) {
            "  --json-schema FILE            enforce a supported JSON schema\n"
            "  --bad-word TEXT               never write this text anywhere in the reply\n"
            "                                (vLLM's bad_words); repeatable\n"
+           "  --banned-script NAME          never write a letter of this Unicode script\n"
+           "                                (Han, Hiragana, Katakana, Hangul, CJK, ...);\n"
+           "                                repeatable\n"
            "  --raw-output                  print the raw generated text without framing\n"
            "  --print-token-ids             also print the generated token ids\n"
            "\n"
@@ -480,6 +494,8 @@ std::string usage_text(const char* argv0) {
            "                                --vision-max-merged at 256 unless given\n"
            "  --vision-cpu                  --vision with --vision-residency cpu\n"
            "  --cpu-vision-idle-seconds N    Qwen CPU Vision unload after N idle seconds (300; 0 retains)\n"
+           "  --vision-adaptive-video       opt-in Qwen4/Flash-Next video geometry\n"
+           "                                (default off; preserves frame sampling)\n"
            "  --vision-max-merged N         merged tokens of one media item (default 16384);\n"
            "                                larger media is downscaled\n"
            "\n"
@@ -505,6 +521,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
     bool kv_capacity_explicit = false;
     bool device_explicit      = false;
     bool ngram_width_explicit       = false;
+    bool draft_width_explicit = false;
     bool spec_explicit              = false;
     bool kv_dtype_explicit          = false;
     bool vision_max_merged_explicit = false;
@@ -684,6 +701,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             options.speculative.backend = product::parse_speculative_backend(value(arg));
             spec_explicit               = true;
         } else if (arg == "--draft-tokens") {
+            draft_width_explicit = true;
             options.speculative.draft_tokens = parse_u32(value(arg), "draft-tokens");
         } else if (arg == "--draft-model") {
             options.speculative.draft_model = value(arg);
@@ -743,6 +761,12 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.mlp_a8_decode = on; })) {
         } else if (product::switch_option(arg, "prefill-a8",
                                           [&](bool on) { options.prefill_a8 = on; })) {
+        } else if (product::switch_option(arg, "fp8-fuse-rmsnorm",
+                                          [&](bool on) { options.fp8_fuse_rmsnorm = on; })) {
+        } else if (product::switch_option(arg, "fp8-fuse-gated-norm",
+                                          [&](bool on) { options.fp8_fuse_gated_norm = on; })) {
+        } else if (product::switch_option(arg, "ada-fp8",
+                                          [&](bool on) { options.ada_fp8 = on; })) {
         } else if (product::switch_option(arg, "nvfp4-w4a8-int",
                                           [&](bool on) { options.nvfp4_w4a8_int = on; })) {
         } else if (product::switch_option(arg, "nvfp4-w4a16",
@@ -830,17 +854,17 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             } else {
                 throw std::invalid_argument("--vision-offload must be on or off");
             }
+        } else if (product::switch_option(arg, "vision-adaptive-video",
+                                          [&](bool on) { options.vision_adaptive_video = on; })) {
         } else if (arg == "--vision-max-merged") {
             options.vision_max_merged_tokens = parse_u32(value(arg), "vision-max-merged");
             vision_max_merged_explicit       = true;
             if (options.vision_max_merged_tokens < 64 || options.vision_max_merged_tokens > 16384) {
                 throw std::invalid_argument("--vision-max-merged must be in [64, 16384]");
             }
-        } else if (product::switch_option(arg, "cuda-graph",
-                                          [&](bool on) {
-                                              options.cuda_graph_mode =
-                                                  on ? CudaGraphMode::On : CudaGraphMode::Off;
-                                          })) {
+        } else if (product::switch_option(arg, "cuda-graph", [&](bool on) {
+                       options.cuda_graph_mode = on ? CudaGraphMode::On : CudaGraphMode::Off;
+                   })) {
         } else if (arg == "--gpu-clock-floor") {
             options.gpu_clock_floor_mhz = parse_u32(value(arg), "gpu-clock-floor");
             if (options.gpu_clock_floor_mhz == 0 || options.gpu_clock_floor_mhz > 5000) {
@@ -854,6 +878,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             options.stop_token_ids.push_back(static_cast<TokenId>(token));
         } else if (arg == "--bad-word") {
             options.bad_words.push_back(value(arg));
+        } else if (arg == "--banned-script") {
+            options.banned_scripts.push_back(value(arg));
         } else if (arg == "--stop" || arg == "--reasoning-stop") {
             std::string text = value(arg);
             if (text.empty()) {
@@ -1036,8 +1062,10 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         throw product::OptionConflict({"kv-capacity", "max-context"},
                                       "--kv-capacity must be at least --max-context");
     }
-    if (memory.recall_strategy!=kvmem::RecallStrategy::Layerwise || ngram_width_explicit)
-        product::apply_default_ngram_draft_tokens(options.speculative, ngram_width_explicit);
+    if (memory.recall_strategy != kvmem::RecallStrategy::Layerwise || ngram_width_explicit)
+        product::apply_default_draft_widths(options.speculative, draft_width_explicit, ngram_width_explicit);
+    else
+        product::apply_default_draft_widths(options.speculative, draft_width_explicit, true);
     product::apply_automatic_speculation(options.speculative, spec_explicit);
     options.kv_cache_automatic = !kv_dtype_explicit;
     if (options.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise && !spec_explicit &&
@@ -1057,6 +1085,10 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         (void)kvmem::resolve_layerwise_keep_bands(64,memory.budget,
             options.kvmem.layerwise_sink_tokens,options.kvmem.layerwise_recent_tokens);
     }
+    if (options.vision_adaptive_video && !options.enable_vision) {
+        throw product::OptionConflict({"vision-adaptive-video", "vision"},
+                                      "--vision-adaptive-video requires --vision");
+    }
     if (options.vision_residency != VisionResidency::Resident && !options.enable_vision) {
         throw product::OptionConflict({"vision-residency", "vision"},
                                       "--vision-residency overlay or cpu requires --vision");
@@ -1071,6 +1103,13 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             (void)text::normalize_bad_words(options.bad_words);
         } catch (const std::invalid_argument& e) {
             throw std::invalid_argument(std::string("--bad-word: ") + e.what());
+        }
+    }
+    if (!options.banned_scripts.empty()) {
+        try {
+            options.banned_scripts = text::normalize_banned_scripts(options.banned_scripts);
+        } catch (const std::invalid_argument& e) {
+            throw std::invalid_argument(std::string("--banned-script: ") + e.what());
         }
     }
     if (options.structured_output.kind != StructuredOutputKind::None) {

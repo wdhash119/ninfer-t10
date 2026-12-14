@@ -6,14 +6,15 @@
 // and feeds them to mma.m16n8k16 with BF16 inputs and FP32 accumulation. Each lane owns whole
 // 64-value blocks of two rows (block b belongs to lane b % 4 within its group). Each MMA operand
 // pair holds the two values of one stored code byte. The input and middle use the same order.
-// Changing the pairing changes how the tensor cores round the sum. On sm_80 through sm_89 the
-// decoder forms exact BF16 weights scaled by 2^-9, and the kernels multiply the sums by 2^9.
+// Changing the pairing changes how the tensor cores round the sum. Without native FP4-to-BF16 conversion,
+// the decoder scales BF16 weights by 2^-9 and the kernels multiply the sums by 2^9.
 #include "moe_experts_nvfp4_tc.h"
 
 #include "core/device_launch.h"
 #include "core/pdl_arch.cuh"
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/silu.h"
+#include "ops/linear/fp8/fp8_a16_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 
 #include <cuda_bf16.h>
@@ -31,7 +32,7 @@ namespace ninfer::ops::detail {
 namespace {
 
 constexpr int kTokens     = 8;  // a decode call's
-constexpr int kSlots      = 80; // its slots: eight tokens of ten routes
+constexpr int kSlots      = 128; // eight tokens of up to sixteen routes, pair ids 0..127
 constexpr int kBlockBytes = 36; // an NVFP4 block: four scale bytes, 32 code bytes
 constexpr int kUpWarps    = 4;
 constexpr int kUpRows     = 8; // middle rows a block: its gate rows and its up rows
@@ -178,7 +179,8 @@ __device__ __forceinline__ void load_inputs(std::uint32_t (&out)[16], const std:
 
 // The 32 weights of a half block as 16 BF16 pairs: code byte p's two values times the scale of
 // its sub-block (bytes 0 .. 7 the first scale, 8 .. 15 the second).
-#    if __CUDA_ARCH__ >= 1000
+// Use the same capability check for the conversion and its scale correction.
+#    if NINFER_NATIVE_FP8_FP4_PAIR_CVT
 __device__ __forceinline__ void decode_half(const std::uint32_t (&words)[4], std::uint32_t scales,
                                             std::uint32_t (&out)[16]) {
     std::uint32_t pair;
@@ -259,7 +261,7 @@ __device__ __forceinline__ void mma_frag(const FragW& f, const std::uint32_t (&x
 
 #endif // __CUDA_ARCH__ >= 800
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#if NINFER_NATIVE_FP8_FP4_PAIR_CVT
 constexpr float kSumFold = 1.0f;
 #else
 constexpr float kSumFold = 512.0f;
@@ -286,14 +288,14 @@ __device__ __forceinline__ int permuted_row(int r) { return (r & ~15) | (2 * (r 
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
-// The slots of one expert, as a warp's lanes found them: bit y of three words for slot y.
+// The slots of one expert, as a warp's lanes found them: bit y of four words for slot y.
 struct SlotSet {
-    std::uint32_t a = 0, b = 0, c = 0;
+    std::uint32_t a = 0, b = 0, c = 0, d = 0;
     // The pair of token `token`, or -1.
     __device__ __forceinline__ int pair(int token, int per_token) const {
         const int at            = token * per_token;
-        const std::uint32_t low = at < 32 ? a : at < 64 ? b : c;
-        const std::uint32_t top = at < 32 ? b : at < 64 ? c : 0u;
+        const std::uint32_t low = at < 32 ? a : at < 64 ? b : at < 96 ? c : d;
+        const std::uint32_t top = at < 32 ? b : at < 64 ? c : at < 96 ? d : 0u;
         const std::uint32_t own =
             __funnelshift_rc(low, top, at & 31) & ((1u << per_token) - 1u);
         return own != 0u ? at + 31 - __clz(own) : -1;
@@ -325,20 +327,23 @@ __launch_bounds__(kUpWarps * 32, 6) __global__ void nvfp4_tc_up_kernel(Nvfp4TcUp
     int expert = -1;
     SlotSet set;
     {
-        std::int32_t id[3] = {-1, -1, -1};
+        std::int32_t id[4] = {-1, -1, -1, -1};
 #    pragma unroll
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
             if (lane + 32 * i < p.slots) { id[i] = p.ids[lane + 32 * i]; }
         }
-        expert = __shfl_sync(0xFFFFFFFFu, slot < 32 ? id[0] : slot < 64 ? id[1] : id[2], slot & 31);
+        expert = __shfl_sync(0xFFFFFFFFu, slot < 32 ? id[0] : slot < 64 ? id[1] :
+                                           slot < 96 ? id[2] : id[3], slot & 31);
         if (expert < 0) { return; }
         set.a = __ballot_sync(0xFFFFFFFFu, id[0] == expert);
         set.b = __ballot_sync(0xFFFFFFFFu, id[1] == expert);
         set.c = __ballot_sync(0xFFFFFFFFu, id[2] == expert);
+        set.d = __ballot_sync(0xFFFFFFFFu, id[3] == expert);
         const std::uint32_t below = (1u << (slot & 31)) - 1u;
         const std::uint32_t earlier = slot < 32   ? set.a & below
                                       : slot < 64 ? set.a | (set.b & below)
-                                                  : set.a | set.b | (set.c & below);
+                                                  : slot < 96 ? set.a | set.b | (set.c & below)
+                                                  : set.a | set.b | set.c | (set.d & below);
         if (earlier != 0u) { return; }
     }
     // A staged row takes one vector more than its own, which puts the eight rows of a warp's lanes
@@ -681,7 +686,7 @@ void nvfp4_tc_prep(const Nvfp4TcPrepArgs& args, cudaStream_t stream) {
 
 void nvfp4_tc_up(const Nvfp4TcUpArgs& args, bool staged, cudaStream_t stream) {
     require(whole(args.k, args.rows, args.row_bytes), "gate and up rows are NVFP4 [width][hidden]");
-    require(args.slots > 0 && args.slots <= kSlots && args.per_token > 0 &&
+    require(args.slots > 0 && args.slots <= kSlots && args.per_token > 0 && args.per_token <= 16 &&
                 args.slots % args.per_token == 0 && args.slots / args.per_token <= kTokens,
             "a decode call has up to eight tokens");
     const dim3 grid(unsigned(args.rows / kUpRows), unsigned(args.slots));

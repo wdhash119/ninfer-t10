@@ -104,6 +104,19 @@ int launch_configuration_tests() {
                           two_files.speculative.draft_tokens == 4,
                       "a later file must override an earlier one and keep its other options");
 
+    const auto dmtp_file = write("dmtp.ini", "spec = dmtp\ndraft-model = d.ninfer\n");
+    const auto dmtp = parse({"ninfer", "m.ninfer", "--prompt", "x", "--config", dmtp_file});
+    failures += check(dmtp.speculative.backend == ninfer::SpeculativeBackend::DMtp &&
+                          dmtp.speculative.draft_model == "d.ninfer" &&
+                          dmtp.speculative.draft_tokens == 7 &&
+                          dmtp.speculative.ngram_draft_tokens == 0,
+                      "DMTP configuration must include the first MTP token and six masks");
+    const auto plain = parse({"ninfer", "m.ninfer", "--prompt", "x", "--config", dmtp_file,
+                              "--spec", "none"});
+    failures += check(plain.speculative.backend == ninfer::SpeculativeBackend::None &&
+                          plain.speculative.draft_model.empty(),
+                      "turning off DMTP must drop the companion");
+
     // A DSpine file's drafter: another backend on the command line takes it away.
     const std::string spine = write("spine.ini", "spec = dspine\ndraft-model = drafter.ninfer\n"
                                                  "draft-tokens = 7\n");
@@ -458,6 +471,21 @@ int run_tests() {
                               "CLI accepted an invalid --loop-kv");
         }
     }
+    {
+        const auto plain = parse({"ninfer-cli", "model.ninfer", "--prompt", "x"});
+        const auto forced = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                   "--experts-per-token", "16", "--expert-token-alpha"});
+        failures += check(!plain.hybrid_experts.experts_per_token && !plain.hybrid_experts.token_alpha &&
+                              forced.hybrid_experts.experts_per_token == 16 &&
+                              forced.hybrid_experts.token_alpha,
+                          "CLI lost the experimental route count or normalization");
+        for (const auto* value : {"0", "-1", "17", "8.5", "8x", "4294967296"}) {
+            failures += check(rejects([&] {
+                (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                             "--experts-per-token", value});
+            }), "CLI accepted an invalid route count");
+        }
+    }
     for (const auto* share : {"0", "0.25", "1"}) {
         const auto hybrid = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
             "--expert-residency", "host", "--expert-dma-share", share,
@@ -761,6 +789,13 @@ int run_tests() {
                              "--vision-offload", "on"})
                               .vision_residency == ninfer::VisionResidency::Overlay,
                       "--vision-offload on is not an alias of overlay residency");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--vision",
+                             "--vision-adaptive-video"})
+                              .vision_adaptive_video &&
+                          !parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--vision",
+                                  "--vision-adaptive-video", "--no-vision-adaptive-video"})
+                               .vision_adaptive_video,
+                      "adaptive video opt-in or explicit disable was not preserved");
     {
         const ninfer::cli::Options cpu =
             parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--vision-cpu"});
@@ -952,6 +987,7 @@ int run_tests() {
                                         "--top-p",
                                         "--vision",
                                         "--vision-max-merged",
+                                        "--vision-adaptive-video",
                                         "--vision-offload",
                                         "--vision-residency",
                                         "--vram-headroom-mib",
@@ -1011,10 +1047,10 @@ int run_tests() {
     // A context lookup's rounds take a width of their own; --draft-tokens is a drafter's.
     const ninfer::cli::Options lookup_only =
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--lookup-ngram", "4",
-               "--lookup-draft-tokens", "12"});
+               "--lookup-draft-tokens", "63"});
     failures += check(lookup_only.speculative.backend == ninfer::SpeculativeBackend::None &&
                           lookup_only.speculative.lookup_ngram == 4 &&
-                          lookup_only.speculative.lookup_draft_tokens == 12 &&
+                          lookup_only.speculative.lookup_draft_tokens == 63 &&
                           lookup_only.speculative.draft_tokens == 0,
                       "CLI refused or lost a context lookup's --lookup-draft-tokens");
     const ninfer::cli::Options lookup_beside =
@@ -1027,7 +1063,7 @@ int run_tests() {
          {std::vector<std::string>{"--draft-tokens", "5"},
           std::vector<std::string>{"--lookup-ngram", "4", "--draft-tokens", "5"},
           std::vector<std::string>{"--lookup-draft-tokens", "5"},
-          std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "16"}}) {
+          std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "64"}}) {
         failures += check(rejects([&] {
                               std::vector<std::string> args{"ninfer-cli", "model.ninfer", "--prompt",
                                                             "hello"};

@@ -17,6 +17,7 @@
 #include "product/tensor_split_options.h"
 #include "product/speculative_options.h"
 #include "product/kvmem_cli_options.h"
+#include "text/banned_scripts.h"
 
 #include <nlohmann/json.hpp>
 
@@ -370,6 +371,13 @@ std::string serve_usage_text(const char* argv0) {
            "                                GDN input projections off that route\n"
            "  --no-prefill-a8               prefill every projection on the A16 routes\n"
            "                                instead of the integer-activation ones\n"
+           "  --fp8-fuse-rmsnorm            fuse attention and MLP norms with FP8 A8 quantization\n"
+           "  --fp8-fuse-gated-norm         fuse GDN output norm with FP8 A8 quantization\n"
+           "  --ada-fp8                     enable Qwen3.5-family FP8 A8 routes on sm_89\n"
+           "                                cards where their shape is registered; a load with\n"
+           "                                it set refuses a build without the sm_89 A8 unit\n"
+           "                                (NINFER_SM89_FP8), or a pipeline rank that is\n"
+           "                                neither Blackwell nor sm_89\n"
            "  --nvfp4-w4a8-int              NVFP4 weights on int8 tensor cores (W4A8),\n"
            "                                prefill and decode alike\n"
            "  --nvfp4-w4a16                 native-FP4 cards: NVFP4 weights on the A16\n"
@@ -455,6 +463,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                resuming the model (also per suspend request)\n"
            "\n"
            "KV CACHE\n"
+           "  --kv-page-budget N            Inkling 2: pool full-attention KV in N MiB\n"
+           "                                (quantized KV, default 0: separate caches)\n"
            "  --kv-capacity N|auto          shared KV capacity in tokens (default auto with\n"
            "                                the hybrid prefix cache, --max-context with the\n"
            "                                checkpoint catalog up to 8 requests, auto past\n"
@@ -567,8 +577,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                instead of the whole max_tokens budget; an answer\n"
            "                                the pool cannot extend ends with length (default\n"
            "                                on past eight requests at once)\n"
-           "  --concurrent-prefill          admit waiting requests to free lanes while other\n"
-           "                                requests prefill\n"
+           "  --concurrent-prefill          admit requests to free lanes during prefill\n"
+           "                                on Qwen3.5-core models (default on)\n"
+           "  --no-concurrent-prefill       wait until active prompts finish prefill unless\n"
+           "                                their last chunks can share a pass\n"
            "  --disk-kv-path DIR            disk tier: evicted continuations write their KV\n"
            "                                and states there, per artifact and profile, and\n"
            "                                survive restarts\n"
@@ -610,7 +622,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                beside the checkpoint catalog's options\n"
            "\n"
            "SPECULATIVE DECODING\n"
-           "  --spec none|mtp|dflash|dflash2|dspark|dspine\n"
+           "  --spec none|mtp|dmtp|dflash|dflash2|dspark|dspine\n"
            "                                speculative decoding backend (default: dflash2\n"
            "                                with 4 drafts for Flash-Next host experts on one\n"
            "                                device whose artifact has that drafter, mtp with\n"
@@ -626,8 +638,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                incoai's DFlash2 drafter; dflash and dspark on\n"
            "                                the Gemma 4 31B: the artifact's DFlash or DSpark\n"
            "                                drafter;\n"
-           "                                dspine: the DSpine drafter --draft-model names)\n"
-           "  --draft-model PATH            dspine: the DSpine drafter artifact, trained for\n"
+           "                                dmtp: Qwen4-35B-A3B MTP and 1..6 more drafts\n"
+           "                                (7 total by default); dspine: DSpine)\n"
+           "  --draft-model PATH            DMTP or DSpine drafter artifact trained for\n"
            "                                this model\n"
            "  --draft-tokens N              drafts per round, 1..15 (Flash-Next dflash2: 1..7;\n"
            "                                Inkling 2 dflash2: 1..7, 7 the default;\n"
@@ -686,9 +699,11 @@ std::string serve_usage_text(const char* argv0) {
            "                                KVMem; without --spec 8 on Flint and beside\n"
            "                                Qwen4-35B-A3B's MTP)\n"
            "  --lookup-draft-tokens N       drafts a context lookup proposes a round, apart\n"
-           "                                from --draft-tokens: 1..15, 1..7 where a family\n"
-           "                                verifies at most 7 (default 7; 3 on Inkling 2,\n"
-           "                                DeepSeek-V4.1 and Hy4-Flash)\n"
+           "                                from --draft-tokens: 1..63 on Flash-Next's family\n"
+           "                                (past 15 one request of device experts on one\n"
+           "                                device), 1..7 where a family verifies at most 7\n"
+           "                                (default 31 on a wide route, 7 elsewhere, 3 on\n"
+           "                                Inkling 2, DeepSeek-V4.1 and Hy4-Flash)\n"
            "\n"
            "VISION (off by default)\n"
            "  --vision                      accept images and video and load the Vision GPU\n"
@@ -701,6 +716,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                --vision-max-merged at 256 unless given\n"
            "  --vision-cpu                  --vision with --vision-residency cpu\n"
            "  --cpu-vision-idle-seconds N    Qwen CPU Vision unload after N idle seconds (300; 0 retains)\n"
+           "  --vision-embedding-cache      reuse Qwen4/Flash-Next Vision outputs in RAM (default off)\n"
+           "  --vision-adaptive-video       opt-in Qwen4/Flash-Next video geometry\n"
+           "                                (default off; preserves frame sampling)\n"
            "  --vision-max-merged N         merged tokens of one media item, 64..16384\n"
            "                                (default 16384); larger media is downscaled\n"
            "  --media-cache-mib N           retained prepared media (default 1024; 0\n"
@@ -775,6 +793,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                default for requests omitting the tool_constraints\n"
            "                                field; upgrades only requests that declare tools,\n"
            "                                an explicit request field always wins\n"
+           "  --banned-script NAME          a Unicode script (Han, Hiragana, Katakana,\n"
+           "                                Hangul, CJK, ...) whose letters the reply to a\n"
+           "                                request without banned_scripts never contains;\n"
+           "                                repeatable; needs --structured-output\n"
            "  --unconstrained-response-format\n"
            "                                without --structured-output, generate such a\n"
            "                                request unconstrained instead of refusing it\n"
@@ -916,6 +938,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     bool host_cache_reserve_explicit  = false;
     bool long_anchor_spacing_explicit = false;
     bool ngram_width_explicit         = false;
+    bool draft_width_explicit = false;
     bool spec_explicit                = false;
     bool kv_dtype_explicit            = false;
     bool vision_max_merged_explicit   = false;
@@ -970,6 +993,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--max-context") {
             options.max_context = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--max-context"), "max-context"));
+            continue;
+        }
+        if (arg == "--kv-page-budget") {
+            options.kv_page_budget_mib = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--kv-page-budget"), "kv-page-budget"));
             continue;
         }
         if (arg == "--kv-capacity") {
@@ -1575,6 +1603,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--draft-tokens") {
+            draft_width_explicit = true;
             options.speculative.draft_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--draft-tokens"), "draft-tokens"));
             continue;
@@ -1708,6 +1737,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             } else {
                 throw std::invalid_argument("--vision-offload must be on or off");
             }
+            continue;
+        }
+        if (product::switch_option(arg, "vision-embedding-cache",
+                                   [&](bool on) { options.vision_embedding_cache = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "vision-adaptive-video",
+                                   [&](bool on) { options.vision_adaptive_video = on; })) {
             continue;
         }
         if (arg == "--vision-max-merged") {
@@ -1929,6 +1966,15 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "prefill-a8", [&](bool on) { options.prefill_a8 = on; })) {
             continue;
         }
+        if (product::switch_option(arg, "fp8-fuse-rmsnorm", [&](bool on) { options.fp8_fuse_rmsnorm = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "fp8-fuse-gated-norm", [&](bool on) { options.fp8_fuse_gated_norm = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "ada-fp8", [&](bool on) { options.ada_fp8 = on; })) {
+            continue;
+        }
         if (product::switch_option(arg, "nvfp4-w4a8-int", [&](bool on) { options.nvfp4_w4a8_int = on; })) {
             continue;
         }
@@ -2028,6 +2074,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "webui-mcp-proxy", [&](bool on) { options.webui_mcp_proxy = on; })) {
+            continue;
+        }
+        if (arg == "--banned-script") {
+            options.banned_scripts.push_back(require_value("--banned-script"));
             continue;
         }
         if (arg == "--ui-config-file") {
@@ -2453,13 +2503,25 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     if (options.prefill_chunk % prefill_alignment != 0) {
         throw std::invalid_argument("--prefill-chunk must align to the selected native execution strategy");
     }
+    if (!options.banned_scripts.empty()) {
+        try {
+            options.banned_scripts = text::normalize_banned_scripts(options.banned_scripts);
+        } catch (const std::invalid_argument& e) {
+            throw std::invalid_argument(std::string("--banned-script: ") + e.what());
+        }
+        if (!options.structured_output) {
+            throw std::invalid_argument("--banned-script requires --structured-output");
+        }
+    }
     if (options.unconstrained_response_format && options.structured_output) {
         throw product::OptionConflict(
             {"unconstrained-response-format", "structured-output"},
             "--unconstrained-response-format conflicts with --structured-output");
     }
     if (options.kvmem.recall_strategy != kvmem::RecallStrategy::Layerwise)
-        product::apply_default_ngram_draft_tokens(options.speculative, ngram_width_explicit);
+        product::apply_default_draft_widths(options.speculative, draft_width_explicit, ngram_width_explicit);
+    else
+        product::apply_default_draft_widths(options.speculative, draft_width_explicit, true);
     product::apply_automatic_speculation(options.speculative, spec_explicit);
     options.kv_cache_automatic = !kv_dtype_explicit;
     if (options.kvmem.recall_strategy == kvmem::RecallStrategy::Layerwise &&
@@ -2467,6 +2529,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         options.speculative.draft_tokens == 0)
         options.speculative.automatic = false;
     product::validate_speculative_cli_options(options.speculative);
+    if (options.vision_embedding_cache && !options.enable_vision) {
+        throw product::OptionConflict({"vision-embedding-cache", "vision"},
+                                      "--vision-embedding-cache requires --vision");
+    }
+    if (options.vision_adaptive_video && !options.enable_vision) {
+        throw product::OptionConflict({"vision-adaptive-video", "vision"},
+                                      "--vision-adaptive-video requires --vision");
+    }
     if (options.vision_residency != VisionResidency::Resident && !options.enable_vision) {
         throw product::OptionConflict({"vision-residency", "vision"},
                                       "--vision-residency overlay or cpu requires --vision");
@@ -2729,6 +2799,9 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.decode_rounds_per_prefill = options.decode_rounds_per_prefill;
     engine_options.prefill_stall_budget_ms   = options.prefill_stall_budget_ms;
     engine_options.prefill_stall_round_budget = options.prefill_stall_round_budget;
+    engine_options.decode_rounds_per_prefill = options.decode_rounds_per_prefill;
+    engine_options.prefill_stall_budget_ms   = options.prefill_stall_budget_ms;
+    engine_options.prefill_stall_round_budget = options.prefill_stall_round_budget;
     engine_options.max_concurrency_auto     = options.max_concurrency_auto;
     engine_options.fast_prefill_kernel      = options.fast_prefill_kernel;
     engine_options.kv_cache                 = options.kv_cache;
@@ -2742,6 +2815,8 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.vision_residency         = options.vision_residency;
     engine_options.cpu_vision_idle_seconds   = options.cpu_vision_idle_seconds;
     engine_options.vision_max_merged_tokens = options.vision_max_merged_tokens;
+    engine_options.vision_embedding_cache        = options.vision_embedding_cache;
+    engine_options.vision_adaptive_video         = options.vision_adaptive_video;
     engine_options.cuda_graph_mode          = options.cuda_graph_mode;
     engine_options.gpu_clock_floor_mhz      = options.gpu_clock_floor_mhz;
     engine_options.lm_head_q4               = options.lm_head_q4;
@@ -2768,6 +2843,9 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.suspend                  = options.suspend;
     engine_options.mlp_a8_decode            = options.mlp_a8_decode;
     engine_options.prefill_a8               = options.prefill_a8;
+    engine_options.fp8_fuse_rmsnorm         = options.fp8_fuse_rmsnorm;
+    engine_options.fp8_fuse_gated_norm      = options.fp8_fuse_gated_norm;
+    engine_options.ada_fp8                  = options.ada_fp8;
     engine_options.nvfp4_w4a8_int           = options.nvfp4_w4a8_int;
     engine_options.nvfp4_w4a16              = options.nvfp4_w4a16;
     engine_options.prefill_cublas           = options.prefill_cublas;

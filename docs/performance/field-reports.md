@@ -9,6 +9,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 |---|---|---|---|---|
 | RTX 5070 Ti, 16 GB | Windows 11 | Qwen3.8-27B GSQ-RCO IQ3_S, Swift 1.5 IQ3_S | single requests to 104K tokens, against llama.cpp | [RTX 5070 Ti](#rtx-5070-ti-windows-11) |
 | RTX 5080, 16 GB | Windows 11, WSL2 | Qwen3.8-27B GSQ-RCO IQ3_S | single requests to 160K tokens, largest windows | [RTX 5080](#rtx-5080-wsl2) |
+| RTX 4090, 24 GB | Windows | Qwen4 Heretic V2 | draft heads in three coding tasks and two power limits | [RTX 4090 Qwen4](#rtx-4090-qwen4-heretic-v2) |
 | RTX 4090, 24 GB | Windows | Qwen3.8-27B GSQ-RCO IQ3_S, Swift 1.5 IQ3_S | Qwen Code sessions with DFlash2 5 and 7 | [RTX 4090: DFlash2](#rtx-4090-qwen-code-with-dflash2) |
 | RTX 4090, 24 GB | Windows | Swift Qwen3.8 GSQ-RCO IQ3_S | agent traffic with MTP 3, four lanes and the hybrid prefix cache | [RTX 4090: MTP 3](#rtx-4090-agent-traffic-with-mtp-3-and-the-hybrid-prefix-cache) |
 | RTX 4080 and RTX 4090 | Windows 11 | Qwen3.8-27B GSQ-RCO IQ3_S | Hermes Desktop | [RTX 4080 and 4090](#rtx-4080-and-rtx-4090-windows-11) |
@@ -22,9 +23,10 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 4080 SUPER, 16 GB | Linux | Inkling 2 Mini UD-Q3_K_XL | no speculation, DSpark and DFlash2 with 512- and 4,096-token prompts | [RTX 4080 SUPER](#rtx-4080-super-inkling-2-speculation) |
 | RTX 4090 D, 48 GB; RTX 5090, 32 GB | Windows | Edge0-145B NVFP4 | experts in host memory with and without CUDA Graphs, two expert-cache sizes | [RTX 4090 D and RTX 5090](#rtx-4090-d-and-rtx-5090-edge0-under-windows) |
 | Tesla T4, 16 GB | not given | none (synthetic BF16 inputs) | the grouped BF16 GEMV of #602 before and after: 576 cases against an FP64 dot, kernel times | [Tesla T4](#tesla-t4-grouped-bf16-gemv) |
-| RTX 3060, 12 GB | Windows 11 | Qwen4-35B-A3B UD-Q4_K_M, UD-IQ4_XS | experts in host memory with and without CUDA Graphs over two releases | [RTX 3060: Qwen4-35B-A3B](#rtx-3060-qwen4-35b-a3b-under-windows) |
+| RTX 3060, 12 GB | Windows 11 | Qwen4-35B-A3B UD-Q4_K_M, UD-IQ4_XS | host experts, CUDA Graphs and a second card with prefix reuse | [RTX 3060: Qwen4-35B-A3B](#rtx-3060-qwen4-35b-a3b-under-windows) |
 | RTX 5070, 12 GB | Linux | Qwen4-35B-A3B GSQ-RCO IQ3_S | experts in host memory without drafts, with DFlash2 and with MTP, two releases | [RTX 5070: Qwen4-35B-A3B](#rtx-5070-qwen4-35b-a3b-with-host-experts) |
 | RTX 4060, 8 GB and GTX 1080 Ti, 11 GB | Linux | Gemma 4 26B-A4B-it UD-IQ4_XS | 64K INT8 KV, with expert compute on both GPUs in the reporter's build | [RTX 4060 and GTX 1080 Ti](#rtx-4060-and-gtx-1080-ti-gemma-4) |
+| RTX 3090 and RTX 5090 | not given | Inkling 2 Mini UD-IQ4_XS | admission and shared KV at 131,072 tokens | [Inkling 2](#inkling-2-on-rtx-3090-and-rtx-5090) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -154,6 +156,33 @@ started. The reporter puts WSL2's pinned-memory ceiling at about 13 to 14 GiB, w
 [PR #559](https://github.com/iamwavecut/ninfer-all/pull/559) a part the host refuses gives up to
 4 GiB of the experts' pins back, and the context cache keeps what it could pin
 ([Windows build](../build-windows.md#build)).
+
+## RTX 4090 Qwen4 Heretic V2
+
+Reported by @spk-c in [#675](https://github.com/iamwavecut/ninfer-all/issues/675), December 2026.
+The reporter used an unlocked RTX 4090 and experimental SM89 kernels on Windows. The results
+describe that fork and hardware configuration. They do not isolate a change in a stock build.
+
+With UD-IQ4_XS, INT8 KV, CUDA 13.4, a Ryzen 9 9950X3D, 64 GB DDR5-6000 and a 450 W limit,
+all four variants passed the same three coding tasks at xhigh reasoning effort.
+
+| Drafter | Decode (tok/s) | Time (s) |
+|---|---:|---:|
+| Original MTP Q5_K | 235.1 | 43.47 |
+| MTP1207 Q5_K | 259.3 | 40.25 |
+| MTP1207 Q8_0 | 255.3 | 40.50 |
+| DFlash2 K6 | 306.8 | 34.38 |
+
+In a separate context sweep with two MTP drafts and min-p 0.9, the new Q5_K head decoded
+2.3% slower at 16K and 0.4% to 3.6% faster at 64K, 128K and 200K. With device experts and
+DFlash2 the two MTP versions gave 488.9 and 488.7 tok/s.
+
+For GSQ-RCO IQ3_S, DFlash2 Q8_0 K6, a Q8_0 table, INT8 KV and device experts, the reporter
+compared 450 W and 500 W in separate sessions. Across 10K, 50K, 100K, 150K and 200K, mean
+prefill rose from 9,171.9 to 9,385.4 tok/s and mean decode from 606.0 to 616.6 tok/s. Decode
+fell from 676.4 to 673.6 tok/s at 100K. An append to a cached 200K context took 641 and
+578 ms. All 15 pairs matched output tokens and acceptance. Sampled power averaged 425.2 and
+453.8 W with different sampling intervals.
 
 ## RTX 4090: Qwen Code with DFlash2
 
@@ -718,6 +747,19 @@ gives ranges over their requests, without prompt lengths:
 | 2026-12-05.1 | `--no-cuda-graph` | 56 to 61 | about 1,600 to 1,700 |
 | 2026-12-05.6 | on | 64 to 79 | about 1,600 to 1,700 |
 
+### RTX 3060 and RTX A2000 with prefix reuse
+
+In [#628](https://github.com/iamwavecut/ninfer-all/issues/628), @brettcampbell22 also ran the
+RTX 3060 with an RTX A2000 (8 GB, PCIe x4) without peer access. Release 2026-12-05.1 failed on
+the first request with a device allocation error. After [#725](https://github.com/iamwavecut/ninfer-all/pull/725),
+the reporter tested 2026-12-10.4 with UD-IQ4_XS, a 40,960-token context, `--devices 0,1`,
+experts in host memory, the IQ4_NL table in RAM, MTP with two drafts and prefix reuse on.
+
+All seven requests (25 to 33K prompt tokens) completed at 440 to 495 prompt tok/s and 64 to
+73 decode tok/s. After 60 seconds idle, the server reused 14,313 of 14,319 tokens and returned
+the first token in 0.76 s against 29 s cold. A different question on the same document reused
+13,568 tokens. The reporter saw no allocation or host-unregister errors in this run.
+
 ## RTX 5070: Qwen4-35B-A3B with host experts
 
 Reported by @dev-gvs in
@@ -781,6 +823,25 @@ These are single runs on the same host, binary, artifact and requests. The singl
 a fixed 768 MiB expert cache. The two-GPU run used automatic expert caches and workspace reuse.
 The times measure the complete configurations. The Pascal path in this test was local to the
 reporter's build.
+
+## Inkling 2 on RTX 3090 and RTX 5090
+
+@volkermauel reported the admission limit and measured a prototype in
+[#449](https://github.com/iamwavecut/ninfer-all/issues/449) and
+[#487](https://github.com/iamwavecut/ninfer-all/pull/487#issuecomment-7203968340).
+The 32 GiB RTX 5090 ran CUDA 13.x with driver 595.71. With Inkling 2 Mini UD-IQ4_XS,
+`rk4v4`, DSpark, eight slots and a 131,072-token context, the separate caches and drafter
+needed 16,351 MiB plus 512 MiB of workspace and graphs. Only 16,543 MiB was free.
+
+With paging, eight rounds of eight requests finished on the RTX 5090. The workload used
+275 of 16,416 groups. With speculation off, the reporter measured 1.2%, 2.8% and 4.2% less
+throughput than separate caches at one, four and eight clients, and 3.9% faster long prefill.
+
+On the contributor's four-slot build, one client decoded at 115.3 tokens/s with separate
+caches and 114.5 with paging on the RTX 3090, and at 193.2 and 201.8 on the RTX 5090. The
+reporter put the latter difference within run variation. Seven prompts gave identical output
+bytes on each card. These measurements cover the contributor's builds. The integrated
+[shared pool](../inkling2.md#shared-kv-page-pool) uses a single budget and the engine's queue.
 
 ## Send a report
 

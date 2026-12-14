@@ -27,7 +27,9 @@ attaches Jason Titus's loop adapter, which runs blocks 24-35 a second time a tok
   and the later blocks rank only inside those: once a query sees more than 2,048 blocks they read
   and score only the kept blocks' keys and select among their scores (four consecutive prompt
   positions share one list of the blocks any of them keeps), which gives the selection of scoring
-  every position. The MoE routes each token to 6 of 384 experts
+  every position. Where a decode call's rows leave the card's multiprocessors idle, a row's
+  selection runs in parts of its own CTAs, the last to finish choosing among the parts' best (the
+  same blocks one CTA per row chooses). The MoE routes each token to 6 of 384 experts
   (sqrt-softplus scores, SwiGLU of width 2304 with its gate clamped at 10 and its up projection
   within ±10) beside a shared expert. Blocks 1 and 14 add Engram rows, the 2- to 4-grams ending
   at each position hashed into a table and gated by the stream. A 129,280-token head.
@@ -87,9 +89,10 @@ attaches Jason Titus's loop adapter, which runs blocks 24-35 a second time a tok
   probabilities are plain decoding's.
 - **Speculative decoding by context lookup.** Without `--spec`, `--lookup-ngram N` proposes what
   followed the last N tokens' earlier occurrence in the sequence (up to `--lookup-draft-tokens`, 3
-  by default, at most 7): the occurrence the sequence was already copying while it still matches, else
-  the newest, and the target verifies the proposal in one pass of decode rows; the output
-  is the one plain decoding gives.
+  by default, at most 7): the occurrence the sequence was already copying while it still matches,
+  for 64 tokens past an edit the nearest occurrence of its last four tokens within 64 positions of
+  that copy, else the newest, and the target verifies the proposal in one pass of decode rows; the
+  output is the one plain decoding gives.
 - **Expert residency.** The routed experts stay on the GPU, in pinned host memory or in the
   artifact's files ([below](#expert-residency)); host memory is the residency to use. With host
   experts, CPU threads compute a share of a decode call's missing experts while the GPU copies the
@@ -229,6 +232,9 @@ Its text and vision objects are the same bytes as with the STQ drafter; the file
 129,946,453,248 bytes (121.0 GiB).
 
 ## Running
+
+To change the number of routed experts per token, see
+[experimental MoE routing](cli.md#experimental-moe-routing).
 
 Three artifacts are published: the model, with the STQ drafter and the vision tower, as
 [WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-v3](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-v3),
@@ -728,7 +734,8 @@ keeps instead of prefilling those tokens again:
   (or `--host-cache-mib`) sets the store.
 - **Shared prefixes.** A prompt chunk also ends where the frontend marks a prefix other requests
   share (the end of the leading system messages, of the tool declarations, a declared cache
-  boundary), and the state there goes to an image too. That end also ends a prompt span, so the
+  boundary), and the state there goes to an image too. A waiting prompt can take a longer
+  matching image before its first chunk. That boundary also ends a prompt span, so the
   first prompt with such a prefix copies or reads the experts once more than a prompt without it.
   Flash-Next keeps the state inside its span instead; here a span keeps one state, the one its
   prefill tail and drafter taps are planned for (`state_at`), and a second one is not
@@ -1048,6 +1055,25 @@ every visible position, and now score only the blocks that block 20 keeps; a cel
   0.4%: scoring the whole context was a small part of a prompt chunk's time.
 - **Decode** after the long prompts rose by 0.3 to 4.2% per run. The short answer never sees more
   than 2,048 blocks, so its difference of -1.1 to +2.0% between the builds is the spread of runs.
+- **Outputs.** Both builds produced the same tokens in every run.
+
+December 12, 2026, one RTX 3090 (RunPod, CUDA 13.4 build), the Coder IQ2_XXS build with experts in
+pinned RAM, `--no-ngram-table`, `--max-context 262144`, greedy, a 195,159-token prompt and its
+159-token summary; one CTA a row (a lab switch) against the selections in parts, a cold run and two
+from the prefix cache:
+
+| selection of a decode row | prefill | decode, cold | decode, cached |
+|---|---:|---:|---:|
+| one CTA | 1,355.6 tok/s | 29.98 tok/s | 35.42, 36.71 tok/s |
+| in parts | 1,355.3 tok/s | 31.23 tok/s | 36.80, 38.36 tok/s |
+
+- **Decode** rose by 3.9 to 4.5%; prefill, whose rows fill the card, did not change.
+- **The selections alone** (the same card, one query): block 20's 2,048 candidate blocks of 25,000
+  (200,000 positions) 102.3 → 70.7 µs, of 125,000 (1,000,000 positions) 474.1 → 122.9 µs; its 512
+  of 200,000 positions 390.1 → 79.9 µs, of 1,000,000 1,640.4 → 132.1 µs; the later blocks' 512 of
+  their 16,384 listed positions 42.0 → 35.8 µs. A row that would split into fewer than three parts
+  stays one CTA: block 20's candidates at 65,536 positions took 47.1 µs in two parts against
+  38.9 µs in one.
 - **Outputs.** Both builds produced the same tokens in every run.
 
 ### Coder build

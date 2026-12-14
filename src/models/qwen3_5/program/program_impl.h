@@ -4,6 +4,7 @@
 #include "models/qwen3_5/program/storage/kvmem_snapshot.h"
 #include "kvmem/query_policy.hpp"
 #include "runtime/contract/grammar_masks.h"
+#include "runtime/contract/lookup_draft.h"
 #include "runtime/contract/mtp_adaptive.h"
 #include "models/qwen3_5/program/internal.h"
 
@@ -816,7 +817,7 @@ struct SequenceState {
     std::array<TokenId, qwen3_5::kMtpDecodeMaximumDrafts> mtp_drafts{};
     std::uint32_t mtp_draft_count = 0;
     // runtime::lookup_draft's copy source, as its distance from the end of `ledger`.
-    std::size_t lookup_lag = 0;
+    runtime::LookupCursor lookup_cursor;
     // The initial drafts are still on their way from the device (settle_initial_drafts).
     bool mtp_drafts_pending       = false;
     bool tail_hidden_valid        = false;
@@ -860,6 +861,7 @@ struct SharedPrefixSlot {
 // Request/round control is not retained with a reusable SequenceState. A later concurrent Engine
 // gives every occupied request slot its own instance of this state.
 struct RequestControl {
+    runtime::LookupIndex lookup_index;
     std::unique_ptr<NgramProposer> ngram;
     // The build of `ngram` until its first proposal takes it.
     std::shared_ptr<NgramIndexBuild> ngram_build;
@@ -971,6 +973,7 @@ struct RequestControl {
     // the request survives into the lane's next one: its grammar, its tool-open ban, and its
     // logprob switch belong to the request, whichever admission path installs the next.
     void retire() noexcept {
+        lookup_index.reset();
         prefill.reset();
         ngram_build.reset();
         lifecycle            = Lifecycle::Empty;
@@ -1472,6 +1475,8 @@ public:
     // Present under adaptive MTP with a masked drafter: picks the width of each round without a
     // copy, the draft window or its half.
     std::optional<MaskedWidthController> masked_controller;
+    // Under MTP: whether a round of that many rows drafts or runs as an ordinary round.
+    runtime::BatchSpeculationGate batch_gate;
     TokenId* host_tokens = nullptr;
     // The round's logprob records, [row, column]; a returned round's span points here until the
     // Engine commits it. The host copy of the device gather lands in logprobs_host, and
@@ -1875,7 +1880,8 @@ private:
     // Builds the lane from the staged, Device-resident source.
     [[nodiscard]] StartResult hybrid_activate(HybridMaterializationTransaction& transaction);
     void hybrid_abort_materialization(HybridMaterializationTransaction& transaction) noexcept;
-    [[nodiscard]] bool hybrid_make_room(std::uint32_t text_pages, std::uint32_t backend_pages);
+    [[nodiscard]] bool hybrid_make_room(std::uint32_t text_pages, std::uint32_t backend_pages,
+                                        bool admission);
     // The backend KV frontier restored with a snapshot at `frontier` (MTP trails by one token).
     [[nodiscard]] std::uint32_t hybrid_backend_frontier(std::uint32_t frontier) const noexcept;
     // Inserts every newly committed full block of the lane's sequence into the tree, then

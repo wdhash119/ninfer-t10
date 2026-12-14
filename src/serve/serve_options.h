@@ -124,6 +124,8 @@ struct ServeOptions {
     std::optional<std::uint64_t> expert_cache_bytes;
     HybridExpertOptions hybrid_experts;
     NgramTableOptions ngram_table;
+    // Inkling 2 full-attention KV pool. Zero retains the per-sequence layout.
+    std::uint32_t kv_page_budget_mib = 0;
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     bool kv_cache_automatic                = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
@@ -145,6 +147,8 @@ struct ServeOptions {
     VisionResidency vision_residency       = VisionResidency::Resident;
     std::uint32_t cpu_vision_idle_seconds = 300; // 0: retain lazily loaded Qwen CPU Vision weights
     std::uint32_t vision_max_merged_tokens = 16384;
+    bool vision_adaptive_video                  = false;
+    bool vision_embedding_cache                 = false;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
     bool lm_head_q4         = false;
@@ -187,6 +191,9 @@ struct ServeOptions {
     [[nodiscard]] bool router() const noexcept { return models_dir || models_preset; }
     bool mlp_a8_decode      = false;
     bool prefill_a8         = true;
+    bool fp8_fuse_rmsnorm   = false;
+    bool fp8_fuse_gated_norm = false;
+    bool ada_fp8             = false;
     bool nvfp4_w4a8_int     = false;
     bool nvfp4_w4a16        = false;
     bool prefill_cublas     = false;
@@ -256,7 +263,8 @@ struct ServeOptions {
     // tool_constraints field. Only tool-carrying requests are upgraded; an explicit request
     // field still wins. Nullopt keeps the native automatic default.
     std::optional<ToolConstraintMode> default_tool_constraints;
-    bool concurrent_prefill = false; // admit to free lanes while other requests prefill
+    std::vector<std::string> banned_scripts;
+    bool concurrent_prefill = true; // admit to free lanes while other requests prefill
     // --recover-invariant-failures: a worker logic_error fails the active requests, not the Engine.
     bool recover_invariant_failures = false;
     // --unconstrained-response-format: without structured_output, generate a JSON or JSON Schema

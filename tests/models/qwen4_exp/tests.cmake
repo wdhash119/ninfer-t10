@@ -3,6 +3,9 @@ ninfer_add_test(ninfer_qwen4_exp_shared_kv_test STANDALONE
   LIBRARIES ninfer_model_runtime)
 set_tests_properties(ninfer_qwen4_exp_shared_kv_test PROPERTIES SKIP_RETURN_CODE 77)
 
+ninfer_add_test(ninfer_qwen4_exp_verification_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_verification.cpp")
+
 ninfer_add_test(ninfer_qwen4_exp_ngram_hash_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_hash.cpp"
   LIBRARIES ninfer_model_loading)
@@ -125,3 +128,10 @@ ninfer_add_test(ninfer_qwen4_exp_expert_stream_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_stream.cpp"
   LIBRARIES ninfer_model_runtime)
 set_tests_properties(ninfer_qwen4_exp_expert_stream_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_qwen4_exp_streamed_kv_policy_test
+  STANDALONE SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_streamed_kv_policy.cpp"
+  LIBRARIES ninfer_core ninfer::json)
+
+ninfer_add_test(ninfer_qwen4_exp_kv_pages_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_pages.cpp")

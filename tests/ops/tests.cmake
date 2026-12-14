@@ -196,6 +196,10 @@ ninfer_add_op_test(ninfer_prepare_masked_block_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prepare_masked_block.cpp"
   LIBRARIES ninfer_ops)
 
+ninfer_add_op_test(ninfer_dmtp_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dmtp.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_dspine_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspine.cpp"
   LIBRARIES ninfer_ops)
@@ -203,6 +207,9 @@ ninfer_add_op_test(ninfer_dspine_test
 ninfer_add_op_test(ninfer_sparse_moe_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_moe.cpp"
   LIBRARIES ninfer_ops)
+add_test(NAME ninfer_sparse_moe_variable_test
+  COMMAND ninfer_tests ninfer_sparse_moe_test --variable)
+set_tests_properties(ninfer_sparse_moe_variable_test PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME ninfer_sparse_moe_streaming_test
   COMMAND ninfer_tests ninfer_sparse_moe_test --streaming)
 set_tests_properties(ninfer_sparse_moe_streaming_test PROPERTIES SKIP_RETURN_CODE 77)
@@ -256,6 +263,13 @@ ninfer_add_op_test(ninfer_attn_input_proj_fused_rmsnorm_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_attn_input_proj_fused_rmsnorm.cpp"
   LIBRARIES ninfer_ops)
 set_tests_properties(ninfer_attn_input_proj_fused_rmsnorm_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# The FP8 A8 route with the producer RMSNorm folded into the quantizer, byte-exact against the
+# standalone norm + A8 route and the separate quantizer's planes.
+ninfer_add_op_test(ninfer_attn_input_proj_fused_rmsnorm_fp8_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_attn_input_proj_fused_rmsnorm_fp8.cpp"
+  LIBRARIES ninfer_ops)
+set_tests_properties(ninfer_attn_input_proj_fused_rmsnorm_fp8_test PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_op_test(ninfer_gdn_input_proj_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_input_proj.cpp"

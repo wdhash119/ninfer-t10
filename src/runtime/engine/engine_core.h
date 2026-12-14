@@ -329,6 +329,10 @@ public:
                 throw std::invalid_argument(
                     "bad_words require an Engine started with structured_output");
             }
+            if (!member.options.execution.banned_scripts.empty() && !structured_output_) {
+                throw std::invalid_argument(
+                    "banned_scripts require an Engine started with structured_output");
+            }
             if (member.pending_deadline == Clock::time_point{}) {
                 member.pending_deadline = submitted + pending_timeout_;
             }
@@ -390,8 +394,8 @@ public:
                 auto output = instance_.frontend.make_output_session(
                     member.prompt, options.stop, options.output, options.execution.thinking,
                     options.execution.structured_output, options.execution.bad_words,
-                    options.tool_choice);
-                if (!options.execution.bad_words.empty() && !structured_output_) {
+                    options.execution.banned_scripts, options.tool_choice);
+                if ((!options.execution.bad_words.empty() || !options.execution.banned_scripts.empty()) && !structured_output_) {
                     throw std::invalid_argument(
                         "bad_words require an Engine started with structured_output");
                 }

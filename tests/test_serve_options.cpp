@@ -984,7 +984,12 @@ int run_serve_option_tests() {
                           "server did not preserve --spec dspark --draft-min-p");
     }
     {
-        // A DSpine drafter: the artifact --draft-model names beside --spec dspine, nowhere else.
+        const auto dmtp = parse({"ninfer-serve", "model.ninfer", "--draft-model", "d.ninfer",
+                                 "--spec", "dmtp"}).speculative;
+        failures += check(dmtp.backend == ninfer::SpeculativeBackend::DMtp &&
+                              dmtp.draft_tokens == 7 && dmtp.draft_model == "d.ninfer" &&
+                              dmtp.ngram_draft_tokens == 0,
+                          "DMTP must propose one MTP token and six masked tokens by default");
         const auto spine = parse({"ninfer-serve", "model.ninfer", "--spec", "dspine",
                                   "--draft-model", "drafter.ninfer", "--draft-tokens", "7",
                                   "--draft-min-p", "0.3"}).speculative;
@@ -993,6 +998,9 @@ int run_serve_option_tests() {
                               spine.draft_min_p == 0.3F && spine.ngram_draft_tokens == 0,
                           "server did not preserve --spec dspine");
         for (const auto& args : std::vector<std::vector<std::string>>{
+                 {"--spec", "dmtp"},
+                 {"--spec", "dmtp", "--draft-model", "d.ninfer", "--draft-tokens", "1"},
+                 {"--spec", "dmtp", "--draft-model", "d.ninfer", "--draft-tokens", "8"},
                  {"--spec", "dspine", "--draft-tokens", "7"},
                  {"--spec", "dspine", "--draft-model", "d.ninfer"},
                  {"--spec", "dspine", "--draft-model", "d.ninfer", "--draft-tokens", "16"},
@@ -1009,23 +1017,23 @@ int run_serve_option_tests() {
     {
         // A context lookup's rounds take a width of their own; --draft-tokens is a drafter's.
         const auto lookup = parse({"ninfer-serve", "model.ninfer", "--lookup-ngram", "4",
-                                   "--lookup-draft-tokens", "12"}).speculative;
+                                   "--lookup-draft-tokens", "63"}).speculative;
         failures += check(lookup.backend == ninfer::SpeculativeBackend::None &&
-                              lookup.lookup_ngram == 4 && lookup.lookup_draft_tokens == 12 &&
+                              lookup.lookup_ngram == 4 && lookup.lookup_draft_tokens == 63 &&
                               lookup.draft_tokens == 0,
                           "server refused or lost a context lookup's --lookup-draft-tokens");
         for (const std::vector<std::string>& args :
              {std::vector<std::string>{"--draft-tokens", "5"},
               std::vector<std::string>{"--lookup-ngram", "4", "--draft-tokens", "5"},
               std::vector<std::string>{"--lookup-draft-tokens", "5"},
-              std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "16"}}) {
+              std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "64"}}) {
             std::vector<std::string> full{"ninfer-serve", "model.ninfer"};
             full.insert(full.end(), args.begin(), args.end());
             bool rejected = false;
             try { (void)parse(full); } catch (const std::invalid_argument&) { rejected = true; }
             failures += check(rejected, "server accepted --draft-tokens without --spec, "
                                         "--lookup-draft-tokens without --lookup-ngram or a lookup "
-                                        "width past 15");
+                                        "width past 31");
         }
     }
     failures += check(parse({"ninfer-serve", "model.ninfer"}).embedding_residency ==
@@ -1068,6 +1076,11 @@ int run_serve_option_tests() {
                           parse({"ninfer-serve", "model.ninfer", "--kv-resident", "all"})
                                   .kv_resident_positions == 0U,
                       "server did not preserve --kv-resident");
+    failures += check(
+        parse({"ninfer-serve", "model.ninfer", "--kv-page-budget", "150"}).kv_page_budget_mib ==
+                150 &&
+            parse({"ninfer-serve", "model.ninfer"}).kv_page_budget_mib == 0,
+        "Inkling KV pages must be opt-in");
     for (const auto* value : {"0", "nan", "auto1"}) {
         bool rejected = false;
         try { (void)parse({"ninfer-serve", "model.ninfer", "--kv-resident", value}); }
@@ -1173,6 +1186,13 @@ int run_serve_option_tests() {
                           !parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3"})
                                .speculative.automatic,
                       "server did not leave the backend to the Engine only without --spec");
+    {
+        const auto forced = parse({"ninfer-serve", "model.ninfer", "--experts-per-token", "1",
+                                   "--expert-token-alpha", "--no-expert-token-alpha"});
+        failures += check(forced.hybrid_experts.experts_per_token == 1 &&
+                              !forced.hybrid_experts.token_alpha,
+                          "server lost the route count or ignored the normalization switch");
+    }
     for (const auto* share : {"0", "0.5", "1"}) {
         failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-residency", "host",
                                  "--expert-dma-share", share}).hybrid_experts.dma_share == std::stof(share),
@@ -1414,11 +1434,11 @@ int run_serve_option_tests() {
                       "the cuBLAS prefill route or context lookup is on by default in serving");
     const ServeOptions route =
         parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3",
-               "--lookup-ngram", "5", "--lookup-draft-tokens", "12", "--prefill-cublas",
+               "--lookup-ngram", "5", "--lookup-draft-tokens", "63", "--prefill-cublas",
                "--no-prefill-cublas-projections"});
     const ninfer::EngineOptions route_engine = make_engine_options(route);
     failures += check(route_engine.speculative.lookup_ngram == 5 &&
-                          route_engine.speculative.lookup_draft_tokens == 12 &&
+                          route_engine.speculative.lookup_draft_tokens == 63 &&
                           route_engine.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
                           route_engine.speculative.draft_tokens == 3,
                       "--lookup-ngram or its width did not reach the Engine options next to --spec");
@@ -2458,6 +2478,7 @@ int run_serve_option_tests() {
                                         "--auto-long-anchors",
                                         "--auto-prefix-grid",
                                         "--auto-save-evicted",
+                                        "--banned-script",
                                         "--branch-anchors",
                                         "--cache-tap-ladder",
                                         "--cache-tap-min-gap",
@@ -2591,6 +2612,7 @@ int run_serve_option_tests() {
                                         "--value-aware-demote",
                                         "--vision",
                                         "--vision-cpu",
+                                        "--vision-adaptive-video",
                                         "--vision-max-merged",
                                         "--vision-offload",
                                         "--vision-residency",
@@ -2778,6 +2800,19 @@ int run_serve_option_tests() {
                    "--vision-max-merged", "12288"});
         failures += check(overlay.vision_residency == ninfer::VisionResidency::Overlay,
                           "--vision-residency overlay did not select overlay residency");
+        const auto adaptive =
+            parse({"ninfer-serve", "model.ninfer", "--vision", "--vision-adaptive-video"});
+        const auto embeddings = parse(
+            {"ninfer-serve", "model.ninfer", "--vision", "--vision-embedding-cache"});
+        failures += check(embeddings.vision_embedding_cache && !overlay.vision_embedding_cache,
+                          "Vision embedding caching must be explicit");
+        bool cache_without_vision = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--vision-embedding-cache"});
+        } catch (const std::exception&) { cache_without_vision = true; }
+        failures += check(cache_without_vision, "Vision embedding cache needs Vision");
+        failures += check(adaptive.vision_adaptive_video && !overlay.vision_adaptive_video,
+                          "adaptive video must be explicit opt-in");
         failures += check(overlay.vision_max_merged_tokens == 12288U,
                           "--vision-max-merged did not set the merged-token budget");
         const ServeOptions resident = parse({"ninfer-serve", "model.ninfer", "--vision"});
@@ -2833,10 +2868,16 @@ int run_serve_option_tests() {
         } catch (const std::invalid_argument&) { cpu_without_vision_rejected = true; }
         failures += check(cpu_without_vision_rejected,
                           "--vision-residency cpu without --vision was accepted");
-        failures += check(parse({"ninfer-serve", "model.ninfer", "--concurrent-prefill"})
+        failures += check(ninfer::EngineOptions{}.concurrent_prefill &&
+                              make_engine_options(parse({"ninfer-serve", "model.ninfer"}))
                                   .concurrent_prefill &&
-                              !parse({"ninfer-serve", "model.ninfer"}).concurrent_prefill,
-                          "--concurrent-prefill was not an off-by-default switch");
+                              !make_engine_options(parse({"ninfer-serve", "model.ninfer",
+                                                         "--no-concurrent-prefill"}))
+                                   .concurrent_prefill &&
+                              make_engine_options(parse({"ninfer-serve", "model.ninfer",
+                                                        "--concurrent-prefill"}))
+                                  .concurrent_prefill,
+                          "concurrent prefill must default to on and respect both switches");
         failures += check(parse({"ninfer-serve", "model.ninfer", "--recover-invariant-failures"})
                                   .recover_invariant_failures &&
                               !parse({"ninfer-serve", "model.ninfer"}).recover_invariant_failures,
@@ -3065,6 +3106,23 @@ int run_serve_option_tests() {
         } catch (const std::invalid_argument&) { unconstrained_with_structured_rejected = true; }
         failures += check(unconstrained_with_structured_rejected,
                           "--unconstrained-response-format was accepted with --structured-output");
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--structured-output",
+                                 "--banned-script", "cjk", "--banned-script", "Cyrl"})
+                                  .banned_scripts ==
+                              std::vector<std::string>{"Bopomofo", "Cyrillic", "Han", "Hangul",
+                                                       "Hiragana", "Katakana"},
+                          "--banned-script was not normalized");
+        for (const std::vector<std::string>& refused :
+             {std::vector<std::string>{"ninfer-serve", "model.ninfer", "--banned-script", "Han"},
+              std::vector<std::string>{"ninfer-serve", "model.ninfer", "--structured-output",
+                                       "--banned-script", "Common"}}) {
+            bool rejected = false;
+            try {
+                (void)parse(refused);
+            } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "--banned-script accepted without --structured-output "
+                                        "or with Common");
+        }
         failures += check(parse({"ninfer-serve", "model.ninfer", "--structured-output"})
                                   .structured_output_instruction &&
                               !parse({"ninfer-serve", "model.ninfer", "--structured-output",

@@ -30,6 +30,8 @@ struct ResolvedExecutionOptions {
     StructuredOutputOptions structured_output;
     // ExecutionOptions::bad_words as text::normalize_bad_words() returns them.
     std::vector<std::string> bad_words;
+    // ExecutionOptions::banned_scripts as text::normalize_banned_scripts() returns them.
+    std::vector<std::string> banned_scripts;
     std::shared_ptr<text::GrammarState> grammar;
     // Default tool_choice none may name the one vocabulary id the sampler must not emit.
     std::optional<TokenId> suppressed_tool_open;

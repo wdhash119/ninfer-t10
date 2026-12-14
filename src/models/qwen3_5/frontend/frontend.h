@@ -8,6 +8,7 @@
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/registry.h"
 #include "runtime/contract/request.h"
+#include "runtime/contract/vision_embedding_cache.h"
 
 #include <array>
 #include <cstddef>
@@ -38,6 +39,7 @@ struct FrontendOptions {
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing instead of being rejected. Zero leaves the artifact's pixel ceilings.
     std::uint32_t vision_max_merged_tokens = 16384;
+    bool vision_adaptive_video             = false;
     // End-of-thinking message injected when a request hits its thinking budget. Empty
     // preserves the built-in canonical control suffix; a message lacking the canonical
     // </think> close serialization gets it appended at startup.
@@ -153,13 +155,26 @@ public:
     // and its typed readout.
     [[nodiscard]] TokenLogprob token_logprob(const runtime::RawTokenLogprob& raw) const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
+    // Borrowed from the model frontend; the executor does not own it.
+    [[nodiscard]] runtime::VisionEmbeddingCache* vision_embedding_cache() const noexcept;
     [[nodiscard]] OutputSession
     make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,
                         const OutputOptions& output               = {},
                         const ThinkingControlOptions& thinking    = {},
                         const StructuredOutputOptions& structured = {},
                         std::span<const std::string> bad_words    = {},
+                        std::span<const std::string> banned_scripts = {},
                         const ToolChoice& tool_choice = {}) const;
+    [[nodiscard]] OutputSession
+    make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,
+                        const OutputOptions& output,
+                        const ThinkingControlOptions& thinking,
+                        const StructuredOutputOptions& structured,
+                        std::span<const std::string> bad_words,
+                        const ToolChoice& tool_choice) const {
+        return make_output_session(prompt, caller_stop, output, thinking, structured,
+                                   bad_words, std::span<const std::string>{}, tool_choice);
+    }
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept;
     // Publishes the resolved long-anchor count. Startup builds the frontend before the sequence

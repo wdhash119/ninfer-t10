@@ -68,7 +68,7 @@ Hybrid mode configures itself: the only capacity a deployment chooses is `--host
 | §7.7 endpoint snapshots at finish and consistent abort | implemented; a turn ended by a stop string publishes the state from where the match began; the catalog returns the sequence to that state before Finish |
 | §6.2 cost model | implemented: the Engine's context-cost coefficients (prefill and Host-to-Device transfer) rank sources and value snapshots |
 | §5.5 persistence across restarts | implemented (opt-in `--prefix-cache-file`) |
-| §12.2 in-flight prefix coalescing | implemented: requests sharing a new prefix with a lane still prefilling wait for its snapshot at the divergence instead of prefilling the prefix again; in this line a request is admitted while another prefills with `--concurrent-prefill`, or without it only while every staged prefill is a last chunk that can share a pass, so coalescing needs the option |
+| §12.2 in-flight prefix coalescing | implemented: requests sharing a new prefix with a lane still prefilling wait for its snapshot at the divergence instead of prefilling the prefix again; concurrent prefill admits requests during an active prefill by default. With `--no-concurrent-prefill`, admission during prefill requires that every staged prompt has only a shareable last chunk left |
 | reuse-loss attribution | implemented: the request log's `materialization` record carries `cached_prefix_tokens` (longest cached block prefix, reusable or not), and `restored_host_bytes` |
 | §7.2 in-pass exact taps | implemented for text chunks on one device without a masked drafter, up to four a chunk; vision chunks, tensor parallelism and DFlash/DFlash2 split the chunk at the tap. Ternary Bonsai 2 27B on an RTX 4090: a 213-token first prompt with a system-block tap prefilled in 47.1 ms instead of 52.8 (47.5 instead of 53.3 with MTP) |
 | §11.2 KV transfer Op | copy-engine path only (`cudaMemcpy2DAsync` runs over consecutive pages and slabs) |
@@ -944,6 +944,12 @@ longer complete on the Device, so Host eviction (§9.3) deleted the snapshot ins
 Device copy. A larger Host tier backs more tails, which this list consumes first, so a rotation
 of conversations resuming from slot snapshots reused fewer prompt tokens with 4 GiB than with
 2 GiB (the numbers are in §9.3).
+
+Only request admission can reclaim the last pages held by slot images. Its quote counts unpinned
+slot tails alongside the two lists and excludes the path and tail it will pin. After both lists
+are empty, admission releases an unpinned slot image with its tail, preferring a superseded image,
+then one whose image and tail both have Host copies, then the least valuable remaining image.
+Copying a new tap tail does not displace a slot image this way.
 
 ### 9.2 Device snapshot slots
 

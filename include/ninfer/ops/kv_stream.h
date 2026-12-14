@@ -17,8 +17,8 @@ namespace ninfer::ops {
  * block, every KV head, every plane of the storage -- with the residency map below in device
  * memory at fixed addresses, which captured graphs keep.
  *
- * The host copy is laid out as a resident layer with the identity block table: planes
- * [leading, 64, heads, pages], logical page i at page i, which kv_cache_append writes. The pool's
+ * The host copy is laid out as a resident layer with an optional block table (identity when absent): planes
+ * [leading, 64, heads, pages], in the order kv_cache_append writes through the table. The pool's
  * planes are [leading, 4, heads, slots] and the map's `table` is its block table: block b lives in
  * slot table[b], or nowhere (-1). sparse_softmax_attention reads the pool through that table.
  *
@@ -66,7 +66,7 @@ struct KvStreamMap {
 void kv_stream_reset(const KvStreamMap& map, cudaStream_t stream);
 
 // See above. `selected` I32 [512, tokens] and `counts` I32 [tokens] are the indexer's blocks,
-// `first_position` a device I32 word; `host` the host copy (identity layout), `pool` the device
+// `first_position` a device I32 word; `host` the host copy, `pool` the device
 // pool (its block_table the map's table). Capturable: every size it launches with is fixed.
 void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
                        const Tensor& selected, const Tensor& counts, const PagedKVLayerView& host,
@@ -75,6 +75,21 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
 // Evicts the resident blocks among [first_block, end_block).
 void kv_stream_evict(const KvStreamMap& map, std::int32_t first_block, std::int32_t end_block,
                      cudaStream_t stream);
+
+// Whether the current device prefers the page copy for this history and query count.
+[[nodiscard]] bool kv_stream_selective_stage(KvCacheStorage storage, std::int32_t heads,
+                                             std::uint32_t history, std::int32_t queries);
+
+// Copy only the 64-position logical pages referenced by a call's selected
+// four-position blocks and incomplete blocks. The staging copy uses identity order.
+// Host KV includes the current append and can use a larger pool. Up to 1024 consecutive
+// queries. Unselected pages are unspecified. Capturable. The visited array is aligned device
+// scratch of kv_stream_visited_bytes(pages) bytes, cleared on every call.
+[[nodiscard]] std::size_t kv_stream_visited_bytes(std::int32_t pages);
+void kv_stream_stage_selected(const Tensor& first_position, const Tensor& selected,
+                              const Tensor& counts, const PagedKVLayerView& host,
+                              const PagedKVLayerView& staging, void* visited,
+                              cudaStream_t stream);
 
 struct KvStreamCounters {
     std::uint64_t calls = 0, lookups = 0, copies = 0;

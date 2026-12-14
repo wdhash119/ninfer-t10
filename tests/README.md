@@ -56,6 +56,12 @@ added up to tens of GB. Each test keeps its name as a program in the bundle and 
 own process under CTest. Run one by hand with `build/tests/ninfer_tests <name> [args...]`;
 `ninfer_tests --list` prints the names. `ninfer_jinja_test` and
 `ninfer_artifact_materialization_test` stay standalone because Python tests invoke them by path.
+`ninfer_artifact_selected_upload_stress_test` runs that standalone binary with `--selected-stress`:
+256 rounds of selected uploads with alignment padding and panel layouts, checked byte-for-byte
+against Host selection and an independent CPU permutation. It guards the default-stream memset
+versus nonblocking-upload race. The ordinary materialization case also covers a transcode-only
+rank's zero tail. Build `ninfer_artifact_materialization_test` explicitly for focused changes;
+building the bundle alone does not rebuild this standalone test.
 A test's helpers and entry function must be internal (anonymous namespace) so that programs do not
 collide at link time. The mechanism is `cmake/NinferBundles.cmake`.
 `ops/op_tester.h` and `ops/op_check.h` own only reusable device/guard and comparison mechanics.
@@ -309,6 +315,10 @@ NINFER_FLASH_NEXT_DEVICES=0,1 \
   ctest --test-dir build -R '^ninfer_qwen4_exp_engine_real$' --output-on-failure
 ```
 
+`NINFER_FLASH_NEXT_PLAIN_BATCH=1` compares 16 simultaneous greedy requests with their solo
+outputs on a Qwen4-35B-A3B GGUF conversion with GPU experts on device 0.
+`NINFER_FLASH_NEXT_DMTP=/path/to/dmtp.ninfer` checks a Qwen4-35B-A3B target with MTP on GPU 0.
+It compares two overlapping requests across the sliding window with plain greedy decoding.
 `NINFER_FLASH_NEXT_CACHE_ONLY=1` runs the image spill/restore/isolation regression alone.
 `NINFER_FLASH_NEXT_MEDIA_ONLY=1` runs the media prompt cache regression alone (needs an artifact
 with Vision): a follow-up turn resumes past its image without encoding it again, a new image is
@@ -327,10 +337,20 @@ encoded, and the three again beside a text prompt of four chunks;
 `NINFER_FLASH_NEXT_VISION_TOKENS` sets the tokens each decodes (24), `NINFER_FLASH_NEXT_EXPERTS`
 places the experts and
 `NINFER_FLASH_NEXT_VISION_TENSOR_PARALLEL=1` divides the model over `NINFER_FLASH_NEXT_DEVICES`
-(stages otherwise). `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1` runs any check without the n-gram table,
+(stages otherwise). On one device `NINFER_FLASH_NEXT_VISION_STREAM_KV=1` compares the towers
+with 16,384 resident KV positions at a 32,768 context. The streamed tower shares the staging
+copy's storage with device experts. `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1` runs any check without the n-gram table,
 for checks that compare two runs of one model.
-`NINFER_FLASH_NEXT_SHARED_ONLY=1` runs the shared-prefix regression alone (the full run runs it
-last but one): a second conversation with the first one's 1,100-token system message resumes from
+`NINFER_FLASH_NEXT_SHARED_ONLY=1` runs the shared-prefix tests. After a system prompt is cached,
+four requests arrive together with the same new passage. Three must resume from the passage,
+and the Engine must count each reused token once per request. Each greedy answer must match
+a serial request with an empty cache and the same prefill boundaries. A request that disables
+reuse must read no prefix and leave no cached session. Four agent prompts also share a passage
+inside an unmarked message. Both groups check greedy tokens against independent serial answers and count the duplicate
+KV positions saved.
+Set `NINFER_FLASH_NEXT_SHARED_STREAM=1` for the four-sequence test with streamed KV
+(32,768 positions, 16,384 resident). In the single-sequence test,
+a second conversation with the first one's 1,100-token system message resumes from
 the state kept at its end and decodes as on a fresh Engine, and with host or disk experts on one
 device (`NINFER_FLASH_NEXT_EXPERTS`, `NINFER_FLASH_NEXT_DEVICES=0`) the first prompt's step passes
 the system message's end instead of ending there, its question being wider than a narrow chunk;
@@ -342,7 +362,8 @@ of three chunks prefills with `--tensor-parallel` over those devices and decodes
 first is that of the same devices as pipeline stages wherever theirs leads by more than 0.1. Native
 experts refuse tensor parallelism; the test then reports the refusal.
 `NINFER_FLASH_NEXT_CONFIDENCE_ONLY=1` runs the draft-confidence checks alone, one request at a time
-on GPU 0 with host experts; `NINFER_FLASH_NEXT_CONFIDENCE_BATCHED=1` adds three concurrent requests
+on GPU 0 with host experts (with Qwen4-35B-A3B also one with device experts, which must take their
+own automatic width and floor and draft); `NINFER_FLASH_NEXT_CONFIDENCE_BATCHED=1` adds three concurrent requests
 whose rows verify at their own widths (with logprobs, at the round's width), with host experts when
 `NINFER_FLASH_NEXT_DEVICES` names one device and resident on two. Each request is reported as SAME
 or DIFF against plain batched decoding: with host experts a verification of more than eight columns

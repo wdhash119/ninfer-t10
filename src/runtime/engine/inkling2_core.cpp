@@ -1,4 +1,5 @@
 #include "runtime/engine/inkling2_core.h"
+#include "runtime/engine/prefill_policy.h"
 
 #include "artifact/formats.h"
 #include "artifact/reader.h"
@@ -6,6 +7,7 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/pinned_memory.h"
+#include "core/paged_kv_page.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/expert_profile.h"
@@ -209,6 +211,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     models::inkling2::LoadOptions load{.artifact          = options.artifact_path,
+                                    .experts_per_token = hybrid.experts_per_token,
                                     .experts           = options.expert_residency,
                                     .expert_host_bytes = options.hybrid_experts.host_bytes,
                                     .vision            = vision,
@@ -274,6 +277,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.kv_cache      = options.kv_cache;
+    executor.paged_kv_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.loop_kv       = options.loop_kv;
     executor.loop_cd_omega = options.loop_depth.cd_omega.value_or(0.0F);
     executor.loop_cd_mode  = options.loop_depth.cd_mode;
@@ -624,6 +628,8 @@ struct Inkling2Core::Request {
     // message (checkpoint_at, MessageCheckpoint), ascending and below anchor_at: a prompt chunk
     // ends at each, and the state there goes to the store for them.
     std::vector<std::uint32_t> shared_at;
+    // Last image publication considered before the first prompt step.
+    std::uint64_t seen_publication = 0;
     std::uint32_t checkpoint_at = 0;
     // Where the prompt departs from what a sequence or the store held when it was admitted (0:
     // nowhere past what it reuses), and the state kept at the prompt step's end before it, among
@@ -638,6 +644,7 @@ struct Inkling2Core::Request {
     std::uint32_t reused       = 0;
     PrefixReusePath reuse_path = PrefixReusePath::Root;
     std::uint32_t prefilled    = 0;
+    runtime::LookupIndex lookup_index;
     bool decoding              = false;
     bool penalties             = false;
     bool post_thinking         = false;
@@ -680,7 +687,7 @@ struct Inkling2Core::Impl {
         // The pictures among fed and anchor (an image token does not tell one from another).
         std::vector<MediaMark> media, anchor_media;
         // runtime::lookup_draft's copy source, as its distance from the end of `fed`.
-        std::size_t lookup_lag = 0;
+        runtime::LookupCursor lookup_cursor;
         models::inkling2::SequenceSnapshot snapshot;
         // What `anchor` is: the prompt's turn closure, or its end where a next turn keeps it
         // (the rewrite checkpoint's response replay).
@@ -746,6 +753,8 @@ struct Inkling2Core::Impl {
     bool failed             = false;
     std::uint64_t next_id   = 1;
 
+    // Whether a step of that many requests, all drafting, runs a round or a plain step.
+    runtime::BatchSpeculationGate batch_gate;
     mutable std::mutex stats_mutex;
     RuntimeStats stats;
 
@@ -1270,6 +1279,7 @@ struct Inkling2Core::Impl {
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
+            if (instance.executor->paged_kv()) { instance.executor->reset(request->slot); }
             slot.fed.clear();
             slot.anchor.clear();
             slot.media.clear();
@@ -1348,6 +1358,7 @@ struct Inkling2Core::Impl {
     [[nodiscard]] std::uint32_t furthest_departure(const Request& r) const {
         std::uint32_t most = 0;
         for (const Slot& held : slots) {
+            if (held.request && !held.request->reusable) { continue; }
             most = std::max(most, departure(held.fed, held.media, r));
         }
         for (const auto& image : store.images()) {
@@ -1501,7 +1512,10 @@ struct Inkling2Core::Impl {
     // Sequence `s` holds nothing.
     void clear_session(std::uint32_t s) {
         instance.executor->reset(s);
-        Slot& slot = slots[s];
+        forget(slots[s]);
+    }
+
+    static void forget(Slot& slot) {
         slot.fed.clear();
         slot.anchor.clear();
         slot.media.clear();
@@ -1516,9 +1530,45 @@ struct Inkling2Core::Impl {
     }
 
     [[nodiscard]] std::uint32_t reuse(const Slot& slot, const Request& prompt) const {
-        if (!reuse_prefixes) { return 0; }
+        if (!reuse_prefixes || !prompt.reusable) { return 0; }
         return std::max(prefix_reuse(slot.fed, slot.media, prompt),
                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
+    }
+
+    // A speculative round can write beyond the last returned token. Cover that round too.
+    std::uint32_t grant(const Request& r) const {
+        const auto prompt = std::uint32_t(r.prompt_tokens.size());
+        const auto output = effective_output_capacity(r.options.execution.requested_output_tokens,
+                                                      max_context, prompt);
+        return std::uint32_t(std::min<std::uint64_t>(std::uint64_t(max_context) + 1,
+                                                     std::uint64_t(prompt) + output + drafts));
+    }
+
+    // Only busy lanes have irrevocable leases. An idle lane can move to the prefix store.
+    bool fits(const Request& r) const {
+        const auto& executor = *instance.executor;
+        const auto pages     = executor.memory().kv_pages;
+        std::uint64_t needed = (std::uint64_t(grant(r)) + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        for (std::uint32_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].request) { needed += executor.held_pages(i); }
+        }
+        return needed <= pages;
+    }
+
+    // Called after dropping queue_mutex. Retire only enough idle lanes to honor the grant.
+    void grant_pages(std::uint32_t s, const Request& r) {
+        auto& executor = *instance.executor;
+        const auto tokens = grant(r);
+        while (!executor.reserve_pages(s, tokens)) {
+            std::optional<std::uint32_t> victim;
+            for (std::uint32_t i = 0; i < slots.size(); ++i) {
+                if (i == s || slots[i].request || executor.held_pages(i) == 0) { continue; }
+                if (!victim || slots[i].last_used < slots[*victim].last_used) { victim = i; }
+            }
+            if (!victim) { throw std::logic_error("Inkling 2: inconsistent KV page grant"); }
+            if (reuse_prefixes) { retire(*victim); }
+            clear_session(*victim);
+        }
     }
 
     // Moves queued requests into free sequences; returns whether a request left the queue.
@@ -1545,6 +1595,10 @@ struct Inkling2Core::Impl {
                     }
                 }
                 if (!best) { return moved; }
+                if (instance.executor->paged_kv() && Clock::now() <= pending.front()->deadline &&
+                    !fits(*pending.front())) {
+                    return moved;
+                }
                 request = std::move(pending.front());
                 pending.pop_front();
                 moved = true;
@@ -1572,6 +1626,7 @@ struct Inkling2Core::Impl {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                "prepared prompt exceeds Engine max_context");
         }
+        if (executor.paged_kv()) { grant_pages(s, r); }
         r.admitted           = Clock::now();
         // Resume from the sequence's live state when the prompt continues it, else from its
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
@@ -1626,16 +1681,20 @@ struct Inkling2Core::Impl {
         }
         if (reused == 0) {
             if (reuse_prefixes) { retire(s); }
-            executor.reset(s);
+            executor.reset(s, /*keep_pages=*/true);
             slot.fed.clear();
             slot.anchor.clear();
             slot.media.clear();
             slot.anchor_media.clear();
         }
+        // retire() and restore_stored() have finished reading the former prefix.
+        // Return any surplus now, while this request holds only its own grant.
+        if (executor.paged_kv()) { executor.trim_pages(s, grant(r)); }
         slot.request    = request;
         slot.last_used  = ++use_clock;
         slot.disposable = r.disposable;
         r.reused = r.prefilled = reused;
+        r.seen_publication = store.publication();
         place_departure(r, reused);
         if (reused > 0 || r.departure_at != 0) { place_checkpoint(r, reused); }
         if (drafts > 0) {
@@ -1671,12 +1730,10 @@ struct Inkling2Core::Impl {
     // The shortest remaining prompt first, so a short or cached request is not held behind a
     // long one; ties go to the earlier request.
     static bool prefills_before(const Request& a, const Request& b) {
-        const auto left = [](const Request& r) {
-            const std::size_t n = r.prompt_tokens.size();
-            return n - std::min<std::size_t>(r.prefilled, n);
+        const auto priority = [](const Request& r) {
+            return PrefillPriority::prompt(r.prompt_tokens.size(), r.prefilled, r.id);
         };
-        if (left(a) != left(b)) { return left(a) < left(b); }
-        return a.id < b.id;
+        return priority(a) < priority(b);
     }
 
     // One prompt chunk or one decode round; false when there was nothing to run (every active
@@ -1732,11 +1789,8 @@ struct Inkling2Core::Impl {
     // rounds per full chunk, proportionally fewer (at least one) before a shorter step, so a short
     // prompt is not held behind a long chunk's worth of decode rounds.
     [[nodiscard]] std::uint32_t decode_rounds_before(const Request& r) const {
-        const std::uint64_t chunk = std::max<std::uint32_t>(
-            instance.executor->options().prefill_chunk, 1);
-        return static_cast<std::uint32_t>(std::max<std::uint64_t>(
-            1, (std::uint64_t(decode_rounds_per_prefill) * prefill_step_tokens(r) + chunk - 1) /
-                   chunk));
+        return prefill_delay(decode_rounds_per_prefill, instance.executor->options().prefill_chunk,
+                             prefill_step_tokens(r));
     }
 
     void push_events(Request& r, models::qwen3_5::PublishedOutput published,
@@ -1987,7 +2041,13 @@ struct Inkling2Core::Impl {
             result.timings.generation_wall_seconds = seconds(r.first_token, r.last_token);
         }
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
-        Slot& held   = slots.at(r.slot);
+        Slot& held = slots.at(r.slot);
+        if (reuse_prefixes && !r.reusable) { forget(held); }
+        auto& executor = *instance.executor;
+        if (executor.paged_kv()) {
+            executor.trim_pages(r.slot, static_cast<std::uint32_t>(
+                                             std::max(held.fed.size(), held.anchor.size())));
+        }
         held.request = nullptr;
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {
@@ -2014,10 +2074,8 @@ struct Inkling2Core::Impl {
         }
     }
 
-    // Readies the request's next prefill step: a prompt admitted with nothing to resume may find a
-    // prefix another request stored while it waited (the shared system prompt of requests that
-    // arrived together) and starts there. Returns the step's tokens, or nothing when the request
-    // ended (cancelled) or its step ran (a branched read's branch step).
+    // Before the first step, take a longer match a peer published since admission.
+    // Return no step if the request has ended or has run its branch step.
     std::optional<std::uint32_t> begin_prefill(const std::shared_ptr<Request>& request) {
         Request& r          = *request;
         Slot& slot          = slots[r.slot];
@@ -2026,25 +2084,26 @@ struct Inkling2Core::Impl {
             finish_now(request, FinishReason::Cancelled);
             return std::nullopt;
         }
-        if (reuse_prefixes && r.reusable && r.prefilled == 0) {
+        if (reuse_prefixes && r.reusable && r.prefilled == r.reused &&
+            r.seen_publication != store.publication()) {
+            r.seen_publication = store.publication();
             const auto [image, from_store] = find_stored(r);
-            std::vector<TokenId> tokens;
-            std::vector<MediaMark> media;
-            PrefixReusePath path = PrefixReusePath::Root;
-            if (from_store > 0) {
-                tokens = store.images()[image].tokens;
-                media  = store.images()[image].media;
-                path   = store.images()[image].path;
-            }
-            if (from_store > 0 && restore_stored(r.slot, tokens, media)) {
-                slot.fed     = std::move(tokens);
-                slot.media   = std::move(media);
-                r.reuse_path = path;
-                r.reused = r.prefilled = from_store;
-                place_departure(r, from_store);
-                place_checkpoint(r, from_store);
-                std::lock_guard lock(stats_mutex);
-                stats.reused_prompt_tokens += from_store;
+            if (from_store > r.reused) {
+                const auto additional = from_store - r.reused;
+                auto tokens = store.images()[image].tokens;
+                auto media  = store.images()[image].media;
+                const auto path = store.images()[image].path;
+                if (restore_stored(r.slot, tokens, media)) {
+                    forget(slot);
+                    slot.fed     = std::move(tokens);
+                    slot.media   = std::move(media);
+                    r.reuse_path = path;
+                    r.reused = r.prefilled = from_store;
+                    place_departure(r, from_store);
+                    place_checkpoint(r, from_store);
+                    std::lock_guard lock(stats_mutex);
+                    stats.reused_prompt_tokens += additional;
+                }
             }
         }
         if (r.branches && r.prefilled == prompt_n) {
@@ -2140,13 +2199,13 @@ struct Inkling2Core::Impl {
         std::sort(candidates.begin(), candidates.end(),
                   [](const auto& a, const auto& b) { return prefills_before(*a, *b); });
         const auto shares_store = [&](const Request& r) {
-            if (!reuse_prefixes || !r.reusable || r.prefilled != 0 || r.shared_at.empty()) {
-                return false;
-            }
-            const std::uint32_t frontier = r.shared_at.front();
+            if (!reuse_prefixes || !r.reusable) { return false; }
+            const auto frontier = store.next_frontier(r.shared_at, r.prefilled, r.reused);
+            if (frontier == 0) { return false; }
             return std::any_of(packed.begin(), packed.end(), [&](const Packed& p) {
                 const Request& q = *p.request;
-                return q.prefilled < frontier && q.prompt_tokens.size() >= frontier &&
+                return q.reusable && q.prefilled < frontier &&
+                       std::binary_search(q.shared_at.begin(), q.shared_at.end(), frontier) &&
                        std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + frontier,
                                   q.prompt_tokens.begin());
             });
@@ -2556,6 +2615,7 @@ struct Inkling2Core::Impl {
     // it has committed the tokens before the hold.
     void complete_words_rewind(Request& r) {
         const std::uint32_t to = *r.words_rewind;
+        r.lookup_index.reset();
         r.words_rewind.reset();
         auto& executor = *instance.executor;
         Slot& slot     = slots[r.slot];
@@ -2597,6 +2657,7 @@ struct Inkling2Core::Impl {
     // hold that position's window. Otherwise it keeps its live state, which no later prompt
     // continues.
     void rewind_to_hold(Request& r) {
+        r.lookup_index.reset();
         r.stop_rewind = false;
         Slot& slot    = slots[r.slot];
         if (!r.hold_fed || *r.hold_fed >= slot.fed.size()) { return; }
@@ -2742,10 +2803,11 @@ struct Inkling2Core::Impl {
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
     // earlier in its sequence, up to `steps` tokens that followed then; verification keeps the
     // output exact. The count proposed, 0 without a match.
-    std::uint32_t lookup(const Request& r, std::uint32_t steps, TokenId* out) {
+    std::uint32_t lookup(Request& r, std::uint32_t steps, TokenId* out) {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
-        const std::uint32_t found = runtime::lookup_draft(ledger, lookup_ngram, steps, out, slots[r.slot].lookup_lag);
+        const std::uint32_t found = runtime::lookup_draft(
+            ledger, lookup_ngram, steps, out, slots[r.slot].lookup_cursor, &r.lookup_index);
         ledger.pop_back();
         return found;
     }
@@ -2863,6 +2925,26 @@ struct Inkling2Core::Impl {
             deferred.empty()) {
             return;
         }
+        // The decoding requests alone, every one drafting: a step the batch gate times, plain while
+        // plain steps of that many requests commit tokens faster than rounds.
+        const bool batch_gated = deferred.empty() && alone.empty() && batch.empty() &&
+                                 speculative.size() + drafting.size() == decoding && !(block_gate && decoding == 1);
+        if (batch_gated && !batch_gate.speculates(decoding)) {
+            batch.insert(batch.end(), speculative.begin(), speculative.end());
+            batch.insert(batch.end(), drafting.begin(), drafting.end());
+            drafting.clear();
+            speculative.clear();
+            proposals.clear();
+            looked_up.clear();
+        }
+        std::vector<std::pair<std::shared_ptr<Request>, std::size_t>> gated_from;
+        if (batch_gated) {
+            for (const auto* group : {&batch, &speculative, &drafting}) {
+                for (const auto& request : *group) {
+                    gated_from.emplace_back(request, request->generated.size());
+                }
+            }
+        }
         const auto start = Clock::now();
         // With --adaptive-mtp the controller picks a lone drafting request's drafts from how far
         // they survive and the round times it has measured at each width; a new request restarts
@@ -2935,10 +3017,18 @@ struct Inkling2Core::Impl {
                 static_cast<std::uint32_t>(now_tokens > gated_tokens ? now_tokens - gated_tokens : 0),
                 seconds(start, Clock::now()));
         }
+        const double step_seconds = seconds(start, Clock::now());
+        if (batch_gated) {
+            std::size_t tokens = 0;
+            for (const auto& [request, before] : gated_from) {
+                tokens += request->generated.size() > before ? request->generated.size() - before : 0;
+            }
+            batch_gate.observe(decoding, static_cast<std::uint32_t>(tokens), step_seconds);
+        }
         std::lock_guard lock(stats_mutex);
         stats.decode_rounds += 1;
         stats.decode_row_rounds += alone.size() + batch.size() + speculative.size();
-        stats.decode_seconds_total += seconds(start, Clock::now());
+        stats.decode_seconds_total += step_seconds;
     }
 
     // Keeps logits row `row` of `source` for the request until its grammar mask is ready.
@@ -3584,6 +3674,10 @@ Inkling2Core::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
     if (!options.execution.bad_words.empty() && !impl_->structured_output) {
         throw std::invalid_argument("bad_words require an Engine started with structured_output");
     }
+    if (!options.execution.banned_scripts.empty() && !impl_->structured_output) {
+        throw std::invalid_argument(
+            "banned_scripts require an Engine started with structured_output");
+    }
     if (pending_deadline == Clock::time_point{}) {
         pending_deadline = submitted + impl_->pending_timeout;
     }
@@ -3609,7 +3703,7 @@ Inkling2Core::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         std::sort(request->media.begin(), request->media.end(),
                   [](const MediaMark& a, const MediaMark& b) { return a.begin < b.begin; });
         const auto prompt_n  = static_cast<std::uint32_t>(request->prompt_tokens.size());
-        request->reusable   = identity.reusable;
+        request->reusable   = options.execution.allow_prefix_reuse && identity.reusable;
         request->disposable = data.tap_hints.disposable;
         request->anchor_at  = prompt_n;
         if (identity.rewrite_checkpoint &&
@@ -3680,7 +3774,8 @@ Inkling2Core::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         impl_->instance.frontend.thinking_control_token_count());
     request->output = impl_->instance.frontend.make_output_session(
         prompt, options.stop, options.output, options.execution.thinking,
-        options.execution.structured_output, options.execution.bad_words);
+        options.execution.structured_output, options.execution.bad_words,
+        options.execution.banned_scripts);
     // Strict tool arguments bring a grammar without a structured final format.
     if (request->output.grammar_state() && !impl_->structured_output) {
         throw std::invalid_argument(
@@ -3780,6 +3875,12 @@ MemorySummary Inkling2Core::memory_summary() const {
     out.device      = impl_->device.rank(0).device;
     out.max_context = impl_->max_context;
     out.kv_capacity = device_kv_capacity(*impl_);
+    if (memory.kv_pages != 0) {
+        out.kv_capacity = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            out.kv_capacity, std::uint64_t(memory.kv_pages) * kPagedKVPageSize));
+        out.kv_capacity_page_groups     = memory.kv_pages;
+        out.kv_capacity_max_page_groups = memory.kv_pages;
+    }
     out.kv_cache    = impl_->kv_cache;
     out.host_kv_capacity_bytes = impl_->store.host_budget();
     out.host_cache_refused_bytes = impl_->host_refused;
@@ -3793,7 +3894,8 @@ MemorySummary Inkling2Core::memory_summary() const {
     const std::uint64_t model_weights =
         stats.device_capacity_by_rank.empty() ? 0 : stats.device_capacity_by_rank[0];
     out.weights   = arena(model_weights + drafter_weights);
-    out.sequence  = {memory.kv_bytes, memory.kv_backed_bytes, memory.kv_backed_bytes};
+    out.sequence  = {memory.kv_bytes, memory.kv_backed_bytes,
+                     memory.kv_pages ? memory.kv_peak_bytes : memory.kv_backed_bytes};
     out.workspace = arena(memory.workspace_bytes + memory.experts.bank_bytes +
                           memory.experts.metadata_bytes);
     out.kv_payload_bytes              = memory.kv_bytes;

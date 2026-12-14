@@ -398,7 +398,7 @@ struct Executor::Impl {
     std::uint32_t exact_rows = 0, tail_rows = 0, complete_rows = 0;
     std::vector<std::uint32_t> decoder_from;
     std::vector<std::uint8_t> decoder_behind;
-    DeviceBuffer d_tokens, d_positions, d_sequences;
+    DeviceBuffer d_tokens, d_positions, d_sequences, d_select_done;
     std::unique_ptr<PinnedHostBuffer> h_staging;
     std::unique_ptr<CudaCompletionEvent> staged;
     DeviceBuffer logits_bf16;
@@ -774,6 +774,9 @@ struct Executor::Impl {
         d_tokens    = DeviceBuffer(rows * 4);
         d_positions = DeviceBuffer(rows * 4);
         d_sequences = DeviceBuffer(rows * 4);
+        // A split selection's counters (index_block), zero between its kernels.
+        d_select_done = DeviceBuffer(std::size_t(std::max(sms, 1)) * 4);
+        CUDA_CHECK(cudaMemset(d_select_done.p, 0, std::size_t(std::max(sms, 1)) * 4));
         h_staging   = std::make_unique<PinnedHostBuffer>(3 * rows * 4);
         staged      = std::make_unique<CudaCompletionEvent>(device);
         logits_bf16 = DeviceBuffer(std::size_t(vocab) * kMaxLogitRows * 2);
@@ -2044,7 +2047,8 @@ struct Executor::Impl {
     std::size_t plan_workspace(std::uint32_t span) const {
         const std::size_t t = options.prefill_chunk, n = span, h = hidden, s = streams;
         const std::size_t latent_rows = std::size_t(heads) * kLatent;
-        const std::size_t pairs = t * top_k, w = width;
+        const std::size_t w = width;
+        std::size_t pairs = t * top_k;
         std::size_t gguf_scratch = 0;
         const auto product = [&](const Weight& m) {
             const ops::detail::GgufShape shape{m.qtype, m.n, m.k};
@@ -2074,6 +2078,8 @@ struct Executor::Impl {
         };
         if (drafter) {
             for (const LayerPlan& p : drafter->layers) {
+                // DSpark shares this workspace but keeps its own routing width.
+                pairs = std::max(pairs, t * p.top_k);
                 if (!p.stq) {
                     block_products(p);
                     continue;
@@ -2147,6 +2153,8 @@ struct Executor::Impl {
             // indexer
             t * std::size_t(index_heads) * kIndexDim * 4, t * std::size_t(index_heads) * kIndexDim * 2,
             t * std::size_t(index_heads) * 4, scores, maxima,
+            // a split selection's choices (index_block), for the most rows that split
+            sms / 2 > 0 ? select_choice_ints(sms / 2, capacity_rows, capacity_rows) * 4 : 0,
             // a chunk's listed candidate blocks, four rows a group
             (t + 3) * listed * 4, t * 4, partial,
             // a loop visit's u: the query latent's and key/value's, the queries', the groups' and
@@ -2850,6 +2858,22 @@ struct Executor::Impl {
         return std::min((chunk ? 4 : 1) * candidate_keep, blocks);
     }
 
+    // The ints of a split selection's choices (kernels::SelectSplit) for `rows` rows of an index
+    // source: the larger of its top-k's over `columns` and, with `width` (a candidate source's
+    // positions, else 0), its candidate blocks'; 0 where neither splits.
+    [[nodiscard]] std::size_t select_choice_ints(int rows, int columns, int width) const {
+        const int topk_parts = kernels::select_parts(columns, index_topk, rows, sms);
+        const int block_parts =
+            width > 0 && candidate_keep > 0
+                ? kernels::select_parts((width + candidate_block - 1) / candidate_block,
+                                        candidate_keep, rows, sms)
+                : 1;
+        const std::size_t ints =
+            std::max(topk_parts > 1 ? std::size_t(topk_parts) * index_topk : 0,
+                     block_parts > 1 ? std::size_t(block_parts) * candidate_keep : 0);
+        return std::size_t(rows) * ints;
+    }
+
     // An index source: each row's index_topk compressed positions (topk), and at the candidate
     // source the candidate blocks the later index sources keep to. Where the rows see more blocks
     // than they keep (listed_capacity), a later index source scores only the blocks its rows' group
@@ -2883,6 +2907,13 @@ struct Executor::Impl {
             sub = std::max(4, sub / 4 * 4);
         }
         auto* scores = alloc<float>(std::size_t(std::min(sub, t)) * columns);
+        // A split selection's choices and counters, for rows few enough to split (select_parts).
+        const int split_rows = std::min({sub, t, sms / 2});
+        const std::size_t choices =
+            split_rows > 0 ? select_choice_ints(split_rows, columns, p.candidate_source ? width : 0)
+                           : 0;
+        auto* chosen = choices != 0 ? alloc<std::int32_t>(choices) : nullptr;
+        auto* done   = static_cast<unsigned*>(d_select_done.p);
         // The candidate source's block maxima: a row for each row of scores, as many as the blocks
         // of the positions this pass sees (not the whole context's mask).
         const int maxima_stride =
@@ -2938,9 +2969,15 @@ struct Executor::Impl {
             kernels::index_scores(a, stream);
             if (p.candidate_source) {
                 std::uint32_t* mask = candidates + std::int64_t(r0) * candidate_words;
+                const kernels::SelectSplit blocks{
+                    .parts  = chosen != nullptr ? kernels::select_parts(
+                                                      maxima_stride, candidate_keep, n, sms)
+                                                : 1,
+                    .chosen = chosen,
+                    .done   = done};
                 kernels::select_candidates(scores, width, n, pos + r0, p.ratio, candidate_block,
                                            candidate_keep, mask, candidate_words, maxima,
-                                           maxima_stride, stream);
+                                           maxima_stride, stream, blocks);
                 // A decode or verification pass lists its rows' blocks once, for every later
                 // index source.
                 if (!s.chunk && s.candidate_list != nullptr && capacity > 0) {
@@ -2949,8 +2986,12 @@ struct Executor::Impl {
                                              s.candidate_counts + r0, stream);
                 }
             }
+            const kernels::SelectSplit parts{
+                .parts  = chosen != nullptr ? kernels::select_parts(columns, index_topk, n, sms) : 1,
+                .chosen = chosen,
+                .done   = done};
             kernels::select_topk(scores, columns, n, pos + r0, p.ratio, index_topk, rows,
-                                 topk + std::int64_t(r0) * index_topk, stream);
+                                 topk + std::int64_t(r0) * index_topk, stream, parts);
         }
     }
 
@@ -3075,9 +3116,16 @@ struct Executor::Impl {
         const int n     = int(range.second - range.first);
         const auto take = [&](std::size_t bytes) { return space.alloc_bytes(bytes).data; };
         auto* mine      = static_cast<std::int32_t*>(take(std::size_t(pairs) * 4));
-        gguf::moe_local_experts(ids, pairs, int(range.first), int(range.second), mine, on);
-        const gguf::MoeRouting routing =
-            gguf::moe_sort_routes(mine, pairs, n, take(gguf::moe_routing_bytes(n, pairs)), on);
+        void* routing_space = take(gguf::moe_routing_bytes(n, pairs));
+        const bool vector   = vector_call(p, t);
+        gguf::MoeRouting routing;
+        if (vector && pairs <= 64 && n <= 512) {
+            routing = gguf::moe_local_sort_vector(ids, pairs, int(range.first), int(range.second),
+                                                  mine, routing_space, on);
+        } else {
+            gguf::moe_local_experts(ids, pairs, int(range.first), int(range.second), mine, on);
+            routing = gguf::moe_sort_routes(mine, pairs, n, routing_space, on);
+        }
         const ExpertDelivery::Call call =
             from.begin(std::size_t(p.delivery_layer), mine, std::uint32_t(pairs), on);
         const auto* tables = from.tables(std::size_t(p.delivery_layer));
@@ -3088,8 +3136,7 @@ struct Executor::Impl {
                                   options.nvfp4_a4};
         const int max_active = std::max(1, std::min(pairs, n));
         auto* gu             = static_cast<float*>(take(std::size_t(pairs) * 2 * w * 4));
-        auto* middle         = static_cast<__nv_bfloat16*>(take(std::size_t(pairs) * w * 2));
-        if (vector_call(p, t)) {
+        if (vector) {
             // A wide call's input arrives as BF16 rows: its vector activation is quantized here,
             // as rank 0 quantizes it.
             if (t > gguf::kMaxVectorColumns) {
@@ -3112,9 +3159,8 @@ struct Executor::Impl {
                 part.active           = set + 1;
                 gguf::moe_vector_product(p.gate_up_type, gate_up, part, max_active, k, k, xq, t,
                                          rows, chunk, on);
-                kernels::clamped_swiglu(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k, middle,
-                                        w, on);
-                gguf::quantize_vector_activation(middle, w, pairs, nullptr, act2, on);
+                kernels::clamped_swiglu_vector(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k,
+                                               act2, on);
                 gguf::moe_vector_product(p.down_type, down, part, max_active, 1, k, act2, pairs,
                                          out, chunk, on);
             };
@@ -3148,6 +3194,7 @@ struct Executor::Impl {
             gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act, rows,
                                      on);
         } else {
+            auto* middle = static_cast<__nv_bfloat16*>(take(std::size_t(pairs) * w * 2));
             kernels::clamped_swiglu(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k, middle, w,
                                     on);
             void* act = take(gguf::vector_activation_bytes(w, pairs));

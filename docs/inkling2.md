@@ -94,7 +94,10 @@ tokenization, the chat template, output parsing and the serving protocols.
   RTX 3090 (`mxfp8` KV, December 8, 2026), went from 116.3 to 125.1 tok/s. Without drafts the same builds decoded at
   108.6 and 108.5 tok/s. On the RTX 5090 the same comparison gave 264.4 and 264.7 tok/s with
   DSpark and 241.1 and 241.2 without drafts. The reasoning and answer bytes matched on every prompt
-  in each comparison.
+  in each comparison. Their `NVFP4` down products, and those of one token, read their rows through
+  a [shared-memory ring](gguf.md#products) on sm_80 and newer: on an RTX 3090 (`mxfp8` KV, a
+  2,825-token prompt and 256 greedy tokens, December 12, 2026) decode went from 118.2 to 119.4
+  tok/s without drafts and from 169.3 to 170.2 with DSpark, with the same tokens.
 - **A prompt chunk's MoE update.** A row's residual update convolves its routed-expert output with
   the three rows before it, which in a prompt chunk are rows of the same call. The chunk forms each
   row's weighted sum of its pairs once, in pair order from zero as the update would, in the place
@@ -351,6 +354,9 @@ selector settings and refuses a tensor stored other than BF16.
 
 ## Running
 
+To change the number of routed experts per token, see
+[experimental MoE routing](cli.md#experimental-moe-routing).
+
 ```bash
 # A chat server over 64K-token contexts; one request at a time drafts with DSpark.
 ninfer-serve models/Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer --model-id inkling-2-mini \
@@ -384,7 +390,8 @@ keeps its state when its request ends and a checkpoint of its sliding-window rin
 prompt's last user turn closes; what a sequence holds before another request takes it, and its
 state at the end of the prompt's shared prefixes (the leading system messages and tool
 declarations, a declared cache boundary), go to images in pinned host memory within
-`--host-cache-mib`. Every visit's state belongs to the image: its rings, its full-attention rows and
+`--host-cache-mib`. Before its first chunk, a prompt can resume from a longer prefix another
+request has just stored. Every visit's state belongs to the image: its rings, its full-attention rows and
 its convolution histories. A prompt resumes only where a state was kept, not at an arbitrary common
 prefix, except on its sequence: a next prompt that departs from what the sequence read after its
 last prompt (a reply the template renders otherwise) resumes where it departs, the sequence taken
@@ -428,6 +435,34 @@ so each format is compared with the F16 run of the same build. Speed: one server
 tok/s in all five. On this text `rk8v4` raised the NLL less than MXFP8 in a smaller cache, and
 `int8` no more than MXFP8 in the same 16.5 KiB; MXFP8 stays the default because the release
 trained with it.
+
+### Shared KV page pool
+
+`ninfer-serve --kv-page-budget N` reserves up to N MiB of device memory for the full-attention
+keys, values and scales of all Inkling 2 sequences together. The default, zero, keeps separate
+caches. Use the pool with MXFP8 (the default), `int8`, `rk8v4` or `rk4v4`. F16 requires separate
+caches. The pool uses the same quantization and attention arithmetic as the separate caches.
+
+```sh
+ninfer-serve Inkling-2-Mini-UD-IQ4_XS.ninfer --max-context 131072 --max-concurrency 8 \
+  --kv-dtype rk4v4 --kv-page-budget 1152 --spec none
+```
+
+A page group holds 64 positions across all full-attention visits that own a cache. The engine
+rounds the budget down to whole groups and limits it to the capacity of the separate caches.
+It must fit one complete sequence, including the extra position and alignment. The example
+gives eight slots a total of 2,106 groups (134,784 positions). Each request still has a limit
+of 131,072 tokens. Window rings, checkpoints, convolution state, execution tables, drafter
+caches and workspace take additional memory. With host or disk experts the fixed pool also
+takes that memory out of the elastic expert cache at startup.
+
+Before starting a request the engine reserves pages for its prompt, output limit and any
+verification rows up to the context bound. Idle prefixes can move to the host prefix store.
+If active requests hold too many pages, the next request waits in FIFO order. The usual
+[`--pending-timeout-ms`](serving.md) applies. A smaller output limit can let more requests
+run together. The pool returns unused pages when a request ends and retains the live prefix
+for reuse. Moving prefixes and waiting for pages can add latency. A change in the batch can
+also change greedy output.
 
 ### Shared loop KV
 

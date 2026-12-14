@@ -400,6 +400,7 @@ int main(int argc, char** argv) {
         request.execution.post_thinking_sampling  = cli.post_thinking_sampling;
         request.execution.structured_output       = cli.structured_output;
         request.execution.bad_words               = cli.bad_words;
+        request.execution.banned_scripts          = cli.banned_scripts;
         request.execution.requested_output_tokens = cli.max_new;
         request.execution.thinking.budget         = cli.thinking_budget;
         request.execution.thinking.loop           = cli.reasoning_loop;
@@ -445,6 +446,7 @@ int main(int argc, char** argv) {
         engine_options.vision_residency         = cli.vision_residency;
         engine_options.cpu_vision_idle_seconds   = cli.cpu_vision_idle_seconds;
         engine_options.vision_max_merged_tokens = cli.vision_max_merged_tokens;
+        engine_options.vision_adaptive_video           = cli.vision_adaptive_video;
         engine_options.cuda_graph_mode          = cli.cuda_graph_mode;
         engine_options.gpu_clock_floor_mhz      = cli.gpu_clock_floor_mhz;
         engine_options.lm_head_q4               = cli.lm_head_q4;
@@ -460,16 +462,19 @@ int main(int argc, char** argv) {
         engine_options.rope_yarn_factor         = cli.rope_yarn_factor;
         engine_options.rope_scaling_factor           = cli.rope_scaling_factor;
         engine_options.rope_scaling_original_context = cli.rope_scaling_original_context;
-        // Banned words ride on the structured-output masks.
+        // Banned words and scripts ride on the structured-output masks.
         engine_options.structured_output =
             cli.structured_output.kind != ninfer::StructuredOutputKind::None ||
-            !cli.bad_words.empty();
+            !cli.bad_words.empty() || !cli.banned_scripts.empty();
         engine_options.wddm_evictable_budget    = cli.wddm_evictable_budget;
         engine_options.cuda_memory_policy = cli.cuda_memory_policy;
         engine_options.cuda_vram_reserve_bytes = cli.cuda_vram_reserve_bytes;
         engine_options.cuda_memory_probe_step_bytes = cli.cuda_memory_probe_step_bytes;
         engine_options.mlp_a8_decode            = cli.mlp_a8_decode;
         engine_options.prefill_a8               = cli.prefill_a8;
+        engine_options.fp8_fuse_rmsnorm         = cli.fp8_fuse_rmsnorm;
+        engine_options.fp8_fuse_gated_norm      = cli.fp8_fuse_gated_norm;
+        engine_options.ada_fp8                  = cli.ada_fp8;
         engine_options.nvfp4_w4a8_int           = cli.nvfp4_w4a8_int;
         engine_options.nvfp4_w4a16              = cli.nvfp4_w4a16;
         engine_options.prefill_cublas           = cli.prefill_cublas;
@@ -524,7 +529,7 @@ int main(int argc, char** argv) {
         print_generation_summary(result, sampling, engine.memory_summary(), engine.runtime_stats());
         return 0;
     } catch (const std::exception& error) {
-        logger->error("{}", ninfer::product::format_pretty_text(error.what()));
+        startup_log.report_error(error.what(), "--max-context");
         return 1;
     }
 }

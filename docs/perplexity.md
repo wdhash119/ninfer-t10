@@ -46,6 +46,10 @@ each format's size and decode speed, are in [`docs/config-calculator.html`](conf
 `--fast-prefill-kernel` scores an `int8` or `rk*` cache with the fast prompt-attention kernel and
 an `fp8` cache with its in-register dequant kernel (as
 `ninfer-serve --fast-prefill-kernel` prefills); `report.json` records it as `fast_prefill_kernel`.
+Use the [experimental MoE routing options](cli.md#experimental-moe-routing) to compare expert
+counts on the same corpus. The report's `prefill_signature` and default output path include
+the override, for example `-k16` or `-k16-token-alpha`.
+
 The evaluator also takes the server's `--devices` (one pipeline stage per GPU, or with
 `--tensor-parallel`, `--tensor-split`, `--expert-placement`, `--tensor-attention`,
 `--tensor-parallel-transport` and `--tensor-parallel-prompt-partials` a share of every layer per
@@ -59,7 +63,7 @@ scored chunk, where the CLI and server bias only decode and verification calls:
 `--ngram-lock`, `--ngram-dedupe`, `--no-ngram-table`; DeepSeek-V4.1's Engram table takes them
 too) and `--kv-resident` (streamed sparse-attention KV), and its
 precision options (`--prefill-cublas`, `--lm-head-q4/q6`, `--embedding-q4/q6`, `--gdn-state-fp16`,
-`--mlp-a8-decode`, `--no-prefill-a8`, `--iq1m-experts`), and the
+`--mlp-a8-decode`, `--no-prefill-a8`, `--ada-fp8`, `--iq1m-experts`), and the
 [adapter and control vector options](serving.md#lora-adapters-and-control-vectors) of a Qwen3.5-core
 model (`--lora`, `--lora-scaled`, `--lora-init-without-apply`, `--control-vector`,
 `--control-vector-scaled`, `--control-vector-layer-range`), scoring with every adapter at its startup

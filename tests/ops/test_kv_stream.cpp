@@ -1,6 +1,6 @@
 // A streamed sparse-attention layer (kv_stream.h) against the same layer kept resident: one
 // sequence's K and V go through kv_cache_append into a resident identity-layout cache and into the
-// streamed layer's host copy; before every narrow call's attention kv_stream_resolve makes the
+// streamed layer's reverse-mapped host copy; before every narrow call's attention kv_stream_resolve makes the
 // call's blocks resident in a small device pool, and sparse_softmax_attention over the pool must
 // give the resident attention's output bit for bit, since only the addresses differ. After every
 // call the map must be consistent (each slot names the block whose table entry names it) and every
@@ -21,6 +21,7 @@
 #include "ops/op_tester.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -36,7 +37,7 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr int kDim = 256, kQHeads = 24, kKvHeads = 2, kTop = 512, kPage = 64, kBlock = 4;
+constexpr int kDim = 256, kTop = 512, kPage = 64, kBlock = 4;
 
 const char* storage_name(KvCacheStorage storage) {
     switch (storage) {
@@ -77,30 +78,33 @@ std::size_t row_bytes(const PlaneSpec& plane) {
 // One streamed layer beside its resident twin.
 struct Layer {
     KvCacheStorage storage;
+    int heads, query_heads;
     int pages = 0, slots = 0, blocks = 0;
     std::vector<PlaneSpec> specs;
     std::vector<std::unique_ptr<GuardedDeviceBuffer>> resident, pool;
     std::vector<std::unique_ptr<PinnedHostBuffer>> host;
-    DeviceBuffer identity, map_memory;
+    DeviceBuffer identity, reverse, map_memory;
     ops::KvStreamMap map;
     PagedKVLayerView resident_view{}, host_view{}, pool_view{};
 
-    Layer(KvCacheStorage s, int length, int pool_slots)
-        : storage(s), pages((length + kPage - 1) / kPage), slots(pool_slots),
+    Layer(KvCacheStorage s, int length, int pool_slots, int kv_heads = 2, int group = 12)
+        : storage(s), heads(kv_heads), query_heads(kv_heads * group), pages((length + kPage - 1) / kPage), slots(pool_slots),
           blocks(pages * (kPage / kBlock)), specs(plane_specs(s)) {
         for (const PlaneSpec& plane : specs) {
-            const std::size_t page_bytes = row_bytes(plane) * kPage * kKvHeads;
+            const std::size_t page_bytes = row_bytes(plane) * kPage * heads;
             resident.push_back(std::make_unique<GuardedDeviceBuffer>(page_bytes * pages));
             resident.back()->fill(0);
             host.push_back(std::make_unique<PinnedHostBuffer>(page_bytes * pages));
             std::memset(host.back()->data(), 0, page_bytes * pages);
             pool.push_back(
-                std::make_unique<GuardedDeviceBuffer>(row_bytes(plane) * kBlock * kKvHeads * slots));
+                std::make_unique<GuardedDeviceBuffer>(row_bytes(plane) * kBlock * heads * slots));
             pool.back()->fill(0);
         }
         std::vector<std::int32_t> table(static_cast<std::size_t>(pages));
         std::iota(table.begin(), table.end(), 0);
         identity = to_device(table);
+        std::iota(table.rbegin(), table.rend(), 0);
+        reverse = to_device(table);
         map_memory = DeviceBuffer(ops::kv_stream_map_bytes(blocks, slots));
         map        = ops::kv_stream_map(map_memory.p, blocks, slots);
         ops::kv_stream_reset(map, nullptr);
@@ -116,12 +120,12 @@ struct Layer {
                                      (i == 3 && layout.value.has_scale());
                 if (!present) { continue; }
                 *targets[i] = Tensor(data_of(next), specs[next].dtype,
-                                     {specs[next].leading, page_tokens, kKvHeads, count});
+                                     {specs[next].leading, page_tokens, heads, count});
                 ++next;
             }
             out.block_table  = table_tensor;
             out.head_dim     = kDim;
-            out.num_kv_heads = kKvHeads;
+            out.num_kv_heads = heads;
             out.storage      = storage;
             return out;
         };
@@ -129,7 +133,7 @@ struct Layer {
         resident_view = view([&](std::size_t i) { return resident[i]->data(); }, kPage, pages,
                              identity_table);
         host_view     = view([&](std::size_t i) { return host[i]->data(); }, kPage, pages,
-                             identity_table);
+                             Tensor(reverse.p, DType::I32, {pages}));
         pool_view     = view([&](std::size_t i) { return pool[i]->data(); }, kBlock, slots,
                              Tensor(map.table, DType::I32, {blocks}));
     }
@@ -154,10 +158,10 @@ struct Layer {
             for (std::size_t i = 0; i < specs.size(); ++i) {
                 const std::size_t row = row_bytes(specs[i]);
                 const auto* h         = static_cast<const std::uint8_t*>(host[i]->data());
-                for (int head = 0; head < kKvHeads; ++head) {
+                for (int head = 0; head < heads; ++head) {
                     const std::size_t source =
-                        ((std::size_t(b / 16) * kKvHeads + head) * kPage + (b % 16) * kBlock) * row;
-                    const std::size_t target = (std::size_t(slot) * kKvHeads + head) * kBlock * row;
+                        ((std::size_t(pages - 1 - b / 16) * heads + head) * kPage + (b % 16) * kBlock) * row;
+                    const std::size_t target = (std::size_t(slot) * heads + head) * kBlock * row;
                     if (std::memcmp(h + source, slots_bytes[i].data() + target, kBlock * row) != 0) {
                         std::cerr << label << ": resident block " << b << " (slot " << slot
                                   << ", plane " << i << ") differs from the host copy\n";
@@ -185,19 +189,19 @@ struct Layer {
 struct Inputs {
     DeviceBuffer k, v, positions, first, selected, counts, q;
 
-    explicit Inputs(int capacity)
-        : k(std::size_t(capacity) * kKvHeads * kDim * sizeof(float)), v(k.bytes),
+    Inputs(int capacity, int heads, int query_heads)
+        : k(std::size_t(capacity) * heads * kDim * sizeof(float)), v(k.bytes),
           positions(std::size_t(capacity) * 4), first(4),
           selected(std::size_t(kTop) * ops::kKvStreamMaxTokens * 4),
           counts(std::size_t(ops::kKvStreamMaxTokens) * 4),
-          q(std::size_t(ops::kKvStreamMaxTokens) * kQHeads * kDim * 2) {}
+          q(std::size_t(ops::kKvStreamMaxTokens) * query_heads * kDim * 2) {}
 };
 
 class Sequence {
 public:
     Sequence(Layer& layer, std::uint32_t seed, int wide)
-        : layer_(layer), random_(seed), in_(std::max(wide, ops::kKvStreamMaxTokens)),
-          out_stream_(std::size_t(ops::kKvStreamMaxTokens) * kQHeads * kDim * 2),
+        : layer_(layer), random_(seed), in_(std::max(wide, ops::kKvStreamMaxTokens), layer.heads, layer.query_heads),
+          out_stream_(std::size_t(ops::kKvStreamMaxTokens) * layer_.query_heads * kDim * 2),
           out_resident_(out_stream_.bytes),
           workspace_(ops::sparse_softmax_attention_workspace_bytes(ops::kKvStreamMaxTokens)) {}
 
@@ -206,7 +210,7 @@ public:
 
     // Appends `t` random positions at the current position to both caches.
     void append(int t, cudaStream_t stream) {
-        std::vector<float> k(std::size_t(t) * kKvHeads * kDim), v(k.size());
+        std::vector<float> k(std::size_t(t) * layer_.heads * kDim), v(k.size());
         fill_uniform(k, std::uint32_t(random_()), -1.0f, 1.0f);
         fill_uniform(v, std::uint32_t(random_()), -2.0f, 2.0f);
         std::vector<std::uint16_t> kb(k.size()), vb(v.size());
@@ -231,8 +235,8 @@ public:
 
     void append_kernels(int t, const PagedKVLayerView& cache, cudaStream_t stream) {
         const auto dtype = layer_.storage == KvCacheStorage::Float16 ? DType::FP32 : DType::BF16;
-        const Tensor k(in_.k.p, dtype, {kDim, kKvHeads, t});
-        const Tensor v(in_.v.p, dtype, {kDim, kKvHeads, t});
+        const Tensor k(in_.k.p, dtype, {kDim, layer_.heads, t});
+        const Tensor v(in_.v.p, dtype, {kDim, layer_.heads, t});
         const Tensor positions(in_.positions.p, DType::I32, {t});
         ops::kv_cache_append(k, v, positions, cache, stream);
     }
@@ -256,7 +260,7 @@ public:
             counts[std::size_t(q)] = int(chosen.size());
             std::copy(chosen.begin(), chosen.end(), selected.begin() + std::ptrdiff_t(q) * kTop);
         }
-        std::vector<float> q(std::size_t(t) * kQHeads * kDim);
+        std::vector<float> q(std::size_t(t) * layer_.query_heads * kDim);
         fill_uniform(q, std::uint32_t(random_()), -1.0f, 1.0f);
         std::vector<std::uint16_t> qb(q.size());
         for (std::size_t i = 0; i < q.size(); ++i) qb[i] = f32_to_bf16(q[i]);
@@ -280,11 +284,11 @@ public:
     }
 
     void attend(int t, const PagedKVLayerView& cache, void* out, cudaStream_t stream) {
-        const Tensor q(in_.q.p, DType::BF16, {kDim, kQHeads, t});
+        const Tensor q(in_.q.p, DType::BF16, {kDim, layer_.query_heads, t});
         const Tensor first(in_.first.p, DType::I32, {1});
         const Tensor selected(in_.selected.p, DType::I32, {kTop, t});
         const Tensor counts(in_.counts.p, DType::I32, {t});
-        Tensor result(out, DType::BF16, {kDim, kQHeads, t});
+        Tensor result(out, DType::BF16, {kDim, layer_.query_heads, t});
         ops::sparse_softmax_attention(q, first, selected, counts, cache, 1.0f / 16.0f, workspace_,
                                       result, stream);
     }
@@ -294,7 +298,7 @@ public:
         append_kernels(t, layer_.resident_view, stream);
         attend(t, layer_.resident_view, out_resident_.p, stream);
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        const std::size_t n = std::size_t(t) * kQHeads * kDim;
+        const std::size_t n = std::size_t(t) * layer_.query_heads * kDim;
         return verify_exact(label.c_str(), from_device<std::uint16_t>(out_stream_.p, n),
                             from_device<std::uint16_t>(out_resident_.p, n));
     }
@@ -327,14 +331,17 @@ struct Plan {
     bool rewrites = false, wide_calls = false, graph = false;
 };
 
-int run(KvCacheStorage storage, const Plan& plan, std::uint32_t seed) {
-    Layer layer(storage, plan.length, plan.slots);
+int run(KvCacheStorage storage, const Plan& plan, std::uint32_t seed, int heads = 2,
+        int group = 12) {
+    Layer layer(storage, plan.length, plan.slots, heads, group);
     Sequence sequence(layer, seed, 64);
     std::mt19937 random(seed ^ 0x5bd1e995u);
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     int failures = 0;
-    const std::string base = std::string("kv_stream ") + storage_name(storage) + " " + plan.name;
+    const std::string base = std::string("kv_stream ") + storage_name(storage) + " " +
+                             plan.name + " heads=" + std::to_string(heads) +
+                             " group=" + std::to_string(group);
     for (int done = 0; done < plan.prompt;) {
         const int t = std::min(64, plan.prompt - done);
         sequence.wide(t, stream);
@@ -392,6 +399,91 @@ int run(KvCacheStorage storage, const Plan& plan, std::uint32_t seed) {
     return failures;
 }
 
+// The selective copy keeps the union, not the whole prefix. Every storage is
+// checked across two calls with different unions and a repeated selection.
+int run_selective_stage(KvCacheStorage storage, std::uint32_t seed, int tokens) {
+    Layer layer(storage, 4096, ops::kv_stream_minimum_slots(1));
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    std::mt19937 random(seed);
+    for (std::size_t i = 0; i < layer.host.size(); ++i) {
+        auto* bytes = static_cast<std::uint8_t*>(layer.host[i]->data());
+        const std::size_t size = row_bytes(layer.specs[i]) * kPage * layer.heads * layer.pages;
+        for (std::size_t b = 0; b < size; ++b) { bytes[b] = static_cast<std::uint8_t>(random()); }
+    }
+    DeviceBuffer selected_buf(std::size_t(kTop) * tokens * sizeof(std::int32_t));
+    DeviceBuffer count_buf(tokens * sizeof(std::int32_t));
+    DeviceBuffer first_buf(sizeof(std::int32_t));
+    DeviceBuffer visited(ops::kv_stream_visited_bytes(layer.pages));
+    const Tensor selected(selected_buf.p, DType::I32, {kTop, tokens});
+    const Tensor counts(count_buf.p, DType::I32, {tokens});
+    const Tensor first(first_buf.p, DType::I32, {1});
+    int failures = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (auto& plane : layer.resident) { plane->fill(0x5a); }
+        const int position = tokens == 3 ? (pass == 0 ? 4030 : 3890) : 3582 + pass * kPage;
+        std::vector<std::vector<std::int32_t>> blocks(tokens);
+        if (tokens == 3) {
+            blocks = {{0, 112, 512, 112}, {1007}, {}};
+            if (pass == 1) { blocks = {{16, 31}, {}, {512, 513}}; }
+        } else {
+            // The first pass collides across all queries at a full selection. The
+            // second leaves most pages untouched, including many just visited.
+            for (int q = 0; q < tokens; ++q) {
+                if (pass == 0) {
+                    blocks[q].resize(kTop);
+                    std::iota(blocks[q].begin(), blocks[q].end(), q % 7);
+                } else if (q % 3 == 0) {
+                    blocks[q] = {128, 256, 705};
+                }
+            }
+        }
+        std::vector<std::int32_t> selection(std::size_t(kTop) * tokens, 0);
+        std::vector<std::int32_t> count(tokens);
+        std::set<int> expected;
+        for (int q = 0; q < tokens; ++q) {
+            count[q] = static_cast<std::int32_t>(blocks[q].size());
+            std::copy(blocks[q].begin(), blocks[q].end(), selection.begin() + q * kTop);
+            for (int block : blocks[q]) { expected.insert(block * kBlock / kPage); }
+            const int p = position + q;
+            if ((p + 1) % kBlock != 0) { expected.insert(p / kPage); }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(selected_buf.p, selection.data(), selected_buf.bytes,
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(count_buf.p, count.data(), count_buf.bytes,
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(first_buf.p, &position, sizeof(position),
+                                   cudaMemcpyHostToDevice, stream));
+        ops::kv_stream_stage_selected(first, selected, counts, layer.host_view,
+                                      layer.resident_view, visited.p, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (std::size_t i = 0; i < layer.specs.size(); ++i) {
+            const std::size_t page_bytes = row_bytes(layer.specs[i]) * kPage * layer.heads;
+            const auto staged = from_device<std::uint8_t>(layer.resident[i]->data(),
+                                                         page_bytes * layer.pages);
+            const auto* host = static_cast<const std::uint8_t*>(layer.host[i]->data());
+            for (int page = 0; page < layer.pages; ++page) {
+                const std::size_t base = std::size_t(page) * page_bytes;
+                const auto source = std::size_t(layer.pages - 1 - page) * page_bytes;
+                const bool equal = expected.count(page) != 0
+                    ? std::memcmp(staged.data() + base, host + source, page_bytes) == 0
+                    : std::all_of(staged.begin() + base, staged.begin() + base + page_bytes,
+                                  [](std::uint8_t byte) { return byte == 0x5a; });
+                if (!equal) {
+                    std::cerr << "selective staging " << storage_name(storage)
+                              << " pass " << pass << " plane " << i << " page " << page << '\n';
+                    ++failures;
+                }
+            }
+            failures += layer.resident[i]->verify_guards("selective staging");
+        }
+    }
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    std::cout << "selective staging " << storage_name(storage) << ": "
+              << (failures == 0 ? "ok" : "FAILED") << '\n';
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -415,7 +507,25 @@ int main() {
          {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
           KvCacheStorage::RotatedInt8KeyInt4ValueGroup64, KvCacheStorage::Nvfp4Group16,
           KvCacheStorage::Float16}) {
+        for (const int tokens : {3, 64, 257}) {
+            failures += run_selective_stage(storage, seed, tokens);
+        }
         for (const Plan& plan : plans) { failures += run(storage, plan, seed++); }
+    }
+    // TP2's target attention has one KV head on either rank, while the
+    // head rank also runs the unsharded MTP block. A3B uses groups of 8,
+    // Flash-Next groups of 12. Exercise both narrow and wide paths.
+    for (const int group : {8, 12}) {
+        for (const int heads : {1, 2}) {
+            failures += run(KvCacheStorage::Int8Group64,
+                            {"rank", 8192, ops::kv_stream_minimum_slots(1),
+                             4097, 24, {1}, false, true, true},
+                            seed++, heads, group);
+            failures += run(KvCacheStorage::Int8Group64,
+                            {"rank-verify", 8192, ops::kv_stream_minimum_slots(3),
+                             4097, 24, {1, 2, 3}, true, true, false},
+                            seed++, heads, group);
+        }
     }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " kv_stream\n";
     return failures == 0 ? 0 : 1;

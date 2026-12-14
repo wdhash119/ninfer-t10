@@ -365,6 +365,12 @@ CMake configure command as `-DNAME=VALUE`.
 | `NINFER_MEDIA_NATIVE_PNG=ON` | decodes PNG images natively instead of through FFmpeg, as Windows builds do by default, so that decoder can be tested on Linux |
 | `NINFER_DIRECTSTORAGE=ON` | Windows: fetches the DirectStorage 1.3 runtime and offers `--disk-kv-directstorage` for disk-tier restores |
 
+`NINFER_SM89_FP8` follows the off-by-default rule: on a build carrying `89` it compiles the
+plain-E4M3 A8 prefill units, and a standard build is the dequantizing A16-only behavior (`OFF`,
+the default for Ada). Running the sm_89 A8 route takes the option plus
+the runtime flag `--ada-fp8` ([serving](serving.md)): a load with the flag set refuses a build
+without the unit, or a pipeline rank that is neither Blackwell nor sm_89.
+
 The Windows option compiles against Windows headers but has not been run on this line.
 At run time, `NINFER_CUDA_SYNC=spin|blocking|yield|auto` selects the CUDA synchronization schedule
 (unset keeps CUDA's default) and `NINFER_T2_A8_TILE=off` returns the ternary prefill route to its
@@ -374,20 +380,25 @@ At run time, `NINFER_CUDA_SYNC=spin|blocking|yield|auto` selects the CUDA synchr
 
 `scripts/` holds the download script, the launcher and the packager, each with a Windows twin.
 The download script saves models under `scripts/models` by default and checks their size and
-SHA-256:
+SHA-256. Its keys are in `scripts/model-catalog.txt` (`--list` prints them): the README's models,
+their n-gram tables and the official artifacts, each at a pinned revision. A key brings what it
+needs: a model its n-gram table, an adapter its base model.
 
 ```bash
+./scripts/download-model.sh --list
 ./scripts/download-model.sh qwen38-27b
-./scripts/download-model.sh qwen36-35b-a3b
-./scripts/download-model.sh qwen36-27b
+./scripts/download-model.sh qwen4-35b-a3b-ud-iq4_xs
 ```
 
-Set `NINFER_MODEL_DIR` to use another model directory. `run.sh` serves either model, and
+Set `NINFER_MODEL_DIR` to use another model directory. `run.sh` serves `qwen38-27b` and
+`qwen36-35b-a3b` with their measured profiles, and any other model or adapter key with its
+[launch recipe](recipes.md) from `configs/`; options after `--` go to the server.
 `NINFER_MODEL` points it at a model path anywhere:
 
 ```bash
 ./scripts/run.sh qwen38-27b
 ./scripts/run.sh qwen36-35b-a3b
+./scripts/run.sh qwen4-35b-a3b-ud-iq4_xs -- --max-context 131072
 NINFER_MODEL=/path/to/qwen3_8_27b.ninfer ./scripts/run.sh qwen38-27b int8
 ```
 
@@ -395,7 +406,8 @@ The launcher uses `build-linux/apps/ninfer-serve` when the executable is not bes
 Set `NINFER_SERVER` to select another executable. Profiles and the measurements behind them are in
 [launcher profiles](maintainer/launcher-profiles.md).
 
-`scripts/package-release.sh` creates split Linux `tar.gz` volumes; `scripts/package-release.ps1`
+Install `zstd` to package a Linux build.
+`scripts/package-release.sh` creates split Linux `tar.zst` volumes. `scripts/package-release.ps1`
 creates Windows 7-Zip volumes. Names contain the platform, CUDA minor version, architecture list
 and source commit; `BUILD-INFO.json` records the version. `build.sh --package` and `build.ps1 -Package`
 run the packagers after a build. The Native release workflow builds Debian 13 and Windows packages

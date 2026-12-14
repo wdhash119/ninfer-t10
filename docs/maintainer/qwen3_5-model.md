@@ -78,7 +78,7 @@ this Dense geometry, while training results, representations and frontend semant
 
 Config parsing accepts structural variation. Actual execution remains bounded by implemented
 Ops: the current fused input projections have explicit Dense/MoE shapes, GDN uses the implemented
-128-dimensional recurrence, and the native sparse-MoE path uses 256 experts with top-8 routing.
+128-dimensional recurrence, and the native sparse-MoE path uses 256 experts with top-8 routing by default.
 The current multimodal RoPE entry requires the implemented interleaved axis mapping. These checks
 belong to the relevant consumers; parsing a config is not a promise to execute every size.
 
@@ -108,6 +108,19 @@ describes the difference between logical views and native operand restrictions.
 shared. MTP and draft components reference Text's embedding/head rather than introduce private
 copies by default. Shared weights keep independent Uses and activation permissions. The stored
 NVFP4 weight divisor belongs to its parent; an activation divisor belongs to a mathematical input.
+
+### Ada FP8 prefill
+
+On an [sm_89 build with FP8 enabled](build-system.md#ada-fp8-89), `--ada-fp8` keeps the
+artifact's A8 activation permissions on Ada ranks. It applies to registered
+`FP8_E4M3FN_ROW_BF16` projections in the Qwen3.5 family. The projection uses A16 below its
+measured token widths. Unregistered tensor-parallel shapes use A16 on Ada. A Blackwell
+rank keeps its own schedules. This option changes activation rounding and can change output.
+See [quality and throughput](../performance/rtx-4090-fp8-a8-2026-11.md).
+
+Two separate options combine normalization and activation quantization on eligible projections.
+`--fp8-fuse-rmsnorm` covers the attention input and MLP gate/up projections.
+`--fp8-fuse-gated-norm` covers the GDN output projection. Both default to off.
 
 ## Text block mathematics
 
@@ -234,6 +247,15 @@ y = y_routed + sigmoid(W_shared_score h) * shared
 The shared expert always executes and is outside top-k. Logical expert id e identifies router row e
 and the corresponding expert matrices. Physical bank ordering and fused dispatch preserve that
 relationship. Router loss coefficients and training-only outputs add no inference term.
+
+The [experimental `--experts-per-token` option](../cli.md#experimental-moe-routing) sets K
+from 1 to 16 for the text layers and the MoE MTP block. At K=8 the router uses its fixed sorting
+network. For other values a warp merges 32 sorted lists, and single-token calls use the Small-T
+expert products. Grouped prefill sizes its assignments for K and keeps enough space for the
+FP32 reduction even when K is small. The selected weights sum to one unless
+`--expert-token-alpha` keeps the denominator of the trained eight routes. The shared gate stays
+independent. The same choice applies to resident experts, tensor-parallel shares and streamed
+experts, including the CPU share of misses.
 
 
 #### Routed expert residency
@@ -584,6 +606,25 @@ reuses the work of earlier requests:
 - A template loop that scans the rest of the conversation from each message (Gemma 4's template
   has two) costs time quadratic in the message count. The Jinja engine builds a loop's per-item
   scope only for a filter test, and its loop object only when the body names `loop`.
+
+#### Tokenization
+
+The frontend skips to the next possible added token when all markers start with the same byte.
+It checks the second byte before comparing candidates and keeps their match order and literal
+span exclusions. A one-byte marker can precede any byte.
+
+Byte-level BPE looks up a whole word by its normalized bytes when the model sets
+`ignore_merges`. For other words up to 16 bytes, it keeps the symbols in byte order and
+updates the two adjacent pairs after each merge. The lowest rank wins, with ties going to the
+leftmost pair. Longer words and Gemma 4's SentencePiece runs use the same ranked heap.
+SentencePiece looks up the initial code points in pages of 256 entries. A space uses U+2581.
+A missing symbol falls back to the original bytes. Cached byte-level word boundaries store token
+counts relative to their run, so a different preceding message can reuse them directly.
+
+On an Apple M2 Max with Apple Clang 21 (`-O3`), encoding 958,404 bytes of C++ source took
+11.58 ms with the Qwen4-35B-A3B tokenizer and 20.22 ms with Qwen3.5-4B. An exact repeat took
+0.15 and 0.23 ms respectively. These medians cover four calls per case on the CPU and exclude
+template rendering, model execution and tokenizer construction.
 
 ## State and numerical boundaries
 

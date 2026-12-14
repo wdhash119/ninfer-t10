@@ -20,6 +20,7 @@
 #include "models/qwen3_5/program/prefix/block_keys.h"
 #include "text/unicode.h"
 #include "text/bad_words.h"
+#include "text/banned_scripts.h"
 #include "text/structured_output.h"
 #include "models/qwen3_5/frontend/tool_grammar.h"
 #include "models/qwen3_5/frontend/tool_open_token.h"
@@ -604,6 +605,51 @@ VisionItem convert_vision_item(fi::VisionItem item) {
     return result;
 }
 
+void append_vision_execution_items(PreparedPromptData& result, VisionItem item,
+                                   std::shared_ptr<const PreparedMediaPayload> payload,
+                                   std::uint32_t batch_tokens) {
+    if (batch_tokens == 0 || item.modality != PromptModality::Video) {
+        result.vision_items.push_back(std::move(item));
+        result.media_payloads.push_back(std::move(payload));
+        return;
+    }
+    const std::size_t groups        = item.grid.temporal;
+    const std::size_t group_patches = std::size_t(item.grid.height) * item.grid.width;
+    const std::size_t group_tokens  = group_patches / kRawPatchesPerVisionToken;
+    if (!group_tokens || group_tokens > batch_tokens || !payload ||
+        item.token_spans.size() != groups || item.timestamps.size() != groups ||
+        item.patch_count != groups * group_patches ||
+        payload->patch_elements != item.patch_count * kPreparedVisionPatchFeatures) {
+        throw std::logic_error("invalid native video execution geometry");
+    }
+    const std::size_t per_batch = batch_tokens / group_tokens;
+    if (groups <= per_batch) {
+        result.vision_items.push_back(std::move(item));
+        result.media_payloads.push_back(std::move(payload));
+        return;
+    }
+    for (std::size_t first = 0; first < groups; first += per_batch) {
+        const std::size_t count = std::min(per_batch, groups - first);
+        VisionItem slice;
+        slice.modality       = item.modality;
+        slice.grid           = item.grid;
+        slice.grid.temporal  = static_cast<std::int32_t>(count);
+        slice.patch_begin    = item.patch_begin + first * group_patches;
+        slice.patch_count    = count * group_patches;
+        slice.content_digest = item.content_digest;
+        slice.timestamps.assign(item.timestamps.begin() + first,
+                                item.timestamps.begin() + first + count);
+        slice.token_spans.assign(item.token_spans.begin() + first,
+                                 item.token_spans.begin() + first + count);
+        auto view            = std::make_shared<PreparedMediaPayload>();
+        view->backing        = payload;
+        view->backing_offset = first * group_patches * kPreparedVisionPatchFeatures;
+        view->patch_elements = slice.patch_count * kPreparedVisionPatchFeatures;
+        result.vision_items.push_back(std::move(slice));
+        result.media_payloads.push_back(std::move(view));
+    }
+}
+
 StopPolicy merge_stop_policy(const fi::Tokenizer& tokenizer, const StopPolicy& caller) {
     StopPolicy result;
     result.publish_stop_token = caller.publish_stop_token;
@@ -1090,6 +1136,16 @@ public:
         } else {
             fi::bound_merged_tokens(processor, options.vision_max_merged_tokens);
         }
+        if (options.vision_adaptive_video && vision_enabled &&
+            (options.architecture == Architecture::Qwen4Exp ||
+             options.architecture == Architecture::Qwen4)) {
+            video_batch_tokens = options.vision_max_merged_tokens == 0
+                                     ? static_cast<std::uint32_t>(kMaximumVisionItemTokens)
+                                     : options.vision_max_merged_tokens;
+            processor.video_group_tokens = std::max<std::uint32_t>(1, video_batch_tokens / 2);
+            // Bound source work separately from retained frames (each is resized immediately).
+            processor.max_decoded_video_pixels = 8ULL << 30;
+        }
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
         }
@@ -1334,13 +1390,19 @@ public:
 
     mutable std::mutex grammar_mutex;
     mutable std::unique_ptr<text::StructuredCompiler> grammar_compiler;
+    mutable std::unique_ptr<text::StructuredCompiler> qwen_call_compiler;
+    mutable bool separate_call_vocabulary = false;
     // The tokens as text for banned words (bad_words), made with the first request that bans any.
     mutable std::unique_ptr<text::BadWordsVocabulary> bad_words_vocabulary;
     mutable bool tool_open_resolved = false;
     mutable std::optional<TokenId> tool_open_token;
+    // The tokens' masks for banned scripts (banned_scripts), made with the first request that
+    // bans any.
+    mutable std::unique_ptr<text::BannedScriptsVocabulary> banned_scripts_vocabulary;
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     fi::ProcessorOptions processor;
+    std::uint32_t video_batch_tokens = 0;
     std::shared_ptr<fi::MediaPreprocessCache> media_cache;
     StopPolicy defaults;
     ModelSamplingDefaults sampling;
@@ -1697,10 +1759,15 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         result.token_types         = std::move(processed.token_types);
         result.positions           = std::move(processed.positions);
         result.rope_delta          = processed.rope_delta;
-        result.media_payloads      = std::move(processed.media_payloads);
         result.vision_items.reserve(processed.vision_items.size());
-        for (fi::VisionItem& item : processed.vision_items) {
-            result.vision_items.push_back(convert_vision_item(std::move(item)));
+        result.media_payloads.reserve(processed.media_payloads.size());
+        if (processed.vision_items.size() != processed.media_payloads.size()) {
+            throw std::logic_error("prepared Vision items and payloads disagree");
+        }
+        for (std::size_t i = 0; i < processed.vision_items.size(); ++i) {
+            append_vision_execution_items(
+                result, convert_vision_item(std::move(processed.vision_items[i])),
+                std::move(processed.media_payloads[i]), impl_->video_batch_tokens);
         }
         result.prepare.media_items              = processed.stats.media_items;
         result.prepare.media_bytes              = processed.stats.media_bytes;
@@ -1875,6 +1942,10 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
                                std::move(messages),
                                render_options(options, impl_->tool_call_syntax()), control));
     } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
+}
+
+runtime::VisionEmbeddingCache* Frontend::vision_embedding_cache() const noexcept {
+    return impl_ ? impl_->media_cache.get() : nullptr;
 }
 
 MediaCacheSummary Frontend::media_cache_summary() const {
@@ -2105,6 +2176,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const ThinkingControlOptions& thinking,
                                             const StructuredOutputOptions& structured,
                                             std::span<const std::string> bad_words,
+                                            std::span<const std::string> banned_scripts,
                                             const ToolChoice& tool_choice) const {
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
@@ -2167,7 +2239,16 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                               : fi::structured_tool_call_format(*tools);
         }
         std::lock_guard lock(impl_->grammar_mutex);
-        if (!impl_->grammar_compiler) {
+        // Qwen4 stores its XML delimiters as special tokens. The tool grammar needs their
+        // bytes to enter and leave a call. Keep them out of plain response grammars regardless
+        // of which kind of request populated the compiler cache first.
+        const bool qwen = impl_->tool_call_syntax() == fi::ToolCallSyntax::Qwen;
+        const bool qwen_calls = tools && qwen;
+        const auto compiler_for_request = [&]() -> std::unique_ptr<text::StructuredCompiler>& {
+            return qwen_calls && impl_->separate_call_vocabulary ? impl_->qwen_call_compiler
+                                                                 : impl_->grammar_compiler;
+        };
+        if (!compiler_for_request()) {
             std::vector<std::string> vocab(impl_->tokenizer->vocab_size());
             const auto markup = [&](std::size_t id) {
                 const auto token = static_cast<std::int32_t>(id);
@@ -2180,29 +2261,32 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
             for (std::size_t id = 0; id < vocab.size(); ++id) {
                 if (!impl_->tokenizer->is_valid_token(id)) { continue; }
                 const auto bytes = impl_->tokenizer->decode_token_bytes(id, false);
-                if (!impl_->tokenizer->is_special_token(id) || markup(id) || bytes == "</think>" ||
-                    (qwen_tool_syntax && (bytes == "<tool_call>" || bytes == "</tool_call>"))) {
-                    vocab[id] = bytes;
+                if (impl_->tokenizer->is_special_token(id) && !markup(id) && bytes != "</think>") {
+                    if (!qwen || !fi::is_qwen_call_delimiter(bytes)) { continue; }
+                    impl_->separate_call_vocabulary = true;
+                    if (!qwen_calls) { continue; }
                 }
+                vocab[id] = bytes;
             }
-            impl_->grammar_compiler = std::make_unique<text::StructuredCompiler>(
-                std::move(vocab), impl_->tokenizer->default_stop_token_ids());
+            const auto cache_bytes = text::StructuredCompiler::kCacheBytes /
+                                     (impl_->separate_call_vocabulary ? 2 : 1);
+            compiler_for_request() = std::make_unique<text::StructuredCompiler>(
+                std::move(vocab), impl_->tokenizer->default_stop_token_ids(), cache_bytes);
         }
-        // Inkling's call blocks come anywhere in the turn, so its calls' format holds the whole
-        // turn, with no reasoning close.
+        auto& compiler = *compiler_for_request();
         if (tools_constrained) {
-            grammar = impl_->grammar_compiler->compile_model(
+            grammar = compiler.compile_model(
                 fi::tool_grammar(*tools, structured), structured, envelope.reasoning_close,
                 prompt.data_->assistant_continuation);
         } else if (structured.kind != StructuredOutputKind::None) {
-            grammar = impl_->grammar_compiler->compile(structured, envelope);
+            grammar = compiler.compile(structured, envelope);
         } else if (impl_->inkling) {
-            grammar = impl_->grammar_compiler->compile_format(fi::inkling_tool_call_text_format(*tools));
+            // Inkling's call blocks can appear anywhere in the turn, with no reasoning close.
+            grammar = compiler.compile_format(fi::inkling_tool_call_text_format(*tools));
         } else {
-            grammar = impl_->grammar_compiler->compile_format(
-                impl_->deepseek ? fi::deepseek_tool_call_text_format(*tools)
-                                : fi::tool_call_text_format(*tools),
-                envelope);
+            const auto format = impl_->deepseek ? fi::deepseek_tool_call_text_format(*tools)
+                                                : fi::tool_call_text_format(*tools);
+            grammar = compiler.compile_format(format, envelope);
         }
     }
     std::optional<TokenId> suppressed_tool_open;
@@ -2211,6 +2295,31 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         !prompt.data_->tool_call_output->tools.empty()) {
         suppressed_tool_open = impl_->unique_tool_open_token();
     }
+    // The tokens as text: a special token has none, and separates the text around it.
+    const auto token_text = [&] {
+        std::vector<std::string> text(impl_->tokenizer->vocab_size());
+        for (std::size_t id = 0; id < text.size(); ++id) {
+            if (impl_->tokenizer->is_valid_token(static_cast<int>(id)) &&
+                !impl_->tokenizer->is_special_token(static_cast<int>(id))) {
+                text[id] = impl_->tokenizer->decode_token_bytes(static_cast<int>(id), false);
+            }
+        }
+        return text;
+    };
+    if (!banned_scripts.empty()) {
+        const std::vector<std::string> scripts = text::normalize_banned_scripts(banned_scripts);
+        const text::BannedScriptsVocabulary* vocabulary = nullptr;
+        {
+            std::lock_guard lock(impl_->grammar_mutex);
+            if (!impl_->banned_scripts_vocabulary) {
+                impl_->banned_scripts_vocabulary =
+                    std::make_unique<text::BannedScriptsVocabulary>(token_text());
+            }
+            vocabulary = impl_->banned_scripts_vocabulary.get();
+        }
+        grammar = text::GrammarState::with_banned_tokens(std::move(grammar),
+                                                         vocabulary->tokens(scripts));
+    }
     std::shared_ptr<const text::BadWordsFilter> filter;
     if (!bad_words.empty()) {
         const std::vector<std::string> words = text::normalize_bad_words(bad_words);
@@ -2218,16 +2327,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         {
             std::lock_guard lock(impl_->grammar_mutex);
             if (!impl_->bad_words_vocabulary) {
-                // A special token has no text: it separates the text around it.
-                std::vector<std::string> text(impl_->tokenizer->vocab_size());
-                for (std::size_t id = 0; id < text.size(); ++id) {
-                    if (impl_->tokenizer->is_valid_token(static_cast<int>(id)) &&
-                        !impl_->tokenizer->is_special_token(static_cast<int>(id))) {
-                        text[id] = impl_->tokenizer->decode_token_bytes(static_cast<int>(id), false);
-                    }
-                }
-                impl_->bad_words_vocabulary =
-                    std::make_unique<text::BadWordsVocabulary>(std::move(text));
+                impl_->bad_words_vocabulary = std::make_unique<text::BadWordsVocabulary>(token_text());
             }
             vocabulary = impl_->bad_words_vocabulary.get();
         }

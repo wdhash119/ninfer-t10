@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -36,6 +37,8 @@ struct LoadOptions {
     // Host as Device.
     EmbeddingResidency embedding_residency = EmbeddingResidency::Device;
     ExpertResidency expert_residency = ExpertResidency::Device;
+    std::optional<std::uint32_t> experts_per_token;
+    bool expert_token_alpha = false;
     // Execution selection carried with the instance: admit the integer small-T gate_up route at
     // verify widths (see execution::DenseParameters::verify_gate_up_policy).
     bool mlp_a8_decode = false;
@@ -43,6 +46,11 @@ struct LoadOptions {
     bool prefill_a8 = true;
     // Admit the NVFP4 W4A8 (int8-activation) family; see EngineOptions::nvfp4_w4a8_int.
     bool nvfp4_w4a8_int = false;
+    // See EngineOptions::fp8_fuse_rmsnorm / fp8_fuse_gated_norm: the FP8 A8 producer-norm fusions.
+    bool fp8_fuse_rmsnorm = false;
+    bool fp8_fuse_gated_norm = false;
+    // Admit the FP8 A8 routes on sm_89 ranks; see EngineOptions::ada_fp8.
+    bool ada_fp8 = false;
     // Prefer the dequantising NVFP4 A16 routes over a native-FP4 card's A4 permission; see
     // EngineOptions::nvfp4_w4a16.
     bool nvfp4_w4a16 = false;
@@ -142,6 +150,8 @@ struct LoadOptions {
             return "dflash2";
         case SpeculativeBackend::DSpark:
             return "dspark";
+        case SpeculativeBackend::DMtp:
+            return "dmtp";
         case SpeculativeBackend::DSpine:
             return "dspine";
         }
@@ -193,9 +203,14 @@ struct LoadOptions {
             .mtp_experts_q4 = options.mtp_experts_q4,
             .embedding_residency = options.embedding_residency,
             .expert_residency = options.expert_residency,
+            .experts_per_token = options.hybrid_experts.experts_per_token,
+            .expert_token_alpha = options.hybrid_experts.token_alpha,
             .mlp_a8_decode  = options.mlp_a8_decode,
             .prefill_a8     = options.prefill_a8,
             .nvfp4_w4a8_int = options.nvfp4_w4a8_int,
+            .fp8_fuse_rmsnorm = options.fp8_fuse_rmsnorm,
+            .fp8_fuse_gated_norm = options.fp8_fuse_gated_norm,
+            .ada_fp8        = options.ada_fp8,
             .nvfp4_w4a16    = options.nvfp4_w4a16,
             .prefill_cublas = options.prefill_cublas,
             .prefill_cublas_projections = options.prefill_cublas_projections,

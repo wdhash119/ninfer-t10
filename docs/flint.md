@@ -106,9 +106,10 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
 - **Sampling defaults.** The release's: temperature 1.0, top-p 0.95, top-k 20.
 - **Speculative decoding by context lookup.** Recursive publishes no draft model. `--lookup-ngram
   N` proposes what followed the last N tokens' earlier occurrence in the sequence (up to
-  `--lookup-draft-tokens`, 7 by default and at most): the occurrence the sequence was already copying while
-  it still matches, else the newest, and the target verifies the proposal in one pass of
-  decode rows; the output is the one plain decoding gives. Serving one request at a time
+  `--lookup-draft-tokens`, 7 by default and at most): the occurrence the sequence was already
+  copying while it still matches, for 64 tokens past an edit the nearest occurrence of its last four
+  tokens within 64 positions of that copy, else the newest, and the target verifies the proposal in
+  one pass of decode rows; the output is the one plain decoding gives. Serving one request at a time
   (`--max-concurrency 1`) without `--spec`, Flint drafts with `--lookup-ngram 8`; `--spec none` turns
   it off. A [DSpine](maintainer/dspine.md)
   drafter trained for Flint drafts with `--spec dspine --draft-model PATH --draft-tokens N` (1 to
@@ -160,6 +161,9 @@ IQ4_XS, the routed experts' [gate; up] banks in IQ4_XS, Q5_K, Q4_K or IQ3_S and 
 in Q5_K, IQ4_XS, Q6_K or Q8_0, block by block as the GGUF chose them.
 
 ## Running
+
+To change the number of routed experts per token, see
+[experimental MoE routing](cli.md#experimental-moe-routing).
 
 ```bash
 # A chat server for four concurrent requests over 64K-token contexts.
@@ -249,8 +253,9 @@ keeps instead of prefilling those tokens again:
 - **Shared prefixes.** A prompt chunk also ends where the frontend marks a prefix other requests
   share (the end of the leading system messages, of the tool declarations, a declared cache
   boundary), and the state there goes to an image too when saving it and copying it back take less
-  time than computing its tokens again (about 50 tokens on). A disposable request (a decision read)
-  leaves no image of its end.
+  time than computing its tokens again (about 50 tokens on). A waiting prompt can pick up a
+  longer shared prefix before its first chunk. A disposable request (a decision read) leaves
+  no image of its end.
 - **Documents, files and slots.** A long last message also keeps a state inside it, where a later
   prompt with the same document and another question resumes; images go to a disk tier, a prefix
   cache file and session slot files ([Serving](serving.md#context-cache-of-the-other-families)).

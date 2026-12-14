@@ -28,11 +28,13 @@
 #include "ninfer/observability/resources.h"
 #include "models/qwen4_exp/expert_cache.h"
 #include "models/qwen4_exp/hybrid_experts.h"
+#include "models/qwen4_exp/kv_pages.h"
 #include "models/qwen4_exp/model.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen4_exp/shared_kv.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "runtime/contract/vision_embedding_cache.h"
 
 #include <atomic>
 #include <cstdint>
@@ -44,6 +46,10 @@
 #include <vector>
 
 namespace ninfer::models::qwen4_exp {
+
+// The verification kernel takes up to 63 drafts at one sequence. More than 15
+// require wide_columns_exact() so each column keeps the bits of a decode step.
+inline constexpr std::uint32_t kMaxLookupDrafts = 63;
 
 struct ExecutorOptions {
     std::uint32_t max_context = 32768;
@@ -76,9 +82,11 @@ struct ExecutorOptions {
     static constexpr std::uint64_t kAutoExpertCache = ~std::uint64_t{0};
     std::uint64_t expert_cache_bytes                = kAutoExpertCache;
     HybridExpertOptions hybrid_experts;
-    // Decode steps (one token), verifications of up to eight tokens and draft chains of a single
-    // sequence of device- and host-resident experts replay CUDA Graphs, a graph per segment of
-    // consecutive layers on one device, which the sequences share.
+    std::int32_t normalization_top = 0; // token-alpha denominator, zero uses the selected count
+    // Decode steps (one token), verifications of up to eight tokens (and a context lookup's widest
+    // round past fifteen drafts) and draft chains of a single sequence of device- and host-resident
+    // experts replay CUDA Graphs, a graph per segment of consecutive layers on one device, which
+    // the sequences share.
     bool cuda_graphs = true;
     // A model loaded with its Vision tower: the most merged tokens of the media one prompt encodes
     // (those past the prefix it resumes from), which sizes the encoder's workspace and the
@@ -97,20 +105,25 @@ struct ExecutorOptions {
     // what one decode or verification call reads), the ones the indexer selected most recently.
     // A prompt chunk reads one layer's KV from a staging copy on the device.
     std::uint32_t kv_resident = 0;
-    // With kv_resident 0 on one device: the layers stream as with kDefaultKvResidentPositions when
-    // every position's KV would take more than half the device memory free after the weights, or
-    // half as many where a drafter runs and the indexer's pooled keys and a prompt chunk's scores
-    // would take more than half that memory, where the indexer also scores a chunk's queries in
-    // spans (--kv-resident auto with device experts), so a long context leaves room for the
-    // drafter and the workspace.
+    // With kv_resident 0 on one device (--kv-resident auto with device experts): every position's
+    // KV stays on the device when, once everything else is allocated, it leaves room for the
+    // sequences' snapshots and 320 MiB; else the layers stream, each keeping as many positions'
+    // blocks as leave that room beside the staging copy and the widest prompt span with its expert
+    // groups, at least kDefaultKvResidentPositions, or half as many where a drafter runs and the
+    // indexer needs over half the free memory or the streamed prompt budget exceeds it.
     bool kv_resident_when_short = false;
+    bool fit_prefill_chunk = false; // The Engine may narrow its automatic prompt chunk.
     // Drafts per speculative round (1..15), for a model loaded with its MTP block (or with
     // `dflash2`, its DFlash2 drafter); 0 runs without speculation.
     std::uint32_t draft_tokens = 0;
-    // The most drafts a context lookup proposes a round (0..15, with draft_tokens): a
-    // verification checks up to the wider of the two, while the drafter's rounds keep
-    // draft_tokens.
+    // The most drafts a context lookup proposes a round (0..kMaxLookupDrafts, with draft_tokens;
+    // more than 15 where wide verifications keep decode bits): a verification checks up to the
+    // wider of the two, while the drafter's rounds keep draft_tokens.
     std::uint32_t lookup_tokens = 0;
+    // lookup_tokens is the automatic width: the executor widens it to the automatic limit where a
+    // verification of that many columns keeps every column's decode bits (one sequence on one
+    // device, device-resident GGUF experts, no loop adapter); options() reports the width chosen.
+    bool widen_lookup = false;
     // The drafts come from the DFlash2 drafter the model was loaded with (one masked block over
     // a context ring of the target's features) instead of the MTP block.
     bool dflash2 = false;
@@ -138,13 +151,14 @@ struct MediaItem {
     const qwen3_5::VisionItemControl* control = nullptr;
 };
 
-// One round of a prompt's media (Executor::set_media): the items it encoded, the prompt position
-// up to which their embeddings let the prompt prefill, and with a streamed tower the bytes of its
-// blocks the items uploaded.
+// One media round covers both encoded and cached items. Only an encoder miss
+// can stream tower weights. The ready position bounds the next prompt step.
 struct MediaRound {
     std::size_t encoded = 0;
+    std::size_t cached = 0;
     std::uint32_t ready = 0;
     std::uint64_t streamed_bytes = 0;
+    double streamed_seconds = 0.0;
 };
 
 // One sequence's prompt tokens in a packed prompt span (Executor::forward_pieces).
@@ -183,6 +197,13 @@ struct ExecutorMemory {
     std::uint64_t kv_bytes      = 0;
     std::uint64_t host_kv_bytes = 0;
     bool streamed_kv            = false;
+    // The positions whose blocks a streamed layer's pool holds.
+    std::uint32_t kv_pool_positions = 0;
+    // A prompt span's tokens (0 without spans) and its planes' bytes, in workspace_bytes, with
+    // those of its expert groups of up to span_group_tokens tokens (0 without groups).
+    std::uint32_t span_tokens       = 0;
+    std::uint64_t span_bytes        = 0;
+    std::uint32_t span_group_tokens = 0;
     // A streamed Vision tower's window (--vision-residency overlay): the start of rank 0's
     // workspace, in workspace_bytes, which one item's blocks and encode take.
     std::uint64_t vision_window_bytes = 0;
@@ -222,6 +243,8 @@ struct SequenceImage {
     bool drafter_follows = false;
     // As SequenceSnapshot::loop_cd_off; load_image() sets the sequence so.
     bool loop_cd_off = false;
+    // Process-local hints only. Records on disk always stand on their own.
+    mutable KvPrefix prefix{};
 };
 
 class Executor {
@@ -276,6 +299,11 @@ public:
     [[nodiscard]] std::uint64_t graph_bytes() const;
     // Gives `out` the device buffers snapshot() fills for a sequence, unless it has them.
     void size_snapshot(SequenceSnapshot& out);
+    // The device bytes those buffers take, by device rank.
+    [[nodiscard]] std::vector<std::uint64_t> snapshot_bytes() const;
+    // The device bytes of one sequence's own state (recurrent state, indexer keys, KV or its
+    // streamed pool, MTP state), by device rank: what one sequence fewer gives back.
+    [[nodiscard]] std::vector<std::uint64_t> sequence_bytes() const;
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
 
     // Prompt tokens one forward() may take: prefill_chunk, or with layer-major spans (one stage,
@@ -340,6 +368,8 @@ public:
     [[nodiscard]] bool runs_branches() const noexcept;
     // The most logit rows one pass leaves.
     [[nodiscard]] std::uint32_t max_logit_rows() const noexcept;
+    // The most sequences in a plain generation step that keep the target's decode arithmetic.
+    [[nodiscard]] std::uint32_t plain_step_width() const noexcept;
     // Runs one token of each of `sequences` (distinct) at its next position in one pass, and
     // leaves their logits in logits(), one column per sequence in that order. The experts read
     // their weights once for the whole batch; each sequence's mixers run on its own state.
@@ -362,8 +392,10 @@ public:
     // The lowest position the sequence moved back to since the last call or load_image(): the
     // state before it is the one they left. 0 at first.
     std::uint32_t take_image_floor(std::uint32_t sequence);
-    // Makes the sequence hold the image's state; returns once the copies are done.
-    void load_image(std::uint32_t sequence, const SequenceImage& image,
+    // Target positions for which several sequences use the same physical KV.
+    [[nodiscard]] std::uint64_t shared_kv_tokens() const;
+    // Restore the image. Return the bytes copied, excluding pages already resident.
+    std::uint64_t load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes);
     // Publishes or withdraws the complete QSA pages of an exact token+media prefix. Publication
     // does not keep the source session alive; the registry owns independent references.
@@ -386,7 +418,8 @@ public:
     // media replace them, so the prompt must be prefilled to `ready` before that. Returns once the
     // tower has run.
     MediaRound set_media(std::uint32_t sequence, std::span<const MediaItem> items,
-                         std::vector<std::int32_t> rope_positions, std::int32_t rope_delta);
+                         std::vector<std::int32_t> rope_positions, std::int32_t rope_delta,
+                         runtime::VisionEmbeddingCache* cache = nullptr);
     [[nodiscard]] bool vision() const noexcept;
 
     // Speculative decoding with the MTP block or the DFlash2 drafter; every call needs an
