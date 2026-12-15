@@ -1556,6 +1556,11 @@ int run_serve_option_tests() {
         (void)parse({"ninfer-serve", "model.ninfer", "--default-thinking-budget", "0"});
     } catch (const std::invalid_argument&) { zero_thinking_budget_rejected = true; }
     failures += check(zero_thinking_budget_rejected, "zero --default-thinking-budget was accepted");
+    const ServeOptions answer_reserve =
+        parse({"ninfer-serve", "model.ninfer", "--thinking-answer-reserve", "256"});
+    failures += check(defaults.thinking_answer_reserve == 512 &&
+                          answer_reserve.thinking_answer_reserve == 256,
+                      "--thinking-answer-reserve did not preserve its value");
     failures += check(defaults.thinking_budget_message.empty(),
                       "thinking budget message is unexpectedly configured by default");
     const ServeOptions thinking_message =
@@ -2281,8 +2286,16 @@ int run_serve_option_tests() {
         to_request_options(request, thinking_budget, semantics, thinking_budget.allow_prefix_reuse)
                 .execution.thinking.budget == 37,
         "thinking-enabled request did not inherit the server budget");
+    failures += check(
+        to_request_options(request, answer_reserve, semantics, answer_reserve.allow_prefix_reuse)
+                .execution.thinking.answer_reserve == 256,
+        "thinking-enabled request did not inherit the answer reserve");
     request.enable_thinking = false;
     const auto non_thinking = resolve_prompt_semantics(request, thinking_budget);
+    failures += check(
+        to_request_options(request, answer_reserve, non_thinking, answer_reserve.allow_prefix_reuse)
+                .execution.thinking.answer_reserve == 0,
+        "non-thinking request inherited the answer reserve");
     failures += check(!non_thinking.reasoning_effort,
                       "disabled thinking retained an effective reasoning effort");
     failures += check(!to_request_options(request, thinking_budget, non_thinking,
@@ -2656,6 +2669,7 @@ int run_serve_option_tests() {
                                         "--stats-port",
                                         "--structured-output",
                                         "--temperature",
+                                        "--thinking-answer-reserve",
                                         "--thinking-budget-message",
                                         "--thorough-admission-search",
                                         "--top-k",
