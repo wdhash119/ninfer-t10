@@ -181,6 +181,7 @@ std::string read_ui_settings(const char* path) {
 // Spellings of one setting: a later layer's option replaces an earlier layer's other spelling.
 constexpr product::SettingAlias kSettingAliases[] = {
     {"device", "devices"},
+    {"copies", "devices"},
     {"vram-headroom-mib", "kv-headroom-mib"},
     {"full-draft-head", "lm-head-draft"},
     {"vision-offload", "vision-residency"},
@@ -291,7 +292,8 @@ std::string serve_usage_text(const char* argv0) {
            std::string(ninfer::product::kIq1mExpertsHelp) +
            "  --decode-rounds-per-prefill N decode rounds after each prefill chunk while\n"
            "                                others generate (0: chunk / 64; 1 alternates)\n"
-
+           "  --peer-prefill-span-chunks N  Qwen4Exp: cap a prefill span at N chunks\n"
+           "                                while a short peer prefills (0: off)\n"
            "  --prefill-stall-budget-ms N|round\n"
            "                                cut a prefill step to about N ms, or to about one\n"
            "                                decode round, while others generate (0: the\n"
@@ -308,8 +310,11 @@ std::string serve_usage_text(const char* argv0) {
            "                                metadata.name\n"
            "  --chat-template FILE          replace the artifact's chat template at startup\n"
            "  --device N                    CUDA device index (default 0)\n"
-           "  --devices A,B,...             one pipeline stage per listed device, 2..8\n"
-           "                                (Linux/Windows); excludes --device\n"
+           "  --devices A,B,...             one pipeline stage per listed device, 2..8;\n"
+           "                                excludes --device\n"
+           "  --copies \"A;B,C;...\"         one copy of the model per device list, 2..8, each\n"
+           "                                with its own lanes and caches, behind one name; a\n"
+           "                                conversation returns to the copy that read it\n"
            "  --stage-layers A,B,...        layers per stage in --devices order (default:\n"
            "                                split by free memory); with TP, each stage\n"
            "                                uses an equal, contiguous rank group\n"
@@ -378,6 +383,11 @@ std::string serve_usage_text(const char* argv0) {
            "                                it set refuses a build without the sm_89 A8 unit\n"
            "                                (NINFER_SM89_FP8), or a pipeline rank that is\n"
            "                                neither Blackwell nor sm_89\n"
+           "  --ada-fp8-fallback int8|a16  Qwen4Exp FP8 expert fallback when the FP8 A8\n"
+           "                                route is not live: a16 (default) runs the A16\n"
+           "                                expert route on the stored E4M3 codes -- exact\n"
+           "                                widening, FP32 row scale, slots stay FP8-sized;\n"
+           "                                int8 re-quantizes to Q8 group-32 (lossy, small slots)\n"
            "  --nvfp4-w4a8-int              NVFP4 weights on int8 tensor cores (W4A8),\n"
            "                                prefill and decode alike\n"
            "  --nvfp4-w4a16                 native-FP4 cards: NVFP4 weights on the A16\n"
@@ -513,6 +523,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --host-cache-max-mib N        with --host-cache-mib auto: the largest budget\n"
            "  --host-cache-percent N        with --host-cache-mib auto: the largest budget as\n"
            "                                a percentage of the machine's memory\n"
+           "  --stable-prefill              Flash-Next family: reuse only complete text prompt\n"
+           "                                chunks and run them independently (default off)\n"
            "  --host-cache-sharing          every family but Qwen3.5's core: a conversation's\n"
            "                                later host images take the pages an earlier one\n"
            "                                saved and copy only the rest (default on;\n"
@@ -899,6 +911,31 @@ std::vector<int> parse_device_list(std::string_view value) {
     return devices;
 }
 
+// "0;1,2": one copy of the model on device 0 and one on devices 1 and 2.
+std::vector<std::string> parse_copies(std::string_view value) {
+    std::vector<std::string> copies;
+    std::vector<int> seen;
+    for (;;) {
+        const std::size_t end = value.find(';');
+        copies.emplace_back(value.substr(0, end));
+        for (const int device : parse_device_list(copies.back())) {
+            if (std::find(seen.begin(), seen.end(), device) != seen.end()) {
+                throw std::invalid_argument("--copies names device " + std::to_string(device) +
+                                            " twice");
+            }
+            seen.push_back(device);
+        }
+        if (end == std::string_view::npos) { break; }
+        value.remove_prefix(end + 1);
+    }
+    if (copies.size() < 2 || copies.size() > kMaximumDevices) {
+        throw std::invalid_argument("--copies takes between two and " +
+                                    std::to_string(kMaximumDevices) +
+                                    " device lists separated by ';'");
+    }
+    return copies;
+}
+
 // "30,34": the layers each pipeline stage owns, one count per device in --devices. Whether they add
 // up to the model's layers is checked when the model loads; this only parses the shape.
 std::vector<std::uint32_t> parse_stage_layers(std::string_view text) {
@@ -1072,6 +1109,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 require_value("--decode-rounds-per-prefill"), "decode-rounds-per-prefill"));
             if (options.decode_rounds_per_prefill > 4096) {
                 throw std::invalid_argument("--decode-rounds-per-prefill must be in [0,4096]");
+            }
+            continue;
+        }
+        if (arg == "--peer-prefill-span-chunks") {
+            options.peer_prefill_span_chunks = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--peer-prefill-span-chunks"), "peer-prefill-span-chunks"));
+            if (options.peer_prefill_span_chunks > 8) {
+                throw std::invalid_argument("--peer-prefill-span-chunks must be in [0,8]");
             }
             continue;
         }
@@ -1305,6 +1350,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.context_cache.host_cache_percent = static_cast<std::uint32_t>(percent);
             continue;
         }
+        if (product::switch_option(arg, "stable-prefill", [&](bool on) {
+                options.context_cache.stable_prefill = on;
+            })) {
+            continue;
+        }
         if (product::switch_option(arg, "host-cache-sharing", [&](bool on) {
                 options.context_cache.host_cache_sharing = on;
             })) {
@@ -1499,6 +1549,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--device") {
             options.device = parse_nonnegative_int(require_value("--device"), "device");
             device_explicit = true;
+            continue;
+        }
+        if (arg == "--copies") {
+            options.copies = parse_copies(require_value("--copies"));
             continue;
         }
         if (arg == "--devices") {
@@ -1975,6 +2029,17 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "ada-fp8", [&](bool on) { options.ada_fp8 = on; })) {
             continue;
         }
+        if (arg == "--ada-fp8-fallback") {
+            const std::string value = require_value("--ada-fp8-fallback");
+            if (value == "int8") {
+                options.ada_fp8_fallback = AdaFp8Fallback::Int8;
+            } else if (value == "a16") {
+                options.ada_fp8_fallback = AdaFp8Fallback::A16;
+            } else {
+                throw std::invalid_argument("--ada-fp8-fallback must be int8 or a16");
+            }
+            continue;
+        }
         if (product::switch_option(arg, "nvfp4-w4a8-int", [&](bool on) { options.nvfp4_w4a8_int = on; })) {
             continue;
         }
@@ -2411,6 +2476,23 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     if (!options.devices.empty() && device_explicit) {
         throw std::invalid_argument("--device and --devices are mutually exclusive");
     }
+    if (!options.copies.empty()) {
+        if (device_explicit || !options.devices.empty()) {
+            throw product::OptionConflict({"copies", "devices"},
+                                          "--copies names every copy's devices: it excludes "
+                                          "--device and --devices");
+        }
+        if (options.router()) {
+            throw product::OptionConflict({"copies", "models-dir", "models-preset"},
+                                          "--copies serves one model: give an artifact path");
+        }
+        // The server's own options are checked against the copy with the most devices; each
+        // copy's are parsed again with its devices (copy_options).
+        for (const std::string& devices : options.copies) {
+            std::vector<int> list = parse_device_list(devices);
+            if (list.size() > options.devices.size()) { options.devices = std::move(list); }
+        }
+    }
     if (!options.stage_layers.empty() && options.devices.size() < 2) {
         throw product::OptionConflict(
             {"stage-layers", "devices"}, "--stage-layers needs --devices naming more than one device");
@@ -2772,6 +2854,23 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     return options;
 }
 
+ServeOptions copy_options(const ServeOptions& options, std::size_t index) {
+    product::CommandLine command_line{.program  = options.startup_argv.front(),
+                                      .artifact = options.artifact_path,
+                                      .layers   = options.model_layers};
+    command_line.layers.push_back(
+        {.source = "--copies", .arguments = {"--devices", options.copies.at(index)}});
+    ServeOptions copy = parse_serve_options(command_line);
+    if (index != 0) {
+        const std::string suffix = ".copy" + std::to_string(index + 1);
+        for (std::filesystem::path* path :
+             {&copy.context_cache.hybrid.persistent_file, &copy.context_cache.disk_kv_path}) {
+            if (!path->empty()) { *path += suffix; }
+        }
+    }
+    return copy;
+}
+
 std::string resolve_public_model_id(const ServeOptions& options,
                                     std::string_view artifact_model_name) {
     if (options.model_id_override.has_value()) { return *options.model_id_override; }
@@ -2791,15 +2890,18 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.device                   = options.device;
     engine_options.max_context              = options.max_context;
     engine_options.kv_capacity              = options.kv_capacity;
+    engine_options.kv_page_budget_mib       = options.kv_page_budget_mib;
     engine_options.kvmem                    = options.kvmem;
     engine_options.max_concurrency          = options.max_concurrency;
     engine_options.max_pending_requests     = options.max_pending_requests;
     engine_options.pending_timeout_ms       = options.pending_timeout_ms;
     engine_options.prefill_chunk            = options.prefill_chunk;
     engine_options.decode_rounds_per_prefill = options.decode_rounds_per_prefill;
+    engine_options.peer_prefill_span_chunks  = options.peer_prefill_span_chunks;
     engine_options.prefill_stall_budget_ms   = options.prefill_stall_budget_ms;
     engine_options.prefill_stall_round_budget = options.prefill_stall_round_budget;
     engine_options.decode_rounds_per_prefill = options.decode_rounds_per_prefill;
+    engine_options.peer_prefill_span_chunks  = options.peer_prefill_span_chunks;
     engine_options.prefill_stall_budget_ms   = options.prefill_stall_budget_ms;
     engine_options.prefill_stall_round_budget = options.prefill_stall_round_budget;
     engine_options.max_concurrency_auto     = options.max_concurrency_auto;
@@ -2846,6 +2948,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.fp8_fuse_rmsnorm         = options.fp8_fuse_rmsnorm;
     engine_options.fp8_fuse_gated_norm      = options.fp8_fuse_gated_norm;
     engine_options.ada_fp8                  = options.ada_fp8;
+    engine_options.ada_fp8_fallback         = options.ada_fp8_fallback;
     engine_options.nvfp4_w4a8_int           = options.nvfp4_w4a8_int;
     engine_options.nvfp4_w4a16              = options.nvfp4_w4a16;
     engine_options.prefill_cublas           = options.prefill_cublas;

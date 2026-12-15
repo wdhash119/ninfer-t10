@@ -51,10 +51,9 @@ sums](flint.md#f16-activation-sums)).
   sums its lanes. When
   a row's slices are not a whole number of 32, the rows' last slices spread over all lanes and
   each product returns to the lane that adds it, so the sums keep their bits while no lane waits
-  idle (every format but `Q2_K` and `IQ2_XS`, whose slice products the compiler forms differently
-  in another position). A `[gate; up]` pair of one type is one launch that writes
-  `silu(gate) * up`. A layer's separate products of one input format (Inkling's query, gate,
-  relative, key and value rows; Gemma 4's and Flint's query, key and value parts; the Qwen3.8-27B's
+  idle (every format but `Q2_K` and `IQ2_XS`, whose slices keep to the lane loop). A `[gate; up]`
+  pair of one type is one launch that writes `silu(gate) * up`. A layer's separate products of one
+  input format (Inkling's query, gate, relative, key and value rows; Gemma 4's and Flint's query, key and value parts; the Qwen3.8-27B's
   5120-wide inputs) share launches of up to four products and 10 blocks per SM by block type, K and
   row size, whatever products of other types lie between them, each product's rows computed as
   alone, so the outputs are the same bits. Below sm_90 the products at the 27B's widths (K = 5120,
@@ -224,7 +223,7 @@ arithmetic, and `IQ1_M` experts NInfer's tile loader.
 A converted artifact starts like any other; MTP, DFlash2 and Vision work as with the official
 artifact. A Qwen3.8-27B GGUF with a [condensed vocabulary](weight-conversion.md#a-condensed-vocabulary)
 converts with zero rows up to whole 128-row tiles and drafts with MTP or context lookup only. The GSQ-RCO IQ3_S conversion is published as
-[WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3):
+[WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all):
 
 ```bash
 ./build/apps/ninfer-serve models/Qwen3.8-27B-GSQ-RCO-IQ3_S-ninfer-v3.ninfer \

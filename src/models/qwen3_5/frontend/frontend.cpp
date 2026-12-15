@@ -1390,7 +1390,8 @@ public:
 
     mutable std::mutex grammar_mutex;
     mutable std::unique_ptr<text::StructuredCompiler> grammar_compiler;
-    mutable std::unique_ptr<text::StructuredCompiler> qwen_call_compiler;
+    // The vocabulary with the call markup of tokenizers that store it as special tokens.
+    mutable std::unique_ptr<text::StructuredCompiler> call_compiler;
     mutable bool separate_call_vocabulary = false;
     // The tokens as text for banned words (bad_words), made with the first request that bans any.
     mutable std::unique_ptr<text::BadWordsVocabulary> bad_words_vocabulary;
@@ -2181,9 +2182,11 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     std::shared_ptr<text::GrammarState> grammar;
+    // The call opener that ends open thinking under this grammar; empty where none does.
+    std::string_view reasoning_call;
     text::validate_structured_output(structured);
     const bool qwen_tool_syntax = !impl_->gemma && !impl_->flint && !impl_->deepseek &&
-                                  !impl_->inkling;
+                                  !impl_->inkling && !impl_->hy4;
     auto tools = qwen_tool_syntax
                      ? fi::select_tool_call_contract(prompt.data_->tool_call_output, tool_choice)
                      : prompt.data_->tool_call_output;
@@ -2194,10 +2197,12 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         tools = std::move(continuation);
     }
     const bool strict_tools = tools && fi::has_strict_tools(*tools);
-    if (strict_tools && (impl_->gemma || impl_->flint)) {
+    if (strict_tools && (impl_->gemma || impl_->flint || impl_->hy4)) {
         throw std::invalid_argument("strict tool arguments need Qwen's, DeepSeek's or Inkling's "
                                     "tool-call syntax, which " +
-                                    std::string(impl_->gemma ? "Gemma 4" : "Flint") +
+                                    std::string(impl_->gemma   ? "Gemma 4"
+                                                : impl_->flint ? "Flint"
+                                                               : "Hy4-Flash") +
                                     " does not use");
     }
     if (structured.kind != StructuredOutputKind::None && tools && impl_->flint) {
@@ -2218,7 +2223,10 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                 "structured output requires default stops and decoded text output");
         }
         text::StructuredOutputEnvelope envelope;
-        if (prompt.data_->starts_in_reasoning) { envelope.reasoning_close = "</think>"; }
+        if (prompt.data_->starts_in_reasoning) {
+            envelope.reasoning_close  = impl_->hy4 ? fi::kHy4ThinkClose : kThinkClose;
+            envelope.reasoning_format = fi::open_reasoning_format(envelope.reasoning_close, {});
+        }
         if (impl_->inkling) {
             // Inkling writes its blocks' headers and any thinking blocks before a text block's
             // opener, then the response; beside tools, call blocks before it or a turn of calls
@@ -2234,19 +2242,41 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                         .dump();
             }
         } else if (!tools_constrained && structured.kind != StructuredOutputKind::None && tools) {
-            envelope.alternative_format = impl_->deepseek
-                                              ? fi::deepseek_structured_tool_call_format(*tools)
-                                              : fi::structured_tool_call_format(*tools);
+            envelope.alternative_format =
+                impl_->deepseek ? fi::deepseek_structured_tool_call_format(*tools)
+                : impl_->hy4    ? fi::hy4_structured_tool_call_format(*tools)
+                : impl_->gemma  ? fi::gemma_structured_tool_call_format(*tools)
+                                : fi::structured_tool_call_format(*tools);
         }
         std::lock_guard lock(impl_->grammar_mutex);
-        // Qwen4 stores its XML delimiters as special tokens. The tool grammar needs their
-        // bytes to enter and leave a call. Keep them out of plain response grammars regardless
-        // of which kind of request populated the compiler cache first.
-        const bool qwen = impl_->tool_call_syntax() == fi::ToolCallSyntax::Qwen;
-        const bool qwen_calls = tools && qwen;
+        // Qwen4 and Gemma 4 store their call markup as special tokens. The tool grammar needs
+        // their bytes to enter and leave a call. Keep them out of plain response grammars
+        // regardless of which kind of request populated the compiler cache first.
+        const bool qwen        = impl_->tool_call_syntax() == fi::ToolCallSyntax::Qwen;
+        const auto call_markup = [&](std::int32_t token, std::string_view bytes) {
+            return qwen ? fi::is_qwen_call_delimiter(bytes)
+                        : impl_->gemma != nullptr && impl_->gemma->markup(token);
+        };
+        // A model can open a call without closing its thinking. Left as thinking, that call is not
+        // constrained and the stop token stays masked after it, so the model writes calls until
+        // its output limit. It ends the thinking instead, in the grammar and in the session.
+        if (tools && prompt.data_->starts_in_reasoning && !impl_->inkling && !impl_->gemma &&
+            tools->forced_tool_name.empty()) {
+            reasoning_call = impl_->deepseek ? fi::kDeepSeekCallsOpen
+                             : impl_->hy4    ? fi::kHy4CallsOpen
+                                             : fi::kToolOpen;
+            const std::string calls =
+                !envelope.alternative_format.empty() ? envelope.alternative_format
+                : impl_->deepseek ? fi::deepseek_structured_tool_call_format(*tools)
+                                  : fi::structured_tool_call_format(*tools);
+            envelope.reasoning_format =
+                fi::open_reasoning_format(envelope.reasoning_close, reasoning_call);
+            envelope.response_alternative_format =
+                fi::calls_ending_reasoning_format(envelope.reasoning_format, calls);
+        }
         const auto compiler_for_request = [&]() -> std::unique_ptr<text::StructuredCompiler>& {
-            return qwen_calls && impl_->separate_call_vocabulary ? impl_->qwen_call_compiler
-                                                                 : impl_->grammar_compiler;
+            return tools && impl_->separate_call_vocabulary ? impl_->call_compiler
+                                                            : impl_->grammar_compiler;
         };
         if (!compiler_for_request()) {
             std::vector<std::string> vocab(impl_->tokenizer->vocab_size());
@@ -2262,9 +2292,9 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                 if (!impl_->tokenizer->is_valid_token(id)) { continue; }
                 const auto bytes = impl_->tokenizer->decode_token_bytes(id, false);
                 if (impl_->tokenizer->is_special_token(id) && !markup(id) && bytes != "</think>") {
-                    if (!qwen || !fi::is_qwen_call_delimiter(bytes)) { continue; }
+                    if (!call_markup(id, bytes)) { continue; }
                     impl_->separate_call_vocabulary = true;
-                    if (!qwen_calls) { continue; }
+                    if (!tools) { continue; }
                 }
                 vocab[id] = bytes;
             }
@@ -2277,7 +2307,12 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         if (tools_constrained) {
             grammar = compiler.compile_model(
                 fi::tool_grammar(*tools, structured), structured, envelope.reasoning_close,
-                prompt.data_->assistant_continuation);
+                prompt.data_->assistant_continuation, envelope);
+        } else if (structured.kind != StructuredOutputKind::None && tools && !impl_->inkling &&
+                   !tools->forced_tool_name.empty()) {
+            // The turn is the call the prompt opened and any further calls, with no final response
+            // for the format to constrain.
+            grammar = compiler.compile_format(envelope.alternative_format);
         } else if (structured.kind != StructuredOutputKind::None) {
             grammar = compiler.compile(structured, envelope);
         } else if (impl_->inkling) {
@@ -2339,12 +2374,11 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         }
     }
     if (output.raw) { policy.publish_stop_token = true; }
-    return OutputSession(impl_->tokenizer, std::move(policy), output,
-                         prompt.data_->starts_in_reasoning, thinking,
-                         impl_->thinking_control_tokens, std::move(tools),
-                         std::move(grammar), impl_->gemma, impl_->flint, impl_->deepseek,
-                         impl_->inkling, std::move(filter), impl_->compact_close, impl_->hy4,
-                         suppressed_tool_open);
+    return OutputSession(
+        impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning, thinking,
+        impl_->thinking_control_tokens, std::move(tools), std::move(grammar), impl_->gemma,
+        impl_->flint, impl_->deepseek, impl_->inkling, std::move(filter), impl_->compact_close,
+        impl_->hy4, suppressed_tool_open, reasoning_call);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

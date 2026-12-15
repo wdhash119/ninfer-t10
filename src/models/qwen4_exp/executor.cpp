@@ -600,6 +600,35 @@ ExpertTable make_located_table(std::span<const ExpertLocation> locations) {
     return out;
 }
 
+// A layer's table for streamed row-scaled FP8 experts: the expert stream writes the native kernel's
+// Weight operands here as experts become resident in its slots; every other entry is a default
+// Weight. `requantize` (the int8 fallback) makes them Q8 group-32 operands.
+ExpertTable make_located_fp8_table(std::span<const ExpertLocation> locations, bool requantize) {
+    ExpertTable out;
+    // The banks' shared stored format; `out.format` is the one the kernel runs.
+    QType stored_format = QType::GGUF_Q8_0;
+    for (const auto& location : locations) {
+        if (location.format != QType::FP8_E4M3FN_ROW_BF16 || location.scale_bytes == 0) {
+            throw std::invalid_argument(
+                "a disk-resident FP8 bank must be row-scaled and carry its scale plane");
+        }
+        if (out.row_bytes == 0) {
+            stored_format = location.format;
+            out.format    = requantize ? QType::Q8_G32_FP16 : location.format;
+            out.row_bytes = location.row_bytes;
+            out.rows      = location.rows;
+        } else if (location.format != stored_format || location.row_bytes != out.row_bytes ||
+                   location.rows != out.rows) {
+            throw std::invalid_argument("every expert of a bank must share its block type");
+        }
+    }
+    out.pointers.assign(locations.size(), nullptr);
+    const std::vector<Weight> nulls(locations.size());
+    out.table = std::make_shared<DeviceBuffer>(locations.size() * sizeof(Weight));
+    out.table->copy_from_host(nulls.data(), nulls.size() * sizeof(Weight));
+    return out;
+}
+
 // A latent MoE's encoder or decoder: the groups [begin, end) of `groups` as one bank of their equal
 // runs of rows (all of them, or a tensor-parallel rank's), as a table of `groups` entries pointing
 // at the runs' first rows, the other groups' null (never read).
@@ -630,21 +659,96 @@ ExpertTable make_group_table(const Model& model, WeightId id, std::uint32_t grou
 struct NativeExpertTable {
     QType format = QType::BF16;
     bool integer_a8 = false;
+    // The a16 fallback's row-scaled E4M3 bank: the kernel widens the stored codes exactly to BF16
+    // in the fragment load and folds the row's scale into the FP32 accumulator (grouped_a16's
+    // integer-format structure), on every target.
+    bool e4m3_a16 = false;
     std::shared_ptr<DeviceBuffer> table; // shared by the layer's visits, as ExpertTable's
     std::vector<Weight> operands;
+    // The int8 fallback's re-quantized Q8 planes (one per FP8 projection operand), kept alive for
+    // the plan's lifetime; empty unless the int8 fallback ran. The a16 fallback binds the stored
+    // E4M3 planes as-is and owns nothing extra.
+    std::vector<std::shared_ptr<DeviceBuffer>> decoded;
     [[nodiscard]] ops::NativeExpertTable view() const {
-        return {format, static_cast<const Weight*>(table ? table->p : nullptr), integer_a8};
+        return {format, static_cast<const Weight*>(table ? table->p : nullptr), integer_a8,
+                e4m3_a16};
     }
 };
 
 NativeExpertTable make_native_table(const Model& model, std::span<const WeightId> ids,
-                                  std::int32_t rows, std::int32_t columns) {
+                                  std::int32_t rows, std::int32_t columns, cudaStream_t stream) {
     NativeExpertTable out;
     std::vector<Weight> operands;
     for (const WeightId id : ids) {
-        const auto input = model.input(id);
-        const auto format = native_weight(input.weight).qtype;
-        const bool a8 = format != QType::BF16 && input.policy != ops::LinearPolicy::A16Only;
+        const auto input  = model.input(id);
+        const auto source = native_weight(input.weight, 0.0F, /*expert_bank=*/true);
+        const auto format = source.qtype;
+        // The fallback for a card without the FP8 A8 route (no --ada-fp8, or --ada-fp8 on a card
+        // that cannot run it): a16 runs the stored row-scaled E4M3 planes on the A16 expert route
+        // (exact widening, FP32 row scale); int8 re-quantizes them to Q8 group-32.
+        // prepare_native_expert still refuses FP8 under A16Only, so this intercepts before it.
+        if (format == QType::FP8_E4M3FN_ROW_BF16 &&
+            input.policy == ops::LinearPolicy::A16Only) {
+            if (source.layout != QuantLayout::RowScale || source.scales == nullptr) {
+                throw std::invalid_argument(model.weight(id).name +
+                                            ": FP8 expert fallback needs a row-scaled E4M3 plane");
+            }
+            Weight operand;
+            QType target;
+            if (model.options().ada_fp8_fallback == AdaFp8Fallback::A16) {
+                // --ada-fp8-fallback a16: the A16 expert route widens the stored E4M3 codes exactly
+                // to BF16 in the fragment load (the codec the scalar small-T and dense A16 routes
+                // use) and folds the row's BF16 scale into the FP32 accumulator -- grouped_a16's
+                // integer-format structure, on every target. The operand IS the stored plane: one
+                // byte a code, no BF16 copy, the expert cache holds as many FP8 experts as the A8
+                // route, and the weights are lossless (nothing is re-rounded to BF16).
+                operand = source;
+                out.e4m3_a16 = true;
+                target = QType::FP8_E4M3FN_ROW_BF16;
+            } else {
+                // --ada-fp8-fallback int8: re-quantize to Q8 group-32 (slots stay near the stored
+                // E4M3 size, so the expert cache holds nearly as many experts); a lossy second
+                // quantization. The decoded plane is owned by `out.decoded`.
+                const auto plane = std::make_shared<DeviceBuffer>(
+                    ops::q8_row_split_parent_bytes(source.n, source.k));
+                ops::dequant_e4m3_row_to_q8(source.qdata, source.scales, source.n, source.k,
+                                            plane->p, stream);
+                const std::size_t scale_off =
+                    (static_cast<std::size_t>(source.n) * static_cast<std::size_t>(source.k) +
+                     255) /
+                    256 * 256;
+                operand.qtype       = QType::Q8_G32_FP16;
+                operand.layout      = QuantLayout::RowSplit;
+                operand.qdata       = plane->p;
+                operand.scales      = static_cast<const std::byte*>(plane->p) + scale_off;
+                operand.group       = 32;
+                operand.group_size  = 32;
+                operand.scale_dtype = DType::FP16;
+                out.decoded.push_back(std::move(plane));
+                operand.ndim          = 2;
+                operand.n             = operand.shape[0] = operand.padded_shape[0] = source.n;
+                operand.k             = operand.shape[1] = operand.padded_shape[1] = source.k;
+                operand.payload       = operand.qdata;
+                operand.payload_bytes = out.decoded.back()->bytes;
+                target = QType::Q8_G32_FP16;
+            }
+            if (operands.empty()) {
+                out.format     = target;
+                out.integer_a8 = false;
+            } else if (out.format != target || out.integer_a8) {
+                throw std::invalid_argument(model.weight(id).name +
+                                            ": native expert bank has mixed formats or policies");
+            }
+            operands.push_back(operand);
+            continue;
+        }
+        // integer_a8 marks the int8 tensor-core route. The FP8 E4M3 route is selected by the format
+        // (moe_experts_native reads FP8_E4M3FN_ROW_BF16 and quantizes the activation to E4M3
+        // itself, ignoring integer_a8), so an FP8 bank is not an "integer A8" bank; keeping the
+        // flag false also makes the executor's binding match the op test's verified
+        // integer_a8=false path.
+        const bool a8 = format != QType::BF16 && format != QType::FP8_E4M3FN_ROW_BF16 &&
+                        input.policy != ops::LinearPolicy::A16Only;
         Weight operand = ops::prepare_native_expert(input, rows, columns, a8);
         if (operands.empty()) {
             out.format = operand.qtype;
@@ -687,6 +791,9 @@ struct MoePlan {
     // Device banks or disk experts' device slots, with zeros after the down banks; host experts
     // are read across the bus.
     bool device_resident = false;
+    // Streamed row-scaled FP8 experts under the int8 fallback: the stream requantizes each one to
+    // Q8 group-32, and the located tables hold those operands.
+    bool requantize_fp8 = false;
     // Tensor parallelism: the routed experts [expert_begin, expert_end) the rank holds, the only
     // entries of its tables that are set; the shared expert's tables hold the rank's run of it. A
     // latent MoE's rank holds the layer's groups [group_begin, group_end) and the experts they
@@ -879,10 +986,18 @@ struct LayerState {
     std::uint32_t slot = 0;
     Tensor ssm, conv;          // Gated DeltaNet: the sequence's slot of the pool
     std::array<KvPlane, 4> kv; // sparse attention: K, V and a quantized KV's K and V scales
+    // With shared KV, the target index uses the very same page table.
+    // Incomplete blocks and the MTP index stay private.
+    bool paged_index = false;
+    void* index_base() const { return paged_index ? backing->pooled.p : pooled.p; }
     DeviceBuffer pooled, tail; // the indexer's pooled keys and incomplete block
     // A streamed layer (ExecutorOptions::kv_resident): `kv` lives in host memory and the device
     // keeps a pool of 4-position pages of the same planes, with its residency map.
     std::array<DeviceBuffer, 4> pool;
+    // The pool's planes: `pool`, or with a shared pool (kv_resident_shared) the first sequence's.
+    std::array<void*, 4> pool_at{};
+    // The map: with a shared pool the first sequence's memory holds the slots' words and its own
+    // table, every other sequence's only its table.
     DeviceBuffer map_memory;
     ops::KvStreamMap map;
     DeviceBuffer history; // PLE
@@ -1343,6 +1458,9 @@ struct Executor::Impl {
     std::vector<SequenceState> sequences;
     ImageFloors image_floors;
     KvPages kv_pages;
+    // The shared context store (ExecutorOptions::context_capacity): the pages of 64 positions the
+    // sequences hold between them, 0 without one.
+    std::uint32_t store_pages = 0;
     // A layer's index in its rank's Gated DeltaNet pool, and in its rank's indexer records.
     std::vector<std::uint32_t> gdn_local, qsa_local;
     // MTP speculative decoding (options.draft_tokens > 0). The MTP layer's index in the per-layer
@@ -1854,6 +1972,19 @@ struct Executor::Impl {
         }
         shared_layers.resize(device.size());
         pooled_slots   = options.max_context / config.indexer_compress_ratio + 1;
+        if (options.context_capacity != 0) {
+            store_pages = options.context_capacity / kPagedKVPageSize;
+            if (store_pages < pages) {
+                throw std::invalid_argument(
+                    "qwen4_exp: the context capacity must hold max_context positions (" +
+                    std::to_string(std::uint64_t(pages) * kPagedKVPageSize) + ")");
+            }
+            if (store_pages >= std::uint64_t(pages) * options.sequences) {
+                throw std::invalid_argument(
+                    "qwen4_exp: a context capacity of max_context positions or more for every "
+                    "sequence shares nothing; leave it unset");
+            }
+        }
         kv_layout =
             paged_kv_storage_layout(options.kv_cache, static_cast<std::int32_t>(config.head_dim));
         if (options.kv_resident != 0) { stream_kv(options.kv_resident); }
@@ -1878,8 +2009,12 @@ struct Executor::Impl {
                 gdn_layers += config.layer_types[config.visit_layer(i)] == MixerKind::GatedDeltaNet;
             }
             const auto states = config.visits() - gdn_layers + (verify_width > 0 && !masked);
-            const auto keys = states * options.sequences * config.indexer_head_dim * pooled_slots *
-                              sizeof(float);
+            const auto keys =
+                states * config.indexer_head_dim *
+                (store_pages != 0 ? std::uint64_t(store_pages + 1) *
+                                        (kPagedKVPageSize / config.indexer_compress_ratio)
+                                  : std::uint64_t(options.sequences) * pooled_slots) *
+                sizeof(float);
             const auto indexer = keys + ops::qsa_indexer_select_workspace_bytes(
                                             static_cast<std::int32_t>(options.prefill_chunk),
                                             static_cast<std::int32_t>(pooled_slots));
@@ -1889,20 +2024,25 @@ struct Executor::Impl {
                 kv += kv_plane_bytes(i, kPagedKVPageSize, pages);
             }
             const auto stage = kv;
-            kv *= states * options.sequences;
+            kv               = kv / pages * states * kv_physical_pages();
             // Count the FP32 Gated DeltaNet matrices in the live state, snapshot and hold
-            // (snapshot_reserve). They take 180 MiB for one A3B sequence. Without them the
-            // 1,024-token chunk left 63 MiB for 123 MiB of snapshots on a 24 GiB RTX 3090.
+            // (snapshot_reserve; the live state alone with host_snapshots). They take 180 MiB for
+            // one A3B sequence. Without them the 1,024-token chunk left 63 MiB for 123 MiB of
+            // snapshots on a 24 GiB RTX 3090.
             // A small explicit chunk reduces the score workspace but still needs this pool
             // planned before the text and streamed Vision workspaces are allocated.
             constexpr auto small_pool = kDefaultKvResidentPositions / 2;
-            const auto pool = kv / pages * (small_pool / kPagedKVPageSize);
+            const auto pool =
+                stage / pages * states * options.sequences * (small_pool / kPagedKVPageSize);
             const auto recurrent = gdn_layers * options.sequences * config.linear_num_value_heads *
                                    config.linear_key_head_dim * config.linear_value_head_dim *
                                    sizeof(float);
             // Budget a second stage for the text activations and scratch.
             const bool tight = verify_width > 0 && kv > free &&
-                               keys + 2 * stage + pool + 3 * recurrent + kResidentHeadroom > free;
+                               keys + 2 * stage + pool +
+                                       (options.host_snapshots ? 1 : 3) * recurrent +
+                                       kResidentHeadroom >
+                                   free;
             const bool short_of_memory = tight || (verify_width > 0 && 2 * indexer > free);
             fit_pool = true;
             if (short_of_memory) {
@@ -1962,6 +2102,19 @@ struct Executor::Impl {
             throw std::invalid_argument("expert DMA shares, CPU threads and miss paths require "
                                         "host or disk experts");
         }
+        // A CPU product with BF16 activations differs from the E4M3 GPU product.
+        // Streamed conversions also keep their operands on the GPU.
+        if (residency != ExpertResidency::Device &&
+            options.hybrid_experts.dma_share.value_or(1.0F) < 1.0F &&
+            std::any_of(layers.begin(), layers.end(), [](const LayerPlan& layer) {
+                const auto& m = layer.moe;
+                return m.requantize_fp8 ||
+                       (m.native && m.native->gate.format == QType::FP8_E4M3FN_ROW_BF16);
+            })) {
+            throw std::invalid_argument(
+                "--expert-dma-share: FP8 experts run on the GPU only. "
+                "Leave the share unset or set it to 1.");
+        }
         if (options.hybrid_experts.mapped_misses &&
             (residency != ExpertResidency::Host || native_host ||
              options.hybrid_experts.dma_share.value_or(1.0F) != 1.0F)) {
@@ -2016,6 +2169,8 @@ struct Executor::Impl {
         require_wide_route();
         memory.streamed_kv       = stream_slots != 0;
         memory.kv_pool_positions = stream_slots * ops::kKvStreamPageTokens;
+        memory.kv_pool_shared    = shared_pool();
+        memory.context_pages     = store_pages;
         for (const auto& rank : memory.ranks) {
             memory.state_bytes += rank.state_bytes;
             memory.workspace_bytes += rank.workspace_bytes;
@@ -3436,19 +3591,61 @@ struct Executor::Impl {
             }
             return plan;
         }
+        // The native MoE detection reads the first gate expert's format. An expert bank's binding
+        // may be a row-range slice of its fused parent, so this expert-bank query carries the flag
+        // the compute bindings carry; the dense complete-parent ABI does not apply to it.
         if (!lw.moe.gate.empty() &&
-            !is_gguf(native_weight(model.weight(lw.moe.gate.front()).view).qtype)) {
+            !is_gguf(native_weight(model.weight(lw.moe.gate.front()).view, 0.0F,
+                                   /*expert_bank=*/true).qtype)) {
             const auto width = static_cast<std::int32_t>(config.moe_intermediate_size);
             const auto shared_width = static_cast<std::int32_t>(config.shared_expert_intermediate_size);
             NativeMoePlan native;
-            native.gate = make_native_table(model, lw.moe.gate, width, h);
-            native.up = make_native_table(model, lw.moe.up, width, h);
-            native.down = make_native_table(model, lw.moe.down, h, width);
-            native.shared_gate = make_native_table(model, std::span(&lw.moe.shared_gate, 1), shared_width, h);
-            native.shared_up = make_native_table(model, std::span(&lw.moe.shared_up, 1), shared_width, h);
-            native.shared_down = make_native_table(model, std::span(&lw.moe.shared_down, 1), h, shared_width);
+            native.gate = make_native_table(model, lw.moe.gate, width, h, device.rank(rank).stream);
+            native.up = make_native_table(model, lw.moe.up, width, h, device.rank(rank).stream);
+            native.down = make_native_table(model, lw.moe.down, h, width, device.rank(rank).stream);
+            native.shared_gate = make_native_table(model, std::span(&lw.moe.shared_gate, 1),
+                                                   shared_width, h, device.rank(rank).stream);
+            native.shared_up   = make_native_table(model, std::span(&lw.moe.shared_up, 1),
+                                                   shared_width, h, device.rank(rank).stream);
+            native.shared_down = make_native_table(model, std::span(&lw.moe.shared_down, 1), h,
+                                                   shared_width, device.rank(rank).stream);
             native.experts = static_cast<std::int32_t>(lw.moe.gate.size());
             plan.moe.native = std::move(native);
+            return plan;
+        }
+        // Disk residency for a row-scaled FP8 bank: the experts stay in the artifact's files and
+        // the expert stream reads them into a device cache, materializing the native kernel's
+        // Weight operands in the located tables (allocate_cache builds the stream). The shared
+        // expert stays device-resident and is bound through the usual native path.
+        if (lw.moe.gate.empty() && !lw.moe.located_gate.empty() &&
+            lw.moe.located_gate.front().format == QType::FP8_E4M3FN_ROW_BF16) {
+            const auto shared_width =
+                static_cast<std::int32_t>(config.shared_expert_intermediate_size);
+            // Where the FP8 A8 route is not live, a16 runs the stored codes on the A16 route, as
+            // the device banks do (make_native_table), and int8 runs the stream's Q8 operands.
+            const auto& d       = device.rank(rank);
+            const bool fallback = ops::device_tier(d.device) != ops::DeviceTier::Blackwell &&
+                                  !(model.options().ada_fp8 &&
+                                    d.compute_capability() == ops::kSm89ComputeCapability);
+            const bool requantize =
+                fallback && model.options().ada_fp8_fallback == AdaFp8Fallback::Int8;
+            plan.moe.gate           = make_located_fp8_table(lw.moe.located_gate, requantize);
+            plan.moe.up             = make_located_fp8_table(lw.moe.located_up, requantize);
+            plan.moe.down           = make_located_fp8_table(lw.moe.located_down, requantize);
+            plan.moe.requantize_fp8 = requantize;
+            NativeMoePlan native;
+            for (NativeExpertTable* bank : {&native.gate, &native.up, &native.down}) {
+                bank->format   = plan.moe.gate.format;
+                bank->e4m3_a16 = fallback && !requantize;
+            }
+            native.shared_gate = make_native_table(model, std::span(&lw.moe.shared_gate, 1),
+                                                   shared_width, h, device.rank(rank).stream);
+            native.shared_up   = make_native_table(model, std::span(&lw.moe.shared_up, 1),
+                                                   shared_width, h, device.rank(rank).stream);
+            native.shared_down = make_native_table(model, std::span(&lw.moe.shared_down, 1), h,
+                                                   shared_width, device.rank(rank).stream);
+            native.experts     = static_cast<std::int32_t>(lw.moe.located_gate.size());
+            plan.moe.native    = std::move(native);
             return plan;
         }
         if (lw.moe.latent) {
@@ -4419,12 +4616,41 @@ struct Executor::Impl {
         return cache;
     }
 
+    // Whether the sequences address one KV allocation through page tables (KvPages): to share
+    // prefixes between sequences with the context image store, or with a shared context store.
+    [[nodiscard]] bool share_kv() const noexcept {
+        return (options.image_blocks && options.sequences > 1) || store_pages != 0;
+    }
+
+    // The physical pages of a layer's shared KV allocation: the shared context store's with its
+    // spare page, else every sequence's max_context.
+    [[nodiscard]] std::uint64_t kv_physical_pages() const noexcept {
+        return store_pages != 0 ? std::uint64_t(store_pages) + 1
+                                : std::uint64_t(pages) * options.sequences;
+    }
+
+    // The positions the sequence's passes may reach: max_context, or with a shared context store
+    // those its pages cover from the first without a gap.
+    [[nodiscard]] std::uint32_t reach(const SequenceState& sequence) const {
+        if (store_pages == 0) { return options.max_context; }
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            options.max_context, kv_pages.leading(sequence.slot) * kPagedKVPageSize));
+    }
+
     // A sparse-attention layer's per-sequence state before its KV (allocate_attention_kv): the
     // indexer's pooled keys and tail.
-    void allocate_attention_state(LayerState& state, std::size_t rank) {
-        state.pooled = DeviceBuffer(std::uint64_t(config.indexer_head_dim) * pooled_slots * 4);
-        state.tail   = DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
-                                    (config.indexer_compress_ratio - 1) * 4);
+    void allocate_attention_state(LayerState& state, std::size_t rank, bool target = false,
+                                  std::uint32_t slot = 0) {
+        state.paged_index = target && share_kv();
+        if (!state.paged_index || slot == 0) {
+            const std::uint64_t rows =
+                state.paged_index
+                    ? kv_physical_pages() * (kPagedKVPageSize / config.indexer_compress_ratio)
+                    : pooled_slots;
+            state.pooled = DeviceBuffer(std::uint64_t(config.indexer_head_dim) * rows * 4);
+        }
+        state.tail = DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
+                                  (config.indexer_compress_ratio - 1) * 4);
         memory.ranks[rank].state_bytes += state.pooled.bytes + state.tail.bytes;
     }
 
@@ -4432,7 +4658,13 @@ struct Executor::Impl {
     // model's).
     template <class Visit>
     void each_attention_state(Visit&& visit) {
-        for (SequenceState& sequence : sequences) {
+        for (SequenceState& sequence : sequences) { each_attention_state_of(sequence, visit); }
+    }
+
+    // A sequence's sparse-attention states, in the same order for every sequence.
+    template <class Visit>
+    void each_attention_state_of(SequenceState& sequence, Visit&& visit) {
+        {
             for (std::size_t i = 0; i < layers.size(); ++i) {
                 if (layers[i].qsa) {
                     visit(sequence.layers[i], layers[i].rank,
@@ -4465,6 +4697,10 @@ struct Executor::Impl {
                     whole += kv_plane_bytes(i, kPagedKVPageSize, pages, heads);
                 }
             });
+            // A shared context store keeps its pages once for every sequence.
+            if (store_pages != 0) {
+                whole = whole / options.sequences / pages * kv_physical_pages();
+            }
             // The snapshots and holds of every rank, against the first device's free memory as
             // `whole` is.
             std::uint64_t snapshots = 0;
@@ -4479,8 +4715,8 @@ struct Executor::Impl {
                 fit_stream_pool(free, snapshots, kResidentHeadroom);
             }
         }
-        if (options.image_blocks && options.sequences > 1) {
-            kv_pages.allocate(options.sequences, pages);
+        if (share_kv()) {
+            kv_pages.allocate(options.sequences, pages, store_pages);
             for (auto& rank : ranks) {
                 RankBinding bind(device, rank.rank);
                 rank.sequence_tables = DeviceBuffer(std::size_t(pages) * options.sequences * 4);
@@ -4506,10 +4742,21 @@ struct Executor::Impl {
                 }
             }
         }
-        each_attention_state([&](LayerState& state, std::size_t rank, std::uint32_t heads) {
-            RankBinding bind(device, rank);
-            allocate_attention_kv(state, rank, heads);
-        });
+        // With a shared pool (shared_pool()) the first sequence's states hold it.
+        std::vector<const LayerState*> owners;
+        each_attention_state_of(
+            sequences.front(),
+            [&](LayerState& state, std::size_t, std::uint32_t) { owners.push_back(&state); });
+        for (std::size_t s = 0; s < sequences.size(); ++s) {
+            std::size_t k = 0;
+            each_attention_state_of(
+                sequences[s], [&](LayerState& state, std::size_t rank, std::uint32_t heads) {
+                    RankBinding bind(device, rank);
+                    const LayerState* owner = owners[k++];
+                    allocate_attention_kv(state, rank, heads, shared_pool() ? owner : nullptr,
+                                          static_cast<std::int32_t>(s));
+                });
+        }
         for (SequenceState& sequence : sequences) { forget_streamed_kv(sequence); }
     }
 
@@ -4527,16 +4774,21 @@ struct Executor::Impl {
         const auto planes = kv_planes();
         // A slot's bytes in every state's pool planes and map (five words a slot), and what the
         // states take beside them: each map at one slot, each buffer's rounding.
+        // With a shared pool the first sequence's states hold every slot.
+        const bool shared  = options.kv_resident_shared && sequences.size() > 1;
         std::uint64_t slot = 0, fixed = 0;
-        each_attention_state([&](LayerState&, std::size_t, std::uint32_t heads) {
-            for (std::size_t i = 0; i < planes.size(); ++i) {
-                if (planes[i].first == 0) { continue; }
-                slot += kv_plane_bytes(i, ops::kKvStreamPageTokens, 1, heads);
-                fixed += kGranule;
-            }
-            slot += 5 * sizeof(std::int32_t);
-            fixed += ops::kv_stream_map_bytes(blocks, 1) + kGranule;
-        });
+        for (SequenceState& sequence : sequences) {
+            const bool holder = !shared || &sequence == &sequences.front();
+            each_attention_state_of(sequence, [&](LayerState&, std::size_t, std::uint32_t heads) {
+                for (std::size_t i = 0; holder && i < planes.size(); ++i) {
+                    if (planes[i].first == 0) { continue; }
+                    slot += kv_plane_bytes(i, ops::kKvStreamPageTokens, 1, heads);
+                    fixed += kGranule;
+                }
+                if (holder) { slot += 5 * sizeof(std::int32_t); }
+                fixed += ops::kv_stream_map_bytes(blocks, 1) + kGranule;
+            });
+        }
         if (!ranks[0].media_workspace) {
             for (std::size_t i = 0; i < planes.size(); ++i) {
                 if (planes[i].first == 0) { continue; }
@@ -4570,14 +4822,18 @@ struct Executor::Impl {
     // A sparse-attention state's paged KV (one plane per K or V vector and per scale, each
     // [leading, page, head, page]); a streamed layer keeps it in pinned host memory, and its pool
     // and map on the device.
-    void allocate_attention_kv(LayerState& state, std::size_t rank, std::uint32_t heads) {
+    // With a shared pool (shared_pool()) `pool_owner` is the first sequence's state of the layer,
+    // which holds the pool and the slots' words, and `index` the sequence's owner index.
+    void allocate_attention_kv(LayerState& state, std::size_t rank, std::uint32_t heads,
+                               const LayerState* pool_owner = nullptr, std::int32_t index = 0) {
         std::uint64_t device_kv = 0, bytes = 0;
         const auto planes       = kv_planes();
         for (std::size_t i = 0; i < planes.size(); ++i) {
             if (planes[i].first == 0) { continue; }
             KvPlane& plane = state.kv[i];
             plane.bytes    = kv_plane_bytes(i, kPagedKVPageSize, pages, heads);
-            const auto bytes_needed = plane.bytes * (state.backing ? options.sequences : 1U);
+            const auto bytes_needed =
+                state.backing ? plane.bytes / pages * kv_physical_pages() : plane.bytes;
             if (state.backing && state.slot != 0) {
                 plane.p = state.backing->kv[i].p;
             } else if (stream_slots != 0) {
@@ -4587,15 +4843,53 @@ struct Executor::Impl {
                 plane.device = DeviceBuffer(bytes_needed);
                 plane.p = plane.device.p;
             }
+            // A shared allocation counts once, with its owner, at its own size.
+            const auto counted = store_pages == 0  ? plane.bytes
+                                 : state.slot == 0 ? bytes_needed
+                                                   : 0;
             if (stream_slots != 0) {
-                state.pool[i] = DeviceBuffer(kv_plane_bytes(i, ops::kKvStreamPageTokens,
-                                                            stream_slots, heads));
-                device_kv += state.pool[i].bytes;
-                memory.host_kv_bytes += plane.bytes;
+                if (pool_owner != nullptr && pool_owner != &state) {
+                    state.pool_at[i] = pool_owner->pool_at[i];
+                } else {
+                    state.pool[i] = DeviceBuffer(
+                        kv_plane_bytes(i, ops::kKvStreamPageTokens, stream_slots, heads));
+                    state.pool_at[i] = state.pool[i].p;
+                    device_kv += state.pool[i].bytes;
+                }
+                memory.host_kv_bytes += counted;
             } else {
-                device_kv += plane.bytes;
+                device_kv += counted;
             }
         }
+        if (stream_slots != 0) {
+            const auto blocks = static_cast<std::int32_t>(
+                std::uint64_t(pages) * (kPagedKVPageSize / ops::kKvStreamPageTokens));
+            const auto slots  = static_cast<std::int32_t>(stream_slots);
+            if (pool_owner == nullptr) {
+                state.map_memory = DeviceBuffer(ops::kv_stream_map_bytes(blocks, slots));
+                state.map        = ops::kv_stream_map(state.map_memory.p, blocks, slots);
+            } else {
+                const auto owners = static_cast<std::int32_t>(sequences.size());
+                const auto table  = ops::kv_stream_table_bytes(blocks);
+                ops::KvStreamMap shared;
+                if (pool_owner == &state) {
+                    state.map_memory =
+                        DeviceBuffer(table + ops::kv_stream_shared_bytes(blocks, slots, owners));
+                    shared = ops::kv_stream_shared_map(
+                        static_cast<std::byte*>(state.map_memory.p) + table, blocks, slots, owners);
+                    // Every slot free and the counters zero once; each owner's reset
+                    // (forget_streamed_kv) then clears its table.
+                    ops::kv_stream_reset_shared(shared, ranks[rank].stream);
+                } else {
+                    state.map_memory = DeviceBuffer(table);
+                    shared           = pool_owner->map;
+                }
+                state.map = ops::kv_stream_owner_map(shared, state.map_memory.p, index);
+            }
+            bytes += state.map_memory.bytes;
+        }
+        memory.ranks[rank].state_bytes += device_kv + bytes;
+        memory.kv_bytes += device_kv;
     }
 
     // Streamed layers: each rank that runs one gets the staging copy a prompt chunk reads.
@@ -4637,9 +4931,14 @@ struct Executor::Impl {
         if (state.backing) {
             table = static_cast<std::int32_t*>(rank.sequence_tables.p) + std::size_t(state.slot) * pages;
         }
-        const auto count = pages * (state.backing ? options.sequences : 1U);
+        const auto count = state.backing ? kv_physical_pages() : std::uint64_t(pages);
         return kv_view([&](std::size_t i) { return state.kv[i].p; }, kPagedKVPageSize,
                        static_cast<std::int32_t>(count), table, static_cast<std::int32_t>(pages), heads);
+    }
+
+    const std::int32_t* index_pages(const LayerState& state, const RankState& rank) const {
+        if (!state.paged_index) { return nullptr; }
+        return static_cast<const std::int32_t*>(rank.sequence_tables.p) + std::size_t(state.slot) * pages;
     }
 
     // MTP's next cell writes at position - 1. Its page stays private even at an
@@ -4670,6 +4969,12 @@ struct Executor::Impl {
             const auto part = [&](std::size_t r, const LayerState& state) {
                 if (!state.backing) { return; }
                 RankBinding bind(device, r);
+                if (state.paged_index) {
+                    auto* base = static_cast<std::byte*>(state.index_base());
+                    const auto size = state.backing->pooled.bytes / kv_physical_pages();
+                    CUDA_CHECK(cudaMemcpyAsync(base + to * size, base + from * size, size,
+                                               cudaMemcpyDeviceToDevice, ranks[r].stream));
+                }
                 for (const auto& plane : state.kv) {
                     if (!plane.p) { continue; }
                     auto* base = static_cast<std::byte*>(plane.p);
@@ -4686,12 +4991,36 @@ struct Executor::Impl {
             if (mtp) { part(model.head_rank(), sequences[slot].mtp); }
         };
         if (!kv_pages.remap(slot, keep, prefix, partial, copy)) { return; }
+        publish_row(slot);
+    }
+
+    // The slot's page table on every rank, once the work in flight that reads it is done.
+    void publish_row(std::uint32_t slot) {
         for (auto& rank : ranks) {
             RankBinding bind(device, rank.rank);
             CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
             rank.sequence_tables.copy_from_host(kv_pages.row(slot).data(), pages * 4,
                                                 std::size_t(slot) * pages * 4);
         }
+    }
+
+    // Executor::reserve_context.
+    [[nodiscard]] bool reserve_context(std::uint32_t s, std::uint32_t tokens) {
+        if (store_pages == 0) { return true; }
+        const SequenceState& sequence = sequences.at(s);
+        const auto need = (std::uint64_t(tokens) + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        const auto held = kv_pages.held(sequence.slot);
+        if (!kv_pages.reserve(sequence.slot, need)) { return false; }
+        if (kv_pages.held(sequence.slot) != held) { publish_row(sequence.slot); }
+        return true;
+    }
+
+    // Executor::release_context.
+    void release_context(std::uint32_t s) {
+        if (store_pages != 0 && kv_pages.release(sequences.at(s).slot)) {
+            publish_row(sequences.at(s).slot);
+        }
+        reset(s);
     }
 
     // Before a prompt chunk of a streamed layer: the rank's staging copy holds the layer's
@@ -4768,7 +5097,7 @@ struct Executor::Impl {
                 state.ssm       = ranks[plan.rank].gdn->recurrent_slot(ranks[plan.rank].gdn_local[i], slot);
                 state.conv      = ranks[plan.rank].gdn->conv_slot(ranks[plan.rank].gdn_local[i], slot);
             }
-            if (plan.qsa) { allocate_attention_state(state, plan.rank); }
+            if (plan.qsa) { allocate_attention_state(state, plan.rank, true, s); }
             if (plan.ple) {
                 state.history = DeviceBuffer(width * (config.ple_conv_kernel_size - 1) *
                                              config.ngram.ngram_size * 4);
@@ -5151,11 +5480,13 @@ struct Executor::Impl {
     // The text model's expert layers: its stored layers.
     [[nodiscard]] std::size_t text_experts() const noexcept { return config.num_hidden_layers; }
 
-    // Whether the MTP block's experts are one of the expert layers: always but for native experts
-    // beside GGUF text experts (Unsloth's UD-Q8_K_XL: BF16 beside Q8_0), which the model keeps on
-    // the device under every placement (bind_mtp) and the block runs there.
+    // A device-resident MTP block has no entries for the disk stream. Native MTP
+    // experts beside GGUF text experts also stay on the device under host placement.
     [[nodiscard]] bool mtp_expert_layer() const {
         if (!mtp) { return false; }
+        if (model.options().experts == ExpertResidency::Disk) {
+            return !model.mtp_weights()->layer.moe.located_gate.empty();
+        }
         if (!mtp->layer.moe.native) { return true; }
         return std::any_of(layers.begin(), layers.end(),
                            [](const LayerPlan& plan) { return plan.moe.native.has_value(); });
@@ -5276,9 +5607,7 @@ struct Executor::Impl {
             if (options.expert_cache_bytes == 0) {
                 throw std::invalid_argument("disk-resident experts need a device expert cache");
             }
-            // One call routes at most a chunk's tokens: a span's chunks prepare one by one. The MTP
-            // block's calls are draft steps, a token for each of up to kVectorTokens sequences; its
-            // slots hold one such step's experts, and one sequence's working set.
+            // One call routes at most a chunk's tokens: a span's chunks prepare one by one.
             const std::size_t widest_call =
                 std::size_t(config.num_experts_per_tok) * options.prefill_chunk;
             const std::size_t widest_draft =
@@ -5307,8 +5636,9 @@ struct Executor::Impl {
                     .experts     = {moe->located_gate, moe->located_up, moe->located_down},
                     .tables      = {plan->moe.gate.table_p(), plan->moe.up.table_p(),
                                     plan->moe.down.table_p()},
-                    .widest_call = i >= text_experts() ? widest_draft : widest_call,
-                    .own_pool    = i >= text_experts(),
+                    .widest_call  = i >= text_experts() ? widest_draft : widest_call,
+                    .own_pool     = i >= text_experts(),
+                    .requantize   = plan->moe.requantize_fp8,
                     .recycle_cold = recycle_cold && i < text_experts()});
             }
             stream = std::make_unique<ExpertStream>(
@@ -5808,7 +6138,9 @@ struct Executor::Impl {
                 for (const auto& [data, bytes] : recurrent_regions(state)) {
                     if (data != nullptr) { CUDA_CHECK(cudaMemsetAsync(data, 0, bytes, stream)); }
                 }
-                if (state.pooled.p != nullptr) {
+                // Shared rows are written in full before scoring. Clearing the owner
+                // allocation here would also erase other sequences' live rows.
+                if (!state.paged_index && state.pooled.p != nullptr) {
                     CUDA_CHECK(cudaMemsetAsync(state.pooled.p, 0, state.pooled.bytes, stream));
                 }
             });
@@ -5824,6 +6156,11 @@ struct Executor::Impl {
             });
         }
         forget_streamed_kv(sequence);
+    }
+
+    // Whether the streamed layers' pools are shared by the sequences (kv_resident_shared).
+    [[nodiscard]] bool shared_pool() const noexcept {
+        return stream_slots != 0 && options.kv_resident_shared && sequences.size() > 1;
     }
 
     // A sequence's streamed layers: every block leaves their pools, and no rank's staging copy
@@ -7155,7 +7492,7 @@ struct Executor::Impl {
             PagedKVLayerView read = cache;
             if (streamed) {
                 if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
-                read = kv_view([&](std::size_t i) { return state.pool[i].p; },
+                read = kv_view([&](std::size_t i) { return state.pool_at[i]; },
                                ops::kKvStreamPageTokens, static_cast<std::int32_t>(stream_slots),
                                state.map.table, state.map.blocks);
             }
@@ -7181,7 +7518,7 @@ struct Executor::Impl {
                                         cache, qo, s);
         }
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
-        Tensor pooled(state.pooled.p, DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
+        Tensor pooled(state.index_base(), DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
         Tensor tail(in.tail, DType::FP32,
                     {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
@@ -7207,10 +7544,11 @@ struct Executor::Impl {
                                      block(in.first + std::uint32_t(n) - 1) + 1, s);
             }
             if (in.keep_tail) {
-                ops::qsa_indexer_pool(index, first, iw, config.rms_norm_eps, yarn, tail, pooled, s);
+                ops::qsa_indexer_pool(index, first, iw, config.rms_norm_eps, yarn, tail, pooled,
+                                      s, index_pages(state, rank));
             } else {
                 ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, yarn, pooled, tail,
-                                        s);
+                                        s, index_pages(state, rank));
             }
             return;
         }
@@ -7224,9 +7562,9 @@ struct Executor::Impl {
         PagedKVLayerView read = cache;
         if (pooled_read) {
             if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
-            read = kv_view([&](std::size_t i) { return state.pool[i].p; }, ops::kKvStreamPageTokens,
-                           static_cast<std::int32_t>(stream_slots), state.map.table,
-                           state.map.blocks, nk);
+            read = kv_view([&](std::size_t i) { return state.pool_at[i]; },
+                           ops::kKvStreamPageTokens, static_cast<std::int32_t>(stream_slots),
+                           state.map.table, state.map.blocks, nk);
         } else if (streamed) {
             if (!selective) { stage(state, rank, in.first); }
             read = kv_view([&](std::size_t i) { return rank.stage_planes[i]; }, kPagedKVPageSize,
@@ -7239,10 +7577,10 @@ struct Executor::Impl {
         const cudaStream_t indexing = rank.side_index ? rank.side.stream : s;
         if (in.keep_tail) {
             ops::qsa_indexer_pool(index, first, iw, config.rms_norm_eps, yarn, tail, pooled,
-                                  indexing);
+                                  indexing, index_pages(state, rank));
         } else {
             ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, yarn, pooled, tail,
-                                    indexing);
+                                    indexing, index_pages(state, rank));
         }
         qsa_attend(a, state, rank, part, t, index, first, read,
                    (pooled_read || selective) ? &cache : nullptr, false, selective, rows);
@@ -7294,13 +7632,13 @@ struct Executor::Impl {
             ops::kv_cache_append(ko, v3, Tensor(positions, DType::I32, {n}), cache, s);
         }
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
-        Tensor pooled(state.pooled.p, DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
+        Tensor pooled(state.index_base(), DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
         const Tensor tail(in.tail, DType::FP32,
                           {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
                                         config.norm_unit_offset};
         ops::qsa_indexer_pool(index, Tensor(positions, DType::I32, {1}), iw, config.rms_norm_eps,
-                              options.rope_yarn, tail, pooled, s);
+                              options.rope_yarn, tail, pooled, s, index_pages(state, rank));
         const bool gated = qsa_side(a, 1, nullptr, true) != 0;
         hc_columns(n, [&](std::int32_t c, std::int32_t m) {
             const Part sub{.sequence = part.sequence,
@@ -7330,7 +7668,7 @@ struct Executor::Impl {
         const auto d         = static_cast<std::int32_t>(config.head_dim);
         const auto nq        = query_heads(a);
         Tensor qo(columns(p.qo, d * nq, part.column, 2), DType::BF16, {d, nq, n});
-        const Tensor pooled(state.pooled.p, DType::FP32,
+        const Tensor pooled(state.index_base(), DType::FP32,
                             {static_cast<std::int32_t>(config.indexer_head_dim),
                              static_cast<std::int32_t>(pooled_slots)});
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
@@ -7343,7 +7681,8 @@ struct Executor::Impl {
             auto scope = ws.scope();
             ops::qsa_indexer_select(index, first, iw, config.rms_norm_eps, options.rope_yarn,
                                     pooled, ws, selected, counts,
-                                    rank.side_index ? rank.side.stream : s, select_key_bytes);
+                                    rank.side_index ? rank.side.stream : s, select_key_bytes,
+                                    index_pages(state, rank));
         }
         // With the indexer on the side stream, the gate's plane is ready on the rank's own.
         const bool gate_here = std::exchange(rank.side_index, false);
@@ -7910,6 +8249,27 @@ struct Executor::Impl {
         // Qwen4-35B-A3B UD-IQ4_XS on an RTX 5090, 1.2% a token. The tensor-core form's kernels
         // read ahead of their wait, and there it measured 1.2% slower.
         route(plan, rank, t, index, open != nullptr && !open->tensor_core && !served_by_misses(t));
+        // Disk-resident row-scaled FP8: the expert stream makes the routed experts resident (their
+        // codes and row scales) and materializes the native kernel's Weight operands in the located
+        // tables; the shared expert stays device-resident through the native path.
+        // With FP8 text experts the MTP block runs from its device banks.
+        if (stream && layer < text_experts() &&
+            (m.gate.format == QType::FP8_E4M3FN_ROW_BF16 || m.requantize_fp8)) {
+            prepare_stream_experts(layer, ids, t, index, s);
+            Tensor y(rank.y, DType::FP32, {h, t});
+            auto scope = ws.scope();
+            const ops::NativeMoeWeights banks{
+                {m.gate.format, static_cast<const Weight*>(m.gate.table_p()), false,
+                 m.native->gate.e4m3_a16},
+                {m.up.format, static_cast<const Weight*>(m.up.table_p()), false,
+                 m.native->up.e4m3_a16},
+                {m.down.format, static_cast<const Weight*>(m.down.table_p()), false,
+                 m.native->down.e4m3_a16},
+                m.native->shared_gate.view(), m.native->shared_up.view(),
+                m.native->shared_down.view(), m.native->experts};
+            ops::moe_experts_native(mixed, ids, weights, with_shared, banks, nullptr, ws, y, s);
+            return;
+        }
         if (m.native) {
             Tensor y(rank.y, DType::FP32, {h, t});
             if (hybrid) {
@@ -7981,15 +8341,9 @@ struct Executor::Impl {
             run_through_slots(plan, rank, t, index, ids, weights, with_shared)) {
             return;
         }
-        if (stream) {
-            // The routes reach the host before the layer's experts can be made resident.
-            auto* host = static_cast<std::int32_t*>(route_host->data()) +
-                         index * std::size_t(top) * options.prefill_chunk;
-            CUDA_CHECK(cudaMemcpyAsync(host, ids.data, std::size_t(top) * t * 4,
-                                       cudaMemcpyDeviceToHost, s));
-            CUDA_CHECK(ninfer::wait_for_stream(s));
-            stream->prepare(layer, std::span<const std::int32_t>(host, std::size_t(top) * t),
-                            span_last);
+        // The stream has no entry for an MTP block that runs from its device banks.
+        if (stream && (layer < text_experts() || mtp_expert_layer())) {
+            prepare_stream_experts(layer, ids, t, index, s);
         }
         Tensor y(rank.y, DType::FP32, {h, t});
         auto scope = ws.scope();
@@ -8037,6 +8391,20 @@ struct Executor::Impl {
             return;
         }
         ops::moe_experts_gguf(mixed, ids, weights, with_shared, m.banks(), ws, y, s);
+    }
+
+    // Disk experts: the routes reach the host before the layer's experts can be made resident, and
+    // the expert stream reads the missing ones into the layer's slots on the call's stream.
+    void prepare_stream_experts(std::size_t layer, const Tensor& ids, std::int32_t t,
+                                std::size_t index, cudaStream_t call_stream) {
+        const auto top = static_cast<std::int32_t>(config.num_experts_per_tok);
+        auto* host = static_cast<std::int32_t*>(route_host->data()) +
+                     index * std::size_t(top) * options.prefill_chunk;
+        CUDA_CHECK(cudaMemcpyAsync(host, ids.data, std::size_t(top) * t * 4,
+                                   cudaMemcpyDeviceToHost, call_stream));
+        CUDA_CHECK(ninfer::wait_for_stream(call_stream));
+        stream->prepare(layer, std::span<const std::int32_t>(host, std::size_t(top) * t),
+                        span_last);
     }
 
     // The staged tokens' embeddings into `mixed` [hidden, t]: a media prompt's image and video
@@ -9255,8 +9623,9 @@ struct Executor::Impl {
         followed     = {};
         for (const Part& part : parts) {
             if (part.sequence->position + part.offset + std::uint32_t(part.count) >
-                options.max_context) {
-                throw std::invalid_argument("qwen4_exp forward: the sequence exceeds max_context");
+                reach(*part.sequence)) {
+                throw std::invalid_argument(
+                    "qwen4_exp forward: the sequence exceeds max_context or its context pages");
             }
         }
         for (std::size_t rank = 0; rank < kv_pools.size(); ++rank) {
@@ -9957,8 +10326,9 @@ struct Executor::Impl {
             throw std::invalid_argument("qwen4_exp forward: tokens exceed the prompt span");
         }
         SequenceState& sequence = sequences.at(s);
-        if (sequence.position + tokens.size() > options.max_context) {
-            throw std::invalid_argument("qwen4_exp forward: the sequence exceeds max_context");
+        if (sequence.position + tokens.size() > reach(sequence)) {
+            throw std::invalid_argument(
+                "qwen4_exp forward: the sequence exceeds max_context or its context pages");
         }
         std::vector<SpanChunk> chunks;
         const auto chunk_up = [&](std::size_t begin, std::size_t end, std::uint32_t until) {
@@ -10008,7 +10378,7 @@ struct Executor::Impl {
                     throw std::invalid_argument("qwen4_exp forward_pieces: a sequence in two pieces");
                 }
             }
-            if (piece.tokens.empty() || sequence.position + piece.tokens.size() > options.max_context) {
+            if (piece.tokens.empty() || sequence.position + piece.tokens.size() > reach(sequence)) {
                 throw std::invalid_argument(
                     "qwen4_exp forward_pieces: a piece is empty or exceeds max_context");
             }
@@ -10617,7 +10987,7 @@ struct Executor::Impl {
         for (std::size_t k = 0; k < regions.size(); ++k) {
             if (!which[k] || regions[k].first == nullptr || kept[k].bytes == 0) { continue; }
             CUDA_CHECK(cudaMemcpyAsync(kept[k].p, regions[k].first, kept[k].bytes,
-                                       cudaMemcpyDeviceToDevice, rank.stream));
+                                       cudaMemcpyDefault, rank.stream));
         }
     }
 
@@ -10629,7 +10999,7 @@ struct Executor::Impl {
         for (std::size_t k = 0; k < regions.size(); ++k) {
             if (!which[k] || regions[k].first == nullptr || kept[k].bytes == 0) { continue; }
             CUDA_CHECK(cudaMemcpyAsync(regions[k].first, kept[k].p, kept[k].bytes,
-                                       cudaMemcpyDeviceToDevice, rank.stream));
+                                       cudaMemcpyDefault, rank.stream));
         }
     }
 
@@ -10752,6 +11122,18 @@ struct Executor::Impl {
             count = std::min(count, room);
             forward(0, std::span(tokens).first(count), 1, {});
         };
+        // With a shared context store every sequence holds pages for the chunk and the rounds
+        // after it, and all of them give their pages back at the end.
+        if (store_pages != 0) {
+            const std::uint32_t round = verify_width + options.draft_tokens + 2;
+            const std::uint32_t first = std::max(chunk, 2U) + 8 * round + kPagedKVPageSize;
+            for (std::uint32_t s = 0; s < options.sequences; ++s) {
+                if (!reserve_context(s, std::min(first, options.max_context))) {
+                    throw std::invalid_argument("qwen4_exp: the context capacity cannot hold the "
+                                                "warm-up's passes");
+                }
+            }
+        }
         warming = true;
         prefill(1);
         if (verify_width > 1) { prefill(verify_width); }
@@ -10766,8 +11148,8 @@ struct Executor::Impl {
         // the second runs take is the graphs'. The first run also verifies the wider widths, which
         // stay eager, and commits a token.
         const std::uint32_t sequence = 0;
-        const auto fits = [&](std::uint32_t s, std::uint32_t count) {
-            return sequences.at(s).position + count <= options.max_context;
+        const auto fits              = [&](std::uint32_t s, std::uint32_t count) {
+            return sequences.at(s).position + count <= reach(sequences.at(s));
         };
         // Room for both runs: the commit and the decode step between them take a position each.
         const bool drafting =
@@ -10932,6 +11314,9 @@ struct Executor::Impl {
             RankBinding bind(device, rank.rank);
             CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
         }
+        if (store_pages != 0) {
+            for (std::uint32_t s = 0; s < options.sequences; ++s) { release_context(s); }
+        }
         warming = false;
     }
 
@@ -10960,7 +11345,8 @@ struct Executor::Impl {
             if (b == 1 && (options.draft_min_p <= 0.0F || full <= 2)) { continue; }
             const auto rows = batch.first(b);
             if (!std::all_of(rows.begin(), rows.end(), [&](std::uint32_t s) {
-                    return can_draft(s) && sequences.at(s).position + full <= options.max_context;
+                    return can_draft(s) &&
+                           sequences.at(s).position + full <= reach(sequences.at(s));
                 })) {
                 return;
             }
@@ -12336,7 +12722,7 @@ struct Executor::Impl {
     [[nodiscard]] bool followable(const SequenceState& sequence, std::uint32_t width) const {
         if (!follows() || width < 2 || width > options.draft_tokens + 1 ||
             !sequence.drafter_follows || sequence.position == 0 ||
-            sequence.position + width + options.draft_tokens + 1 > options.max_context) {
+            sequence.position + width + options.draft_tokens + 1 > reach(sequence)) {
             return false;
         }
         if (drafter) { return true; }
@@ -12690,7 +13076,7 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp draft: the sequence's drafter does not "
                                             "follow its tokens");
             }
-            if (sequence->position + options.draft_tokens + 1 > options.max_context) {
+            if (sequence->position + options.draft_tokens + 1 > reach(*sequence)) {
                 throw std::invalid_argument("qwen4_exp draft: the round passes max_context");
             }
             if (anchors[j] < 0 || std::uint32_t(anchors[j]) >= config.vocab_size) {
@@ -13186,8 +13572,8 @@ struct Executor::Impl {
                               RankBinding bind(device, r);
                               SequenceSnapshot::Layer layer;
                               for (const auto& [data, bytes] : recurrent_regions(state)) {
-                                  layer.buffers.push_back(data != nullptr ? DeviceBuffer(bytes)
-                                                                          : DeviceBuffer());
+                                  layer.buffers.push_back(
+                                      snapshot_buffer(data != nullptr ? bytes : 0));
                               }
                               out.layers.push_back(std::move(layer));
                           });
@@ -13198,20 +13584,38 @@ struct Executor::Impl {
             each_mtp_part(sequence, [&](std::size_t r, const MtpPlan&, const LayerState& state,
                                         const DeviceBuffer& pending) {
                 RankBinding bind(device, r);
-                out.mtp.emplace_back(state.tail.bytes);
-                out.mtp.emplace_back(pending.bytes);
+                out.mtp.push_back(snapshot_buffer(state.tail.bytes));
+                out.mtp.push_back(snapshot_buffer(pending.bytes));
             });
         }
         if (drafter && out.ring.bytes == 0) {
             RankBinding bind(device, model.head_rank());
             const auto lane = ring->slot_view(0);
-            out.ring = DeviceBuffer((lane.k_layer_bytes + lane.v_layer_bytes) * lane.layers);
+            out.ring = snapshot_buffer((lane.k_layer_bytes + lane.v_layer_bytes) * lane.layers);
         }
     }
 
-    // What size_snapshot gives a snapshot of sequence 0, by rank.
+    // A snapshot's buffer of `bytes` (none for 0): device memory on the bound device, or pinned
+    // host memory with host_snapshots.
+    [[nodiscard]] SnapshotBuffer snapshot_buffer(std::size_t bytes) const {
+        SnapshotBuffer out;
+        out.bytes = bytes;
+        if (bytes == 0) { return out; }
+        if (options.host_snapshots) {
+            out.host = std::make_unique<PinnedHostBuffer>(bytes);
+            out.p    = out.host->data();
+        } else {
+            out.device = DeviceBuffer(bytes);
+            out.p      = out.device.p;
+        }
+        return out;
+    }
+
+    // What size_snapshot gives a snapshot of sequence 0 in device memory, by rank (nothing with
+    // host_snapshots).
     std::vector<std::uint64_t> snapshot_bytes() {
         std::vector<std::uint64_t> bytes(device.size(), 0);
+        if (options.host_snapshots) { return bytes; }
         const SequenceState& sequence = sequences.at(0);
         for (std::size_t i = 0; i < layers.size(); ++i) {
             each_part(sequence, i, [&](std::size_t r, const LayerPlan&, const LayerState& state) {
@@ -13247,7 +13651,9 @@ struct Executor::Impl {
             for (const auto& [data, size] : recurrent_regions(state)) {
                 if (data != nullptr) { bytes.at(r) += size; }
             }
-            bytes.at(r) += state.pooled.bytes + state.map_memory.bytes;
+            bytes.at(r) += (state.paged_index ? state.pooled.bytes / kv_physical_pages() * pages
+                                              : state.pooled.bytes) +
+                           state.map_memory.bytes;
             for (std::size_t i = 0; i < state.kv.size(); ++i) {
                 bytes.at(r) += (stream_slots ? 0 : state.kv[i].bytes) + state.pool[i].bytes;
             }
@@ -13330,8 +13736,24 @@ struct Executor::Impl {
         }
         const std::uint32_t ratio = config.indexer_compress_ratio;
         const std::size_t key     = std::size_t(config.indexer_head_dim) * 4;
-        out.push_back({static_cast<std::byte*>(state.pooled.p) + key * (begin / ratio),
-                       key * (end / ratio - begin / ratio), rank, false});
+        auto* base = static_cast<std::byte*>(state.index_base());
+        const std::size_t first = begin / ratio;
+        const std::size_t past = end / ratio;
+        if (!state.paged_index) {
+            out.push_back({base + key * first, key * (past - first), rank});
+            return;
+        }
+        // Host offsets stay logical even for a run already resident on the device.
+        const std::size_t rows = kPagedKVPageSize / ratio;
+        const auto start = std::clamp(skip * rows, first, past);
+        if (start > first) { out.push_back({nullptr, key * (start - first), rank}); }
+        if (start < past) {
+            page_runs(state, start / rows, (past + rows - 1) / rows,
+                      [&](auto logical, auto physical, auto count) {
+                          const auto length = std::min(past - logical * rows, count * rows);
+                          out.push_back({base + key * physical * rows, length * key, rank});
+                      });
+        }
     }
 
     void dmtp_regions(const SequenceState& sequence, std::uint32_t begin, std::uint32_t end,
@@ -13536,6 +13958,11 @@ struct Executor::Impl {
         }
         const auto shared = kv_pages.resident(image.prefix);
         remap_kv(s, shared, &image.prefix, false);
+        // With a shared context store the pages the image fills past the resident prefix.
+        if (!reserve_context(s, image.position)) {
+            throw std::runtime_error(
+                "qwen4_exp image: the shared context store has too few free pages for the image");
+        }
         const auto copied = copy_image(
             image_regions(sequence, nullptr, image.position, image_blocks(image.position), shared),
             pages, page_bytes, false);
@@ -13559,7 +13986,7 @@ struct Executor::Impl {
         for (std::size_t k = 0; k < regions.size(); ++k) {
             if (regions[k].first == nullptr || kept.buffers[k].bytes == 0) { continue; }
             CUDA_CHECK(cudaMemcpyAsync(kept.buffers[k].p, regions[k].first, kept.buffers[k].bytes,
-                                       cudaMemcpyDeviceToDevice, stream));
+                                       cudaMemcpyDefault, stream));
         }
     }
 
@@ -13572,13 +13999,13 @@ struct Executor::Impl {
                                     DeviceBuffer& pending) {
             RankBinding bind(device, r);
             const cudaStream_t stream = ranks[r].stream;
-            const std::array<std::pair<void*, DeviceBuffer*>, 2> pairs{
+            const std::array<std::pair<void*, SnapshotBuffer*>, 2> pairs{
                 {{state.tail.p, &snapshot.mtp[2 * local]},
                  {pending.p, &snapshot.mtp[2 * local + 1]}}};
             for (const auto& [live, kept] : pairs) {
                 if (live == nullptr || kept->bytes == 0) { continue; }
                 CUDA_CHECK(cudaMemcpyAsync(save ? kept->p : live, save ? live : kept->p, kept->bytes,
-                                           cudaMemcpyDeviceToDevice, stream));
+                                           cudaMemcpyDefault, stream));
             }
             ++local;
         });
@@ -13601,7 +14028,7 @@ struct Executor::Impl {
             }};
             for (const auto& [live, bytes] : planes) {
                 CUDA_CHECK(cudaMemcpyAsync(save ? kept : live, save ? live : kept, bytes,
-                                           cudaMemcpyDeviceToDevice, stream));
+                                           cudaMemcpyDefault, stream));
                 kept += bytes;
             }
         }
@@ -13612,10 +14039,10 @@ struct Executor::Impl {
     // a sequence only writes positions at or past its own. The MTP block's tail and kept stack
     // go with them.
     void copy_state(SequenceState& sequence, SequenceSnapshot& snapshot, bool save) {
-        const auto copy = [&](void* live, DeviceBuffer& kept, cudaStream_t stream) {
+        const auto copy = [&](void* live, SnapshotBuffer& kept, cudaStream_t stream) {
             if (live == nullptr || kept.bytes == 0) { return; }
             CUDA_CHECK(cudaMemcpyAsync(save ? kept.p : live, save ? live : kept.p, kept.bytes,
-                                       cudaMemcpyDeviceToDevice, stream));
+                                       cudaMemcpyDefault, stream));
         };
         std::size_t kept = 0;
         for (std::size_t i = 0; i < layers.size(); ++i) {
@@ -13663,6 +14090,32 @@ std::string Executor::tensor_parallel_routes() const {
 }
 
 void Executor::reset(std::uint32_t sequence) { impl_->reset(sequence); }
+
+bool Executor::shared_context() const noexcept { return impl_->store_pages != 0; }
+
+std::uint32_t Executor::context_pages() const noexcept { return impl_->store_pages; }
+
+std::uint32_t Executor::free_context_pages() const noexcept {
+    return impl_->store_pages != 0 ? std::uint32_t(impl_->kv_pages.free_pages()) : 0;
+}
+
+std::uint32_t Executor::held_pages(std::uint32_t sequence) const {
+    if (impl_->store_pages == 0) { return impl_->pages; }
+    return std::uint32_t(impl_->kv_pages.held(impl_->sequences.at(sequence).slot));
+}
+
+std::uint32_t Executor::attainable_pages(std::span<const std::uint32_t> sequences) const {
+    if (impl_->store_pages == 0) { return impl_->pages; }
+    std::vector<std::uint32_t> slots;
+    for (const std::uint32_t s : sequences) { slots.push_back(impl_->sequences.at(s).slot); }
+    return std::uint32_t(impl_->kv_pages.attainable(slots));
+}
+
+bool Executor::reserve_context(std::uint32_t sequence, std::uint32_t tokens) {
+    return impl_->reserve_context(sequence, tokens);
+}
+
+void Executor::release_context(std::uint32_t sequence) { impl_->release_context(sequence); }
 
 void Executor::mention(std::span<const std::int32_t> tokens) {
     if (impl_->mentions) { impl_->mentions->mention(tokens); }
@@ -13761,6 +14214,8 @@ void Executor::size_snapshot(SequenceSnapshot& out) {
 }
 
 std::vector<std::uint64_t> Executor::snapshot_bytes() const { return impl_->snapshot_bytes(); }
+
+void Executor::keep_snapshots_in_host() noexcept { impl_->options.host_snapshots = true; }
 
 std::vector<std::uint64_t> Executor::sequence_bytes() const { return impl_->sequence_bytes(); }
 

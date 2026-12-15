@@ -942,6 +942,18 @@ int run_serve_option_tests() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "an invalid --prefill-stall-budget-ms was accepted");
     }
+    // The peer-prefill span cap: off by default, at most the eight chunks of a span.
+    failures += check(parse({"ninfer-serve", "model.ninfer"}).peer_prefill_span_chunks == 0 &&
+                          parse({"ninfer-serve", "model.ninfer", "--peer-prefill-span-chunks", "2"})
+                                  .peer_prefill_span_chunks == 2,
+                      "--peer-prefill-span-chunks is off by default and keeps its value");
+    for (const char* value : {"9", "-1", "x"}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--peer-prefill-span-chunks", value});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "an invalid --peer-prefill-span-chunks was accepted");
+    }
     // The drafter's kept experts: the Engine's default unless set, DSpark only.
     failures += check(!parse({"ninfer-serve", "model.ninfer"}).speculative.draft_experts,
                       "--draft-experts must default");
@@ -1844,6 +1856,12 @@ int run_serve_option_tests() {
                    "--no-host-cache-sharing"})
                     .context_cache.host_cache_sharing == false,
         "--host-cache-sharing did not reach serving options");
+    failures += check(
+        !host_cache_budget.context_cache.stable_prefill &&
+            parse({"ninfer-serve", "model.ninfer", "--stable-prefill"}).context_cache.stable_prefill &&
+            !parse({"ninfer-serve", "model.ninfer", "--stable-prefill", "--no-stable-prefill"})
+                 .context_cache.stable_prefill,
+        "--stable-prefill did not reach serving options");
     bool disabled_sharing_rejected = false;
     try {
         (void)parse({"ninfer-serve", "model.ninfer", "--no-prefix-reuse", "--host-cache-sharing"});
@@ -2363,6 +2381,42 @@ int run_serve_option_tests() {
     } catch (const std::invalid_argument&) { zero_stage_rejected = true; }
     failures += check(zero_stage_rejected, "a stage with no layers was accepted");
 
+    // --copies runs one Engine per device list. Each copy's options are parsed for its own devices:
+    // an option that needs several falls away where the copy has one.
+    const ServeOptions copies =
+        parse({"ninfer-serve", "model.ninfer", "--copies", "0,1;2", "--tensor-parallel",
+               "--max-concurrency", "4", "--prefix-cache-file", "cache.bin", "--port", "9000"});
+    failures += check(copies.copies == std::vector<std::string>{"0,1", "2"} && copies.port == 9000,
+                      "--copies did not reach serving options");
+    const ServeOptions copied_pair = copy_options(copies, 0);
+    failures +=
+        check(copied_pair.devices == std::vector<int>{0, 1} && copied_pair.tensor_parallel &&
+                  copied_pair.copies.empty() && copied_pair.max_concurrency == 4 &&
+                  copied_pair.context_cache.hybrid.persistent_file.filename() == "cache.bin",
+              "the first copy did not take its devices and the server's options");
+    const ServeOptions copied_single = copy_options(copies, 1);
+    failures += check(
+        copied_single.devices == std::vector<int>{2} && !copied_single.tensor_parallel &&
+            copied_single.max_concurrency == 4 &&
+            copied_single.context_cache.hybrid.persistent_file.filename() == "cache.bin.copy2",
+        "a copy on one device kept an option that needs several, or the first one's file");
+    for (const char* value : {"0", "0;", "0;0", "0,1;1", "0;a", ";1", ""}) {
+        bool refused = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--copies", value});
+        } catch (const std::invalid_argument&) { refused = true; }
+        failures += check(refused, "a malformed --copies list was accepted");
+    }
+    for (const std::vector<std::string>& other :
+         {std::vector<std::string>{"--device", "0"}, std::vector<std::string>{"--devices", "0"}}) {
+        std::vector<std::string> arguments{"ninfer-serve", "model.ninfer", "--copies", "0;1"};
+        arguments.insert(arguments.end(), other.begin(), other.end());
+        bool refused = false;
+        try {
+            (void)parse(arguments);
+        } catch (const std::invalid_argument&) { refused = true; }
+        failures += check(refused, "--copies was accepted beside another device option");
+    }
     // --tensor-parallel shares every layer over the --devices, so it needs more than one.
     for (const auto mode : {"none", "mtp", "dflash2"}) {
         auto args = kvmem_memory_args();
@@ -2569,6 +2623,7 @@ int run_serve_option_tests() {
                                         "--no-thinking",
                                         "--no-webui",
                                         "--pending-timeout-ms",
+                                        "--peer-prefill-span-chunks",
                                         "--port",
                                         "--post-thinking",
                                         "--post-thinking-sampler",

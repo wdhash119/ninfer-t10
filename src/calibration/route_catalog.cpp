@@ -2,6 +2,7 @@
 #include "ops/linear/gguf/gguf_prefill_route.h"
 
 #include "ops/linear/common/route_table.h"
+#include "ops/linear/gguf/grouped_q5.h"
 #include "ops/linear/gguf/projection_shapes.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
 #include "ops/softmax_attention/dense/causal_cache/int8/small_t_route.h"
@@ -43,6 +44,7 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     add("gguf_moe_vector/q6_k", {"scalar", "cooperative"});
     add("gguf_moe_up/q4_k", {"scalar", "cooperative"});
     add("gguf_moe_up/q6_k", {"scalar", "cooperative"});
+    add(ops::gguf::kGroupedQ5Key, {"four", "eight"});
     // The MoE vector products' columns a pass per block type and row form: one against the
     // requested chunk. Q2_K and IQ2_XS rows have no spread form.
     for (const std::string_view format : kMoeColumnsFormats) {

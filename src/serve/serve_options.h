@@ -81,6 +81,7 @@ struct ServeOptions {
     std::uint32_t pending_timeout_ms   = 600000;
     std::uint32_t prefill_chunk        = 0; // 0: the Engine's automatic chunk
     std::uint32_t decode_rounds_per_prefill = 0;
+    std::uint32_t peer_prefill_span_chunks  = 0;
     std::uint32_t prefill_stall_budget_ms   = 0;
     // Hold a shareable last prompt chunk for this long when a queued request could join its pass; 0 runs
     // it as soon as it is runnable. See EngineOptions::prefill_fold_hold_ms.
@@ -104,6 +105,9 @@ struct ServeOptions {
     // head and round state. Empty keeps the single-device route selected by `device`. Mutually
     // exclusive with --device.
     std::vector<int> devices;
+    // --copies: the device list of each copy of the model, one Engine per entry behind the one
+    // name (copy_options gives each its options). Empty runs one Engine on `device` or `devices`.
+    std::vector<std::string> copies;
     // Layers per stage, one count per entry of `devices`. Empty lets the engine choose.
     std::vector<std::uint32_t> stage_layers;
     // The `devices` share every layer instead (tensor parallelism).
@@ -194,6 +198,7 @@ struct ServeOptions {
     bool fp8_fuse_rmsnorm   = false;
     bool fp8_fuse_gated_norm = false;
     bool ada_fp8             = false;
+    AdaFp8Fallback ada_fp8_fallback = AdaFp8Fallback::A16;
     bool nvfp4_w4a8_int     = false;
     bool nvfp4_w4a16        = false;
     bool prefill_cublas     = false;
@@ -320,6 +325,10 @@ struct ServeOptions {
 ServeOptions parse_serve_options(int argc, char** argv);
 // One run's artifact and option layers: a router's model.
 ServeOptions parse_serve_options(const product::CommandLine& command_line);
+// The options copy `index` of --copies runs with: the server's, parsed again with that copy's
+// device list in place of --copies, so options that need several devices fall away where it has
+// one. Copies after the first keep files of their own (--prefix-cache-file, --disk-kv-path).
+ServeOptions copy_options(const ServeOptions& options, std::size_t index);
 std::string resolve_public_model_id(const ServeOptions& options,
                                     std::string_view artifact_model_name);
 std::string serve_usage_text(const char* argv0);

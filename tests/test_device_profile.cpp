@@ -166,6 +166,13 @@ void test_compiled_table_names_catalog_schedules() {
     using ninfer::ops::DeviceTier;
     for (const DeviceTier tier : {DeviceTier::Pascal, DeviceTier::Volta, DeviceTier::Turing,
                                   DeviceTier::Ampere, DeviceTier::Blackwell}) {
+        const auto& dense =
+            ninfer::calibration::calibration_candidates("gguf_grouped_columns/q5_k", tier);
+        const auto& sparse =
+            ninfer::calibration::calibration_candidates("gguf_moe_columns/q5_k/whole", tier);
+        expect(dense == std::vector<std::string>{"four", "eight"} &&
+                   sparse == std::vector<std::string>{"one"},
+               "dense Q5_K tiles and sparse MoE columns have separate schedules");
         const std::string& digest = ninfer::calibration::calibration_route_catalog_digest(tier);
         expect(digest.size() == 16 &&
                    digest.find_first_not_of("0123456789abcdef") == std::string::npos,
@@ -380,7 +387,7 @@ void test_additive_mxfp8_catalog() {
         expect(ninfer::calibration::calibration_route_catalog_digest(tier)==compat::kWithMxfp8Catalog,
                "catalog compatibility must be re-audited after any further key/candidate change");
     }
-    expect(ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Turing)=="f6b3f6b11c7a36c2",
+    expect(ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Turing)=="8207fcff91ef863b",
            "the unsupported Turing catalog remains unchanged");
     const auto path=temporary_profile_path("mxfp8-additive");
     auto legacy=sample_entry(compat::kBeforeMxfp8Catalog);

@@ -210,7 +210,7 @@ python -m tools.convert --model models/gemma4/hf --recipe gemma4_gguf --componen
 ```
 
 This conversion (14.75 GiB) is published as
-[WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-v3](https://huggingface.co/WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-v3).
+[WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-all](https://huggingface.co/WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-all).
 
 ## Running
 
@@ -535,7 +535,7 @@ ninfer models/gemma-4-31B-it-heretic-i1-IQ4_XS-dflash-dspark.ninfer --prompt "..
 ```
 
 The conversion takes 87 seconds and writes one 18.9 GiB file, published as
-[WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer-v3](https://huggingface.co/WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer-v3):
+[WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer-all](https://huggingface.co/WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer-all):
 the GGUF's blocks as stored and each drafter's projections as Q8_G32 rows (1.5 GiB each). A run
 loads only the drafter it names: the weights take 15.6 GiB on the GPU without one, 17.1 GiB with
 DFlash and 17.3 GiB with DSpark (its Markov tables), and the drafter's rings, features and
@@ -642,8 +642,9 @@ round drafts shrink as requests join (same streams as above, `--spec mtp`, tok/s
 
 A request with `response_format` or another constraint of
 [Structured output](serving.md#structured-output) (with `--structured-output`) samples under its
-grammar's token mask; strict tool arguments are refused, since Gemma's tool-call markup has no
-grammar here. The mask of its next token is computed on a thread of its own from the grammar's state
+grammar's token mask; beside tools the response is the format's text or calls in Gemma's own
+markup, with declared names and free-text arguments. Strict tool arguments are refused, since that
+markup has no grammar for a schema's arguments here. The mask of its next token is computed on a thread of its own from the grammar's state
 after the last accepted token, while the GPU runs the decode step that produces the token's
 logits: the step does not wait for the mask, and a row whose mask is late keeps its logits and is
 sampled once the mask is ready, while the other requests go on. With `--spec mtp` such a request
@@ -849,11 +850,12 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   at most half the process's CPUs). The CPU computes GeGLU over the [gate; up] rows, the BF16 middle
   quantized as q8_1 and the down rows as the GPU's vector kernels do, into the same 2^-32
   fixed-point sums ([the CPU share](qwen3-8-flash-next.md#the-cpu-share) describes the arithmetic),
-  so outputs do not depend on the split. Q2_0, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S,
-  IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS blocks have CPU products; other layers
-  copy every miss. An expert the CPU computed takes no slot; the cache's rounds decide whether it
-  enters. A decode or verification call of 9 to 64 tokens has a CPU share when its experts take the
-  vector kernels ([GGUF products](gguf.md#products)); a call on the matrix kernel copies every miss.
+  so outputs do not depend on the split. Q2_0, Q4_0, Q5_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
+  IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4 blocks have CPU
+  products; other layers copy every miss. An expert the CPU computed takes no slot; the cache's
+  rounds decide whether it enters. A decode or verification call of 9 to 64 tokens has a CPU share
+  when its experts take the vector kernels ([GGUF products](gguf.md#products)); a call on the matrix
+  kernel copies every miss.
 - **Calls.** Vector decode and verification run the cached pairs, then the block's dense MLP
   while the rest arrive, then the rest; both expert stages add to one fixed-point sum, so outputs
   equal resident execution bit for bit. A prompt chunk runs the dense MLP while its experts
@@ -935,7 +937,7 @@ python -m tools.convert --model models/gemma4-31b/hf --recipe gemma4_gguf --comp
 ```
 
 The conversion takes about a minute and writes one 17.77 GiB file, published as
-[WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer-v3](https://huggingface.co/WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer-v3).
+[WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer-all](https://huggingface.co/WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer-all).
 
 The longest `--max-context` that `ninfer-serve` starts with for one sequence on the 24 GB RTX 3090,
 context cache on; the first five leave 0.29 to 0.32 GiB free after startup:

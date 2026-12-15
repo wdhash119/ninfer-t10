@@ -69,7 +69,9 @@ host 页，共用依据状态的来源（`ContextImageStore::Lineage`），从�
 同一分支上的多个 image 共用一次引用。淘汰时优先保留近期分支多、恢复命中多的前缀，按缓存负载衰减。
 Flash-Next 与 Qwen4 的活跃序列还可以共用同一 image 对应的完整 KV 页（每页 64 个位置）。
 `models/qwen4_exp/kv_pages.h` 维护各序列的逻辑到物理页映射。image 只存进程内弱引用，
-不会延长物理页寿命。回退到共用页内部时先复制该页。MTP 下一次要写的位置和各序列递归状态独立。
+不会延长物理页寿命。目标模型的 QSA 索引按同一页表寻址，每页 16 行 FP32 池化键。
+恢复 image 时跳过仍共享的行，保留 host image 的逻辑顺序。回退到共用页内部时先复制该页及其池化键。
+未满四个位置的索引尾部、MTP 索引、MTP 下一次要写的位置和各序列递归状态独立。
 
 V3 artifact 保存配置、物理对象、逻辑参数的 Binding、使用位置的 Use，以及 Frontend 资源。
 Converter 负责源映射、量化或保值导入、融合存储、packing 和 layout 转换；loader 根据实际绑定
@@ -770,7 +772,10 @@ still belongs to the matcher. Requests without a format are unchanged.
 The model frontend supplies its reasoning-close delimiter and native tool envelope. The text layer
 composes these with the final JSON grammar into one matcher. Thus a candidate token, or a speculative
 block, may cross from reasoning into tool calls or final JSON without an out-of-band phase switch.
-The first reasoning-close delimiter ends unrestricted reasoning. The model's tool grammar uses
+The first reasoning-close delimiter ends unrestricted reasoning. Beside tools, the call opener of
+Qwen's, DeepSeek-V4.1's and Hy4-Flash's markup ends it too, in the matcher and in OutputSession at
+the same byte, so neither a call nor the end of the turn depends on a close marker the model left
+out. The model's tool grammar uses
 declared names and optional non-strict parameters in prompt declaration order. OutputSession also previews and
 commits forced thinking-control tokens through the matcher; the injected closure cannot leave the
 grammar in the reasoning phase. Framing and grammar state have identical rollback/commit ownership.

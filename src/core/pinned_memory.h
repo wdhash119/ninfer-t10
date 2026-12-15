@@ -4,11 +4,21 @@
 // allocations for transfers and for kernels that read them in place.
 
 #include <cstddef>
+#include <cstddef>
 #include <memory>
+#include <stdexcept>
 
 namespace ninfer {
 
 namespace core { class ResidentMemorySession; }
+
+// CUDA refused to pin host memory for want of it (cudaErrorMemoryAllocation from cudaHostAlloc).
+// The refusal leaves no error behind for later checks of the thread's last CUDA error, so a caller
+// that chose what to allocate may free its attempt and allocate less.
+class HostMemoryExhausted : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 class PinnedHostBuffer {
 public:

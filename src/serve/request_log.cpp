@@ -853,9 +853,9 @@ std::string format_server_start_json(
         {"cuda_memory_probe_step_bytes", engine_options.cuda_memory_policy == CudaMemoryPolicy::StrictVram
                                             ? engine_options.cuda_memory_probe_step_bytes : 0},
         {"model_suspend", engine_options.suspend.enabled},
-        {"suspend_snapshot",
-         engine_options.suspend.snapshot_memory == SuspendSnapshotMemory::Pinned ? "pinned"
-                                                                                  : "pageable"},
+        {"suspend_snapshot", engine_options.suspend.snapshot_memory == SuspendSnapshotMemory::Pinned
+                                 ? "pinned"
+                                 : "pageable"},
         {"suspend_weights",
          engine_options.suspend.weights == SuspendWeightSource::Host ? "host" : "artifact"},
         {"auto_resume", engine_options.suspend.auto_resume},
@@ -864,6 +864,8 @@ std::string format_server_start_json(
         {"fp8_fuse_rmsnorm", engine_options.fp8_fuse_rmsnorm},
         {"fp8_fuse_gated_norm", engine_options.fp8_fuse_gated_norm},
         {"ada_fp8", engine_options.ada_fp8},
+        {"ada_fp8_fallback",
+         engine_options.ada_fp8_fallback == ninfer::AdaFp8Fallback::A16 ? "a16" : "int8"},
         {"nvfp4_w4a8_int", engine_options.nvfp4_w4a8_int},
         {"nvfp4_w4a16", engine_options.nvfp4_w4a16},
         {"prefix_reuse", options.allow_prefix_reuse},
@@ -872,10 +874,9 @@ std::string format_server_start_json(
         {"speculative_draft_window", engine_options.speculative.draft_tokens},
         {"mtp_policy",
          engine_options.speculative.mtp_policy == MtpDraftPolicy::Adaptive ? "adaptive" : "fixed"},
-        {"mtp_attention_window",
-         engine_options.speculative.mtp_attention_window
-             ? Json(*engine_options.speculative.mtp_attention_window)
-             : Json("auto")},
+        {"mtp_attention_window", engine_options.speculative.mtp_attention_window
+                                     ? Json(*engine_options.speculative.mtp_attention_window)
+                                     : Json("auto")},
         {"lookup_ngram", engine_options.speculative.lookup_ngram},
         {"lookup_draft_window", engine_options.speculative.lookup_draft_tokens},
         {"ngram_draft_window", engine_options.speculative.ngram_draft_tokens},
@@ -899,6 +900,7 @@ std::string format_server_start_json(
              {"host_state_slots", cache.host_state_slots},
              {"host_kv_capacity_bytes", cache.host_kv_capacity_bytes},
              {"host_cache_sharing", cache.host_cache_sharing.value_or(false)},
+             {"stable_prefill", cache.stable_prefill},
              {"max_private_continuations", cache.max_private_continuations.value()},
              {"max_shared_prefixes", cache.max_shared_prefixes.value()},
              {"max_long_anchors_per_continuation", cache.max_long_anchors_per_continuation.value()},

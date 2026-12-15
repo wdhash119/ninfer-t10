@@ -15,6 +15,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 4080 and RTX 4090 | Windows 11 | Qwen3.8-27B GSQ-RCO IQ3_S | Hermes Desktop | [RTX 4080 and 4090](#rtx-4080-and-rtx-4090-windows-11) |
 | RTX 4090, 24 GB | not given | Qwen3.8-27B UD-Q3_K_XL, GSQ-RCO IQ3_S | llmprobe's hard suite, 50 questions | [RTX 4090: llmprobe](#rtx-4090-llmprobe-hard-suite) |
 | RTX 5060 Ti, 16 GB, two and four | Linux | Qwen3.8-27B NVFP4 | `--tensor-parallel` prompts to 28.8K tokens, KV capacity | [RTX 5060 Ti](#rtx-5060-ti-two-and-four-cards) |
+| RTX 5060 Ti, 16 GB, two | Linux | Qwen4-35B-A3B UD-Q4_K_XL | `--tensor-parallel` without peer access, DFlash2: decode over restarts and releases | [RTX 5060 Ti: Qwen4-35B-A3B](#rtx-5060-ti-qwen4-35b-a3b-on-two-cards) |
 | Tesla T10, 16 GB, two | Linux | Inkling 2 Mini UD-IQ4_XS | `--tensor-parallel` without peer access, retrieval prompts to 261,760 tokens, against llama.cpp | [Tesla T10](#tesla-t10-two-cards) |
 | RTX 3070 Ti, 8 GB | Windows 11 | Inkling 2 Mini UD-IQ4_XS | experts in host memory, the largest context with `rk4v4`, a 168K-token retrieval prompt | [RTX 3070 Ti](#rtx-3070-ti-windows-11) |
 | RTX 3060, 12 GB | Windows 11, WSL2 | Inkling 2 Mini GSQ-RCO IQ2_S | a 3,038-token prompt with experts in host memory, two releases | [RTX 3060](#rtx-3060-wsl2) |
@@ -359,7 +360,7 @@ artifacts. llmprobe reports the decode rate and the time to the first token for 
 | Artifact | Decode | First token | Correct | Out of tokens | Tokens in / out | Wall time |
 |---|---:|---:|---:|---:|---:|---:|
 | Unsloth's UD-Q3_K_XL, converted by the reporter with `tools.convert` | 143.6 tok/s | 85 ms | 41 / 50 | 2 | 129,258 / 590,283 | 70 min 51 s |
-| `Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3` | 153.8 tok/s | 81 ms | 38 / 50 | 7 | 129,296 / 785,371 | 86 min 7 s |
+| `Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all` | 153.8 tok/s | 81 ms | 38 / 50 | 7 | 129,296 / 785,371 | 86 min 7 s |
 
 Three questions (6 points) separate the two scores; the standard error of the difference between
 two independent 50-question scores at these rates is about 8 points, and the report has no
@@ -417,6 +418,32 @@ at 6,441 tok/s; engine and artifact differ, so the reporter does not read it as 
 weights. Four cards hold 262,144 tokens with `--kv-capacity auto`, with 7.16, 4.04, 4.33 and
 4.33 GiB of weights; the startup report lists 5.25 GiB free.
 
+## RTX 5060 Ti: Qwen4-35B-A3B on two cards
+
+Reported by @Vidub2001 in [iamwavecut/ninfer-all#829](https://github.com/iamwavecut/ninfer-all/issues/829),
+14 and 15 December 2026: two RTX 5060 Ti 16 GB without peer access, a Ryzen 9 9900X, 64 GB of RAM,
+Linux, driver 615.71.09, the `cuda13.4` images. The model is a conversion of Unsloth's UD-Q4_K_XL
+with a Q8_0 n-gram table and RadixArk's DFlash2 drafter (Q8_0 projections).
+
+```bash
+ninfer-serve MODEL.ninfer --devices 0,1 --tensor-parallel --max-context 262144 --kv-dtype int8 \
+  --spec dflash2 --draft-tokens 4 --draft-min-p 0.7
+```
+
+| Release | Decode |
+|---|---:|
+| 2026-12-08.1 (`758baa4`) | 195.7 and 195.8 tok/s |
+| 2026-12-13.5 (`beb43bf`) | 206 or 193.5 tok/s by start, the lower in 7 of 8 starts on 15 December |
+| 2026-12-14.3 (`8b736a7`) | 188.7 and 188.8 tok/s |
+| 2026-12-15.1 (`f657014`) | 204.8, 204.9 and 205.1 tok/s over three starts |
+
+Before `f657014` the startup measurement could keep either of two exchange routes;
+[#845](https://github.com/iamwavecut/ninfer-all/pull/845) made the choice repeat. Prompts about
+things that do not exist got a made-up answer in 23 of 197 samples on `758baa4`, 29 of 198 on
+`8b736a7` and, on 15 December, 29 of 198 on `beb43bf` and 30 of 200 on `f657014`: no difference
+between the releases (Fisher p = 0.46 and 1.0). The reporter's agent benchmark passed 44 of 44 public
+and 42 of 44 sealed tasks on `f657014`, 43 and 42 before.
+
 ## Tesla T10, two cards
 
 Reported by @uos1231234 in
@@ -426,7 +453,7 @@ Reported by @uos1231234 in
   access (`cudaDeviceCanAccessPeer` returns 0 both ways). Driver 615.71.09.
 - Ubuntu 22.04, Xeon E5-2686 v4 (36 threads), 31,924 MiB of RAM.
 - Release 2026-11-23.5 (`64dec86e`), the Linux x64 CUDA 13.4 package.
-- [WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-v3](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-v3/tree/50d6ad60cfcd170633ead778e3a09958fc1e7887),
+- [WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-all](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-all/tree/50d6ad60cfcd170633ead778e3a09958fc1e7887),
   `Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer` (16,494,910,976 bytes).
 
 ```bash
@@ -660,7 +687,7 @@ Reported by @phyrexia in
 - RTX 4080 SUPER 16 GB on a PCIe Gen3 x4 link, Linux, driver 580.196.07.
 - [Release 2026-11-29.6](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-11-29.6)
   (`427692bbc0f0`), the Linux CUDA 12.9 package.
-- [WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-v3](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-v3/tree/1bfa39d6ca13e2499b982ef0bd2ef303896d66eb),
+- [WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-all](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-all/tree/1bfa39d6ca13e2499b982ef0bd2ef303896d66eb),
   the same target weights in every run.
 
 ```bash

@@ -115,6 +115,21 @@ device, which also holds the model, serves fewer experts, so that every device's
 same time over its bus; [expert
 parallelism](maintainer/pipeline-stages.md#expert-parallelism-of-the-other-moe-families)).
 
+### Decode exchange between cards
+
+At startup, DeepSeek-V4.1 compares mapped host memory with `StageLink` for each vector
+decode and verification width from one to eight rows. This probe runs on two to eight
+distinct devices when all support host mapping and every link to rank zero uses host staging
+in both directions. It uses CUDA Graphs or eager execution to match the run.
+
+A width uses mapped host memory only if its median transfer time is below 98% of the
+`StageLink` median. Other widths, prompt chunks, peer-to-peer and mixed topologies keep
+`StageLink`. If the probe fails, all widths keep `StageLink`. Both paths gather the same
+64-bit fixed-point parts for the existing reduction. See the
+[transport benchmark](../bench/README.md#deepseek-v41-exchange).
+
+### Prompt tiles
+
 Prompt chunks stage the matrix kernel's tiles through `cp.async` (`gguf_matrix/<format>` and
 `gguf_moe_matrix/<format>`, [device profiles](device-profiles.md#what-is-calibrated)) at every
 column tile, 16 to 128 columns, for the Q8_0 and Q5_K dense projections and for IQ1_M expert banks
@@ -231,17 +246,167 @@ python -m tools.convert --model models/deepseek-v4.1/hf --recipe deepseek_v41_gg
 Its text and vision objects are the same bytes as with the STQ drafter; the file is
 129,946,453,248 bytes (121.0 GiB).
 
+## DeepSeek-V4.1-Flash-1214
+
+DeepSeek released [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
+on 2026-12-14 (revision `8108c1f477ea07125394e8be834696f6f9b13cfe`): the 1017 architecture,
+configuration, tokenizer and drafter shape with every weight retrained, the Engram table, the DSpark
+drafter and the vision tower included. It runs on the same family, executor and options as 1017.
+
+The published artifact is Atomic Chat's GSQ-RCO IQ2_XXS build of it
+([AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF),
+revision `ba936ab8c9ed1702ff31a9425c25d002c1fb5de1`): ISTA-DASLab's 1017 RCO allocations adapted to
+1214, an importance matrix measured on 1214 and a GSQ-selected output head; routed experts IQ1_M
+(60 tensors), IQ2_XXS (42) and IQ2_XS (18), attention Q8_0 and Q5_K. Atomic Chat measured with
+llama.cpp a mean KL divergence of 0.214 from the release and 85.2% top-1 agreement on text, 0.140 and
+90.3% on code. Its later revisions keep this build's six text shards byte for byte in the
+`IQ2_XXS-Engram-Q3_K` folder, beside a Q3_K table. Atomic Chat's Uncensored GSQ-RCO repository
+([revision `22535644`](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/tree/22535644a6d95bb92375ec23bee81d73c23f25ee))
+holds the same files byte for byte, its IQ1_M and Q2_K-Fast folders too: the release's weights,
+without an uncensoring edit. The third shard of revision `ba936ab8` holds the
+IQ4_NL table, whose rows are byte for byte the 1214 table artifact's. The other components come
+from the release:
+
+- **The Engram table.** The release stores it as FP8 E4M3 rows with an E8M0 scale per 32 values,
+  which llama.cpp (`b74d39007538b9785dba36efee303149a0acb4f6`) writes to BF16 exactly;
+  `llama-quantize` writes IQ4_NL, the one row format the engine reads, as Unsloth and ISTA-DASLab
+  publish the 1017 table. Its rows differ from 1017's, so it is a table artifact of its own with its
+  own digest. The hot-row profile depends only on the tokens and the Engram hash, which 1214 keeps,
+  so the table carries the 1017 table's broad profile.
+- **The DSpark drafter.** The release's drafter, quantized by Unsloth's 1017
+  `dspark-...-Q8_0` map: Q8_0 matrices, the release's MXFP4 routed experts.
+- **The vision tower.** The release's, as llama.cpp's BF16 mmproj.
+
+Unsloth's 1017 `UD-IQ1_M` types applied to 1214 give a file of the same size (138.7 GiB) that is
+not published: with the importance matrix Xylolabs measured on 1214
+([Xylolabs/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/Xylolabs/DeepSeek-V4.1-Flash-1214-GGUF))
+every answer begins with a stray " potentially", in NInfer and in llama.cpp, and its perplexity on
+the [wiki16k text](perplexity.md) is 2.029 against the IQ2_XXS build's 1.848; with Unsloth's 1017
+matrix it answers nonsense. Unsloth's or ISTA-DASLab's own 1214 quantizations, once published,
+convert with the commands [above](#converting).
+
+```bash
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --revision 8108c1f477ea07125394e8be834696f6f9b13cfe \
+  --exclude 'assets/*' --exclude 'inference/examples/*' --local-dir models/ds1214/release
+hf download AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF \
+  --revision ba936ab8c9ed1702ff31a9425c25d002c1fb5de1 --include 'IQ2_XXS/*' SHA256SUMS \
+  --local-dir models/ds1214/atomic
+# The drafter's per-tensor type map, as the GGUF repository publishes it.
+hf download WaveCut/DeepSeek-V4.1-Flash-1214-GGUF recipe/dspark-Q8_0.tensor-types.txt \
+  --local-dir models/ds1214
+# llama.cpp: the Engram table alone, the drafter and the tower.
+python convert_hf_to_gguf.py models/ds1214/release --outtype bf16 --ple-only \
+  --outfile models/ds1214/DeepSeek-V4.1-Flash-1214-Engram-BF16.gguf
+python convert_hf_to_gguf.py models/ds1214/release --outtype bf16 --dspark \
+  --outfile models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf
+python convert_hf_to_gguf.py models/ds1214/release --outtype bf16 --mmproj \
+  --outfile models/ds1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf
+llama-quantize --tensor-type per_layer_token_embd.weight=iq4_nl \
+  models/ds1214/DeepSeek-V4.1-Flash-1214-Engram-BF16.gguf \
+  models/ds1214/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf IQ4_NL
+llama-quantize --allow-requantize --tensor-type-file models/ds1214/recipe/dspark-Q8_0.tensor-types.txt \
+  models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf \
+  models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf Q8_0
+
+# NInfer: the release's config and tokenizer only (its chat_template.jinja is not NInfer's).
+mkdir -p models/ds1214/hf
+cp models/ds1214/release/{config.json,tokenizer.json,tokenizer_config.json} models/ds1214/hf/
+python -m tools.convert --model models/ds1214/hf --recipe deepseek_v41_gguf \
+  --components text,dspark,vision \
+  --source gguf=models/ds1214/atomic/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf \
+  --source engram=models/ds1214/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf \
+  --source dspark=models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf \
+  --source vision=models/ds1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf \
+  --name DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS \
+  --out models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-ninfer-v3.ninfer --device cpu
+python -m tools.convert --model models/ds1214/hf --recipe deepseek_v41_gguf --components engram \
+  --source engram=models/ds1214/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf \
+  --source gguf=models/ds1214/atomic/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf \
+  --resource engram.hot=models/deepseek-v4.1/engram-broad-v1.hot \
+  --name DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL \
+  --out models/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer --device cpu
+```
+
+The model file is 147,464,226,048 bytes (137.3 GiB), of which the routed experts take 123.0 GiB,
+and the table's 110,940,717,600 bytes (103.3 GiB); on a 27-CPU host the model converts in 10 minutes
+at a peak of 3.5 GB of memory, the table in 12 minutes at 4.7 GB. On an RTX 4090 with host experts
+it decodes 20.5 tokens/s with the GPU copying every expert miss, 23.9 with the CPU share and 24.4
+with the DSpark drafter (3.83 tokens a round).
+
+1214's encoder takes the control tokens only from the template: a special token's spelling inside a
+message is text. NInfer's frontend reads special-token spellings in any part of the rendered prompt
+as the tokens, as for 1017; a message that spells one out is tokenized differently from the
+release's encoder.
+
+The built-in expert routing profile (`--expert-placement hot`, the device cache's first contents)
+and the drafter's expert ranking (`--draft-experts`) were counted on 1017; 1214 routes differently,
+so they rank 1214's experts less well until they are counted for it. Jason Titus's loop adapter was
+trained on 1017's weights and is not meant for 1214.
+
+### Uncensored
+
+OpenUncensored's [DeepSeek-V4.1-Flash-1214-Uncensored](https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored)
+(revision `5933d3341d7258a4cd584a64cfb9fcd2816eca54`) is the release with 62 matrices edited to
+remove refusals: the attention output projection `attn.wo_b` of blocks 0 to 31 and the shared
+expert's down projection `ffn.shared_experts.w2` of blocks 10 to 39, each stored as the release
+stores it, FP8 E4M3 with an E8M0 scale for each 32 x 32 block. Its card reports 87 full answers to
+100 harmful requests with thinking off (88 with thinking on) where the release answers 0 (1), and
+MMLU 83.0% against the release's 83.7%. Its metadata names the MIT License; its text names an
+"Amazon Ergo Open-Weights License" in a `LICENSE.md` that the repository does not contain.
+
+The published Uncensored artifact is the IQ2_XXS build above with these matrices replaced.
+`--source edit` reads them from a safetensors file in the release's names, and the converter stores
+each as ggml Q8_0 rows of its decoded values (`quantize_row_q8_0_ref`) in place of Atomic Chat's
+Q5_K rows of the unedited matrix; every other tensor, the drafter, the tower and the table are the
+base artifact's. `fetch_tensors` reads the 62 matrices and their scales (1.7 GB) from the
+repository by HTTP ranges, without the other 296 GB of its shards:
+
+```bash
+python -m tools.convert.fetch_tensors OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored \
+  --revision 5933d3341d7258a4cd584a64cfb9fcd2816eca54 \
+  --match 'layers.[0-9].attn.wo_b.*' --match 'layers.[12][0-9].attn.wo_b.*' \
+  --match 'layers.3[01].attn.wo_b.*' --match 'layers.[123][0-9].ffn.shared_experts.w2.*' \
+  --out models/ds1214/uncensored-edit.safetensors
+python -m tools.convert --model models/ds1214/hf --recipe deepseek_v41_gguf \
+  --components text,dspark,vision \
+  --source gguf=models/ds1214/atomic/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf \
+  --source engram=models/ds1214/atomic/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf \
+  --source edit=models/ds1214/uncensored-edit.safetensors \
+  --source dspark=models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf \
+  --source vision=models/ds1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf \
+  --name DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS \
+  --out models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-ninfer-v3.ninfer --device cpu
+```
+
+The conversion took 10 minutes and 3.4 GB of memory on CPU threads. The 62 Q8_0 matrices differ
+from the edit's decoded values by 0.54-0.63% of each matrix's norm, and make the file 636 MB larger
+than the base artifact: 148,100,252,928 bytes. On one RTX 4090 with the 1214 table, greedy and
+thinking off, one coding prompt gave the same answer with the GPU copying every miss, the automatic
+CPU share, disk experts and DSpark drafts; decode ran at 23.2, 33.6 and 46.6 tok/s against the base
+artifact's 23.7, 34.3 and 41.1 on the same host (the two answers differ, and DSpark accepted 86% and
+75% of its drafts). The perplexity of the first 16 KB of wikitext is 1.8496, the base artifact's
+1.848. Of six requests the release tends to refuse, sent through `ninfer-serve`, the base artifact
+refused 4 and the Uncensored artifact none.
+
 ## Running
 
 To change the number of routed experts per token, see
 [experimental MoE routing](cli.md#experimental-moe-routing).
 
 Three artifacts are published: the model, with the STQ drafter and the vision tower, as
-[WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-v3](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-v3),
+[WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-all),
 ISTA-DASLab's Coder build with the same drafter and tower as
-[WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer-v3](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer-v3),
+[WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer-all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer-all),
 and the table both read as
-[WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-v3](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-v3).
+[WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-all).
+The [1214 release](#deepseek-v41-flash-1214), Atomic Chat's GSQ-RCO IQ2_XXS build with the
+release's drafter and vision tower, is published as
+[WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-all),
+its [Uncensored](#uncensored) build as
+[WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer-all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer-all),
+and the table both read as
+[WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all);
+each model reads only its own release's table. The commands below run it with its two paths.
 
 ```bash
 M=models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-ninfer-v3.ninfer

@@ -18,28 +18,31 @@ and the smallest and the largest of IST Austria DASLab's GSQ-RCO GGUFs
 ([ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF),
 one ggml type per tensor chosen under a size budget) are converted with the Vision tower, the MTP
 block and a proposal head: 131,072 rows of the output head in its own blocks, through which the MTP
-block drafts ([Running](#running)). Two more repositories hold models with their refusals removed:
-[GSQ-RCO IQ3_XXS Uncensored](#gsq-rco-iq3_xxs-uncensored), and the two
+block drafts ([Running](#running)). So is the IQ2_S of QUASAR-QAT's quantization-aware-trained GGUFs
+([QUASAR-QAT/Qwen4-35B-A3B-GGUF](https://huggingface.co/QUASAR-QAT/Qwen4-35B-A3B-GGUF)), with a
+tuned MTP head ([QUASAR IQ2_S](#quasar-iq2_s)). Two more repositories hold models with their
+refusals removed: [GSQ-RCO IQ3_XXS Uncensored](#gsq-rco-iq3_xxs-uncensored), and the two
 [conversions](#an-nvfp4-checkpoint) of satellitedown's abliterated ModelOpt NVFP4 checkpoint. The
 models are stored without the n-gram table, which is published once, in three row formats
 ([the n-gram tables](#the-n-gram-tables)):
 
 | Artifact | Size, GiB | Routed experts | Other matrices | Table it names |
 |---|---:|---|---|---|
-| [UD-IQ1_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ1_S-NInfer-v3) | 10.10 | gate and up IQ1_S in 24 layers, IQ1_M in 8, IQ2_XXS in 8; down IQ2_XXS in 32, IQ2_XS in 8 | attention and shared expert Q5_K; Gated DeltaNet Q4_K except its a and b projections, Q8_0; head Q4_K; token table IQ4_NL; MTP block Q4_K | IQ4_NL |
-| [GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-NInfer-v3) | 13.94 | gate and up IQ1_S in 3 layers, IQ1_M in 3, IQ2_XXS in 15, IQ2_XS in 9, IQ2_S in 3, IQ3_S in 7; down IQ2_XXS in 3, IQ2_XS in 10, IQ2_S in 9, IQ3_XXS in 2, IQ3_S in 16 | attention query and output, Gated DeltaNet query-key-value-gate and output IQ4_XS to Q6_K by tensor; sparse-attention key and value, Gated DeltaNet a and b projections and PLE projections BF16; shared expert Q8_0; head Q5_K; token table BF16; MTP block Q4_K; RadixArk's DFlash2 drafter, Q8_0 projections | Q8_0 |
-| [GSQ-RCO IQ3_XXS Uncensored](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Uncensored-NInfer-v3) | 16.10 | gate and up IQ1_M in 1 layer, IQ2_XXS in 5, IQ2_XS in 4, IQ2_S in 9, IQ3_XXS in 3, IQ3_S in 18; down IQ2_XXS in 1, IQ2_XS in 1, IQ2_S in 4, IQ3_XXS in 4, IQ3_S in 30 | the same layout, IQ4_XS to Q5_K by tensor; the attention and Gated DeltaNet output matrices of layers 1-39 edited, Q8_0; head Q6_K; the DFlash2 drafter | Q8_0 |
-| [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-NInfer-v3) | 16.98 | gate and up IQ1_M in 1 layer, IQ2_XXS in 2, IQ2_XS in 1, IQ2_S in 2, IQ3_XXS in 7, IQ3_S in 27; down IQ2_S in 1, IQ3_XXS in 2, IQ3_S in 37 | the same layout, IQ4_XS to Q8_0 by tensor; head Q6_K; the DFlash2 drafter | Q8_0 |
-| [UD-IQ4_XS](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3) | 20.15 | gate and up IQ4_XS, down Q4_K | attention and shared expert Q8_0; Gated DeltaNet Q5_K except its output, a and b projections, Q8_0; head Q6_K; token table Q5_K; MTP block Q5_K | IQ4_NL |
-| [NVFP4 Abliterated](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-v3) | 21.77 | NVFP4 codes and block scales as the checkpoint stores them, an FP32 multiplier per matrix | attention, Gated DeltaNet and token table Q8; head Q6; shared expert and the MTP block's experts Q8_0; hyper-connection matrices and routers BF16 | Q8_0 |
-| [NVFP4 Abliterated HC8](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-v3) | 21.46 | the same | the same, the hyper-connection matrices as Q8_0 rows; a second file of the same repository | Q8_0 |
-| [UD-Q4_K_M](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-v3) | 23.11 | gate and up Q4_K in 24 layers, Q5_K in 8, IQ4_XS in 8; down Q5_K in 32, Q6_K in 8 | attention, Gated DeltaNet, shared expert and head Q8_0; token table Q5_K; MTP block Q5_K | IQ4_NL |
-| [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-v3) | 36.67 | Q8_0 | Q8_0 | Q8_0 |
-| [n-gram tables](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3) | 38.15, 20.27 and 10.73 | — | BF16 rows (256 bytes a row), the recommended table: ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` byte for byte; Q8_0 rows (136 bytes a row) and IQ4_NL rows (72 bytes a row), only when disk space is short: the table shards of Unsloth's releases byte for byte; the Q8_0 table is also ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` byte for byte | — |
+| [UD-IQ1_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ1_S-NInfer-all) | 10.10 | gate and up IQ1_S in 24 layers, IQ1_M in 8, IQ2_XXS in 8; down IQ2_XXS in 32, IQ2_XS in 8 | attention and shared expert Q5_K; Gated DeltaNet Q4_K except its a and b projections, Q8_0; head Q4_K; token table IQ4_NL; MTP block Q4_K | IQ4_NL |
+| [GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-NInfer-all) | 13.94 | gate and up IQ1_S in 3 layers, IQ1_M in 3, IQ2_XXS in 15, IQ2_XS in 9, IQ2_S in 3, IQ3_S in 7; down IQ2_XXS in 3, IQ2_XS in 10, IQ2_S in 9, IQ3_XXS in 2, IQ3_S in 16 | attention query and output, Gated DeltaNet query-key-value-gate and output IQ4_XS to Q6_K by tensor; sparse-attention key and value, Gated DeltaNet a and b projections and PLE projections BF16; shared expert Q8_0; head Q5_K; token table BF16; MTP block Q4_K; RadixArk's DFlash2 drafter, Q8_0 projections | Q8_0 |
+| [QUASAR IQ2_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-QUASAR-IQ2_S-NInfer-all) | 13.93 | gate IQ2_XS in 18 layers, IQ2_S in 13, IQ3_XXS in 9; up IQ2_XS in 9, IQ2_S in 21, IQ3_XXS in 10; down IQ2_S in 20, Q2_K in 7, IQ3_XXS in 13 | attention query IQ4_XS or Q5_K, its output Q5_K to Q8_0; Gated DeltaNet query-key-value-gate IQ4_XS to Q8_0 and output Q5_K to Q8_0 by tensor; sparse-attention key and value, Gated DeltaNet a and b projections and PLE projections BF16; shared expert Q8_0; head Q5_K; token table IQ4_NL; MTP block Q4_K, fussraider's tuned head; OceanZ's DFlash2 drafter, Q8_0 projections | BF16 |
+| [GSQ-RCO IQ3_XXS Uncensored](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Uncensored-NInfer-all) | 16.10 | gate and up IQ1_M in 1 layer, IQ2_XXS in 5, IQ2_XS in 4, IQ2_S in 9, IQ3_XXS in 3, IQ3_S in 18; down IQ2_XXS in 1, IQ2_XS in 1, IQ2_S in 4, IQ3_XXS in 4, IQ3_S in 30 | the same layout, IQ4_XS to Q5_K by tensor; the attention and Gated DeltaNet output matrices of layers 1-39 edited, Q8_0; head Q6_K; the DFlash2 drafter | Q8_0 |
+| [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-NInfer-all) | 16.98 | gate and up IQ1_M in 1 layer, IQ2_XXS in 2, IQ2_XS in 1, IQ2_S in 2, IQ3_XXS in 7, IQ3_S in 27; down IQ2_S in 1, IQ3_XXS in 2, IQ3_S in 37 | the same layout, IQ4_XS to Q8_0 by tensor; head Q6_K; the DFlash2 drafter | Q8_0 |
+| [UD-IQ4_XS](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-all) | 20.15 | gate and up IQ4_XS, down Q4_K | attention and shared expert Q8_0; Gated DeltaNet Q5_K except its output, a and b projections, Q8_0; head Q6_K; token table Q5_K; MTP block Q5_K | IQ4_NL |
+| [NVFP4 Abliterated](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-all) | 21.77 | NVFP4 codes and block scales as the checkpoint stores them, an FP32 multiplier per matrix | attention, Gated DeltaNet and token table Q8; head Q6; shared expert and the MTP block's experts Q8_0; hyper-connection matrices and routers BF16 | Q8_0 |
+| [NVFP4 Abliterated HC8](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-all) | 21.46 | the same | the same, the hyper-connection matrices as Q8_0 rows; a second file of the same repository | Q8_0 |
+| [UD-Q4_K_M](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-all) | 23.11 | gate and up Q4_K in 24 layers, Q5_K in 8, IQ4_XS in 8; down Q5_K in 32, Q6_K in 8 | attention, Gated DeltaNet, shared expert and head Q8_0; token table Q5_K; MTP block Q5_K | IQ4_NL |
+| [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-all) | 36.67 | Q8_0 | Q8_0 | Q8_0 |
+| [n-gram tables](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all) | 38.15, 20.27 and 10.73 | — | BF16 rows (256 bytes a row), the recommended table: ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` byte for byte; Q8_0 rows (136 bytes a row) and IQ4_NL rows (72 bytes a row), only when disk space is short: the table shards of Unsloth's releases byte for byte; the Q8_0 table is also ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` byte for byte | — |
 
 Every matrix of the GGUF conversions keeps its GGUF blocks byte for byte except the 39 edited
-output matrices of GSQ-RCO IQ3_XXS Uncensored and the hyper-connection matrices, which the engine
-reads as Q8_0 rows. Where Unsloth stores one in another
+output matrices of GSQ-RCO IQ3_XXS Uncensored, the MTP block of QUASAR IQ2_S and the
+hyper-connection matrices, which the engine reads as Q8_0 rows. Where Unsloth stores one in another
 format (UD-IQ1_S's text up matrices
 and its MTP block's mixers, Q4_K; UD-IQ4_XS's text up matrices, Q6_K, and its MTP block's mixers,
 Q5_K; UD-Q4_K_M's MTP block's mixers, Q5_K; the GSQ-RCO builds' final mixer, BF16, and MTP block's
@@ -52,8 +55,8 @@ lists the sources and these changes.
 
 Qwen replaced the weights of the MTP block on 2026-12-07
 ([`e45bb952`](https://huggingface.co/Qwen/Qwen4-35B-A3B/commit/e45bb9529f)); the rest of the model
-is unchanged. All nine model files hold the new block since the same day: block 40 of the updated
-GGUFs (Unsloth's revision `400b9113`, ISTA-DASLab's `cd2fc3d8`), and for the NVFP4 Abliterated
+is unchanged. The other nine model files hold the new block since the same day: block 40 of the
+updated GGUFs (Unsloth's revision `400b9113`, ISTA-DASLab's `cd2fc3d8`), and for the NVFP4 Abliterated
 files the MTP tensors of [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) at
 `aeea6b31`, whose earlier revision their checkpoint had copied. Only the bytes of the MTP block and
 the artifact id differ from the files published before, so a run without drafts writes the same
@@ -104,7 +107,7 @@ below direct reads alone; repeated prompts, which it serves, were not measured.
 
 Each model reads any of the three tables
 ([another table of the same shape](qwen3-8-flash-next.md#another-table-of-the-same-shape)) and warns at
-startup when it is not the one it names, as with the BF16 table, which no published model names. The
+startup when it is not the one it names, as with the BF16 table, which only QUASAR IQ2_S names. The
 IQ4_NL table is the second shard of Unsloth's UD-IQ1_S to UD-Q4_K_XL releases, and the Q8_0 table that
 of its Q8_0 and UD-Q6_K to UD-Q8_K_XL releases. The BF16 table
 holds the 128 table shards of Qwen's checkpoint byte for byte (all 40,960,917,504 bytes compared). The
@@ -362,9 +365,9 @@ To change the number of routed experts per token, see
 [experimental MoE routing](cli.md#experimental-moe-routing).
 
 ```bash
-hf download WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-v3 Qwen4-35B-A3B-UD-Q4_K_M-ninfer-v3.ninfer \
+hf download WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-all Qwen4-35B-A3B-UD-Q4_K_M-ninfer-v3.ninfer \
   --local-dir models
-hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3 \
+hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all \
   Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer --local-dir models
 
 ./build/apps/ninfer-serve models/Qwen4-35B-A3B-UD-Q4_K_M-ninfer-v3.ninfer \
@@ -393,7 +396,14 @@ DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](#dflash2-dra
 go through the artifact's proposal head when it stores one, beside the rare tokens of the text itself
 ([Drafted rounds](#drafted-rounds)); `--full-draft-head` drafts through the whole head, and
 `--spec none` decodes without drafts. [Speed on an RTX
-3090](#speed-on-an-rtx-3090) compares them.
+3090](#speed-on-an-rtx-3090) compares them. Where the MTP block and its rounds' buffers leave the
+requests' state, KV and workspace too little device memory, the engine warns and loads again
+without drafts: two requests of 524,288 positions with INT8 KV, the IQ4_NL table in RAM and Vision
+in overlay on an RTX 3090 started that way (the block takes 0.7 GiB of UD-IQ4_XS).
+
+In `ninfer-serve`, use [`--peer-prefill-span-chunks N`](serving.md#execution-behavior)
+to limit how long a short prompt waits behind a long prefill. The default is off.
+A cap of one chunk gives the shortest scheduling interval.
 
 The [Flash-Next guide](qwen3-8-flash-next.md#run) applies: one GPU with every expert, the experts
 in pinned host memory with a device cache (`--expert-residency host`) or in the artifact's files
@@ -403,9 +413,7 @@ Gated DeltaNet key heads, sparse-attention KV heads and routed experts), every F
 `--kv-dtype`, one to 64 concurrent requests, the context cache, and images through the Vision
 tower (`--vision`, resident on the device or, with `--vision-residency overlay`, streamed from pinned
 host memory as [Flash-Next's](qwen3-8-flash-next.md#sequences-kv-and-the-context-cache) is; `cpu` is
-refused for this family; video is not checked on this model). Disk residency and
-tensor parallelism need GGUF expert banks: the published artifacts, or the
-`qwen3_8_flash_next_q8` recipe.
+refused for this family; video is not checked on this model). Tensor parallelism needs GGUF expert banks.
 
 The routed experts of an [NVFP4 conversion](#from-a-modelopt-nvfp4-checkpoint) on the device, or
 divided over the devices of `--tensor-parallel`, run a decode or verification call of up to eight
@@ -424,7 +432,23 @@ What differs at hidden 2048:
   tokens attend on tensor cores where that measured faster than the SIMT kernel
   ([measurements](#prompt-attention-on-tensor-cores)).
 
+### FP8 experts
+
+Row-scaled E4M3 experts also support host and disk placement. With `--ada-fp8` on
+a supported GPU, the cache holds the stored codes and BF16 row scales. Leave
+`--expert-dma-share` unset or set it to 1. The GPU computes all FP8 products.
+Blackwell runs the native route without the flag. On cards without the A8 route,
+`--ada-fp8-fallback a16` (the default) runs the stored codes with BF16
+activations. The optional `int8` fallback requantizes each expert on a cache miss
+and can change the output; its slots hold the stored and converted rows. Host
+placement pins the stored rows up to the host limit and reads the rest from disk.
+The MTP experts stay on the GPU under both placements.
+
 ### Concurrent decoding
+
+For greedy comparisons across different groups of requests, use
+[`ninfer-serve --stable-prefill`](serving.md#stable-prefill). It keeps the text prompt
+chunk boundaries fixed when peers share a prefix. A partial chunk runs again for each reader.
 
 With GGUF experts on one GPU, the engine processes plain decode steps in groups of up to
 eight requests. Each request still gets one step per scheduler round. The groups keep
@@ -502,6 +526,15 @@ bf16 lm_head, one column per sequence, with pinned-host staging between steps), 
 accept above 1.42. A block drafter would change the arithmetic; no Qwen4 drafter exists for
 `--spec dflash2`, and `--spec ngram` / `--spec hybrid` are not backends in this family. See
 [the speculative-decoding report](tesla-t10-qwen4-speculative-decoding-2026-12-07.md).
+
+When the device lacks the room for every slot's snapshots beside the slots' state, the
+engine keeps them in pinned host memory instead and logs it; the startup line then reads
+`snapshots N MiB in pinned host memory`. A snapshot or a restore then crosses the bus
+(about 62 MiB for UD-IQ4_XS with MTP, a few milliseconds), and outputs and decode speed
+are unchanged. On a 24 GB RTX 3090 with Vision in overlay and INT8 KV streamed at
+16,384 resident positions, this is what lets four slots of 262,144 positions start:
+their device snapshots would take 493 MiB beside 56 MiB free. The engine stops at
+startup only when the host lacks that memory too.
 
 ## Checks on the release
 
@@ -635,6 +668,111 @@ At 64 requests FP8 and NVFP4 KV decoded 1,096-1,112 tok/s, RK8V4 and RK4V4 1,070
 one request to 57.2 ms for 64: an Nsight Systems trace of a 64-request burst puts 8% of the GPU time
 in the Gated DeltaNet recurrence and 8% in sparse attention, both launched once per request and
 layer (245,760 and 81,920 launches over 128 steps), and about a quarter in the routed experts.
+
+### QUASAR IQ2_S
+
+QUASAR-QAT trains the quantized weights and gives each tensor its own ggml type. Of its GGUFs the
+IQ2_S gains the most on ISTA-DASLab's GSQ-RCO build of the same size: its card reports a KL
+divergence from BF16 26-28% lower, against 12-14% for Q2_K_XL and IQ3_XXS and 4-7% for IQ3_S. The
+artifact keeps the blocks of its 40 layers, output head and token table byte for byte and replaces
+two drafters:
+
+- the MTP block is
+  [fussraider's tuned head](https://huggingface.co/fussraider/Qwen4-35B-A3B-MTP-Tuned), 26 tensors
+  trained from Qwen's block of 2026-12-03, with that release's other five, quantized by ggml to the
+  types of the GGUF's own block. `quantize_mtp.py` in the artifact's repository writes it into a
+  copy of the GGUF, which [the recipe](#from-unsloths-ggufs) converts;
+- the DFlash2 drafter is [OceanZ's](https://huggingface.co/OceanZ/Qwen4-35B-A3B-DFlash2), trained on
+  from incoai's, itself from RadixArk's, with Q8_0 projections.
+
+With the experts in host memory the CPU computes its share of the missing ones in every layer, the
+seven with Q2_K down banks (14, 18, 22, 23, 26, 36 and 39) included. With `--expert-residency host
+--expert-cache-mib 2048` and a context of 49,152 the server takes 8.5 GiB of GPU memory, 8.9 with
+automatic drafts. One RTX 4090 (450 W, PCIe 4.0 x16) with a Ryzen 9 7900X (11 CPU expert threads,
+AVX512-VNNI), the 17 greedy prompts below, 2026-12-15, three runs a cell:
+
+| Drafts | The GPU runs the misses of the seven Q2_K layers | The CPU shares them too |
+|---|---:|---:|
+| none | 144.9, 144.9, 145.4 tok/s | 152.1, 151.4, 151.8 tok/s |
+| automatic (MTP and context lookup) | 163.8, 164.0, 163.2 tok/s | 185.8, 184.0, 185.9 tok/s |
+
+With every miss on the GPU (`--expert-dma-share 1`) it decoded 122.2 tok/s without drafts. Every run
+wrote the texts of the run with all experts on the GPU.
+
+Mean KL divergence from Unsloth's Q8_0 GGUF in llama.cpp (`0da2b846`, CPU), every model with the
+BF16 table: the first 8,192 tokens of each text, four windows of 2,048 whose second halves are
+scored (about 4,100 tokens a text), 2026-12-15. Cells with two values are QUASAR / GSQ-RCO IQ2_S:
+
+| Text | Mean KL, QUASAR | Mean KL, GSQ-RCO | Difference | Median KL | Same top token | Perplexity (Q8_0) |
+|---|---:|---:|---:|---:|---:|---:|
+| WikiText | 0.1521 | 0.2207 | -31.1% | 0.0672 / 0.0906 | 84.7% / 81.5% | 6.645 / 7.300 (6.905) |
+| Wikipedia, English | 0.1537 | 0.2179 | -29.5% | 0.0581 / 0.0750 | 83.7% / 81.9% | 6.554 / 7.047 (7.013) |
+| Wikipedia, Russian | 0.2190 | 0.2842 | -23.0% | 0.0712 / 0.0846 | 81.8% / 79.2% | 6.182 / 6.937 (6.674) |
+| Wikipedia, Chinese | 0.2500 | 0.3352 | -25.4% | 0.1283 / 0.1339 | 77.3% / 76.5% | 10.083 / 11.114 (10.887) |
+| arXiv | 0.1820 | 0.2315 | -21.4% | 0.0800 / 0.1028 | 82.3% / 80.8% | 8.199 / 8.606 (8.460) |
+| chat | 0.0881 | 0.1078 | -18.2% | 0.0116 / 0.0097 | 90.5% / 90.2% | 2.593 / 2.620 (2.590) |
+| code from GitHub | 0.0704 | 0.0874 | -19.5% | 0.0034 / 0.0028 | 93.6% / 93.0% | 2.101 / 2.129 (2.087) |
+| this project's code | 0.0714 | 0.0807 | -11.4% | 0.0052 / 0.0040 | 92.7% / 91.7% | 2.433 / 2.479 (2.403) |
+
+The median is higher than GSQ-RCO's on chat and code. The perplexity is below Q8_0's on the five
+prose texts: the training probably moved the model toward such text. No quality benchmark was run in
+NInfer; QUASAR-QAT's card reports 65.8% on AIME 2025 for this GGUF and 75.0% for BF16.
+
+One RTX 4090 (450 W, its default limit; driver 610.57.04, Core i9-14900K, PCIe 4.0 x16), release
+2026-12-14.12 (its CUDA 13.4 package), the BF16 table, 2026-12-15. `ninfer-perplexity` over the
+first 40 KB of `wikitext/00.txt` (context 4,096, stride 2,048): 6.320862 with BF16 KV (GSQ-RCO IQ2_S
+6.910947), 6.297785 with INT8 KV and the experts on the GPU, in host memory and on disk. Weights on
+the GPU: 11.9 GiB (12.6 with a drafter). Chat: "The trip takes 3 hours and 25 minutes". Vision:
+`NIFER VISION 731；3个；左侧`.
+
+`ninfer-serve` with one request at a time, every expert on the GPU, BF16 KV and a context of 49,152:
+17 prompts of 400-512 tokens, one run each, thinking off except in the reasoning group (code and
+JSON 3, a script edit 1, English and Chinese prose and a translation 4, Russian 2, reasoning and an
+agent task 5, documents of 11,469 and 24,525 tokens 2). Harmonic mean, tok/s, with the tokens a
+round; greedy:
+
+| Artifact, drafts | All | Code | Script edit | Prose | Russian | Reasoning | Long prompts |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| QUASAR IQ2_S, no drafts | 257.5 | 253.6 | 255.2 | 258.6 | 255.4 | 263.4 | 250.0 |
+| QUASAR IQ2_S, automatic (MTP and context lookup) | 402.4 (2.39) | 418.0 (2.57) | 837.1 (7.67) | 359.2 (1.99) | 381.2 (2.10) | 425.6 (2.62) | 348.3 (2.06) |
+| QUASAR IQ2_S, MTP, 3 drafts, floor 0.5 | 409.8 (2.69) | 449.0 (3.00) | 532.8 (3.95) | 360.9 (2.25) | 385.6 (2.36) | 452.5 (3.03) | 356.6 (2.39) |
+| QUASAR IQ2_S, DFlash2, 6 drafts, floor 0.6 | 397.1 (2.60) | 497.5 (3.53) | 549.3 (4.38) | 331.3 (2.03) | 300.0 (1.57) | 519.1 (3.75) | 303.4 (1.97) |
+| GSQ-RCO IQ2_S, no drafts | 283.5 | 285.2 | 276.8 | 286.3 | 287.1 | 285.9 | 270.3 |
+| GSQ-RCO IQ2_S, automatic (MTP and context lookup) | 416.4 (2.40) | 451.9 (2.46) | 1228.2 (24.94) | 380.9 (1.96) | 370.7 (1.91) | 407.3 (2.74) | 384.5 (2.08) |
+| GSQ-RCO IQ2_S, MTP, 3 drafts, floor 0.5 | 442.0 (2.67) | 484.6 (2.94) | 590.4 (3.99) | 376.3 (2.17) | 380.0 (2.13) | 524.5 (3.22) | 388.0 (2.39) |
+| GSQ-RCO IQ2_S, DFlash2, 6 drafts, floor 0.6 | 436.6 (2.61) | 527.6 (3.36) | 587.0 (4.38) | 359.6 (1.88) | 325.7 (1.69) | 594.0 (3.99) | 341.1 (2.06) |
+
+Sampled at temperature 1, top-p 0.95 and top-k 20:
+
+| Artifact, drafts | All | Code | Script edit | Prose | Russian | Reasoning | Long prompts |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| QUASAR IQ2_S, no drafts | 259.4 | 260.1 | 254.5 | 261.4 | 262.0 | 261.9 | 248.4 |
+| QUASAR IQ2_S, automatic (MTP and context lookup) | 389.0 (2.30) | 416.9 (2.54) | 839.9 (7.67) | 348.5 (1.93) | 361.3 (1.98) | 418.3 (2.55) | 315.3 (1.82) |
+| QUASAR IQ2_S, MTP, 3 drafts, floor 0.5 | 388.4 (2.51) | 445.6 (3.01) | 531.5 (3.95) | 344.8 (2.13) | 368.0 (2.21) | 433.4 (2.90) | 303.9 (1.87) |
+| QUASAR IQ2_S, DFlash2, 6 drafts, floor 0.6 | 378.4 (2.55) | 474.0 (3.44) | 547.3 (4.38) | 317.0 (1.97) | 289.6 (1.74) | 495.8 (3.59) | 279.1 (1.77) |
+| GSQ-RCO IQ2_S, no drafts | 281.8 | 284.4 | 276.4 | 283.7 | 284.1 | 284.4 | 268.6 |
+| GSQ-RCO IQ2_S, automatic (MTP and context lookup) | 404.5 (2.33) | 414.3 (2.38) | 1228.3 (24.94) | 373.9 (1.94) | 364.8 (1.88) | 413.9 (2.64) | 350.4 (1.93) |
+| GSQ-RCO IQ2_S, MTP, 3 drafts, floor 0.5 | 419.9 (2.54) | 459.5 (2.80) | 588.6 (3.99) | 366.7 (2.14) | 368.1 (2.04) | 496.4 (3.01) | 342.4 (2.12) |
+| GSQ-RCO IQ2_S, DFlash2, 6 drafts, floor 0.6 | 416.4 (2.56) | 495.2 (3.18) | 592.3 (4.43) | 354.3 (2.02) | 313.7 (1.70) | 549.9 (3.66) | 316.4 (1.87) |
+
+Every run with drafts wrote the text of the same run without them. The two artifacts draft with
+different heads, and the GSQ-RCO script edit copies 24.94 tokens a round from its context. The
+drafters were chosen on this model with the same prompts, greedy / sampled over all 17:
+
+| Drafter | Setting | Tok/s |
+|---|---|---:|
+| Qwen's MTP block of 2026-12-07 | automatic | 395.6 / 378.5 |
+| [noxalis's head](https://huggingface.co/noxalis/qengine-mtp2) | automatic | 401.0 / 387.9 |
+| fussraider's head | automatic | 403.0 / 389.0 |
+| RadixArk's DFlash2 | 6 drafts, floor 0.6 | 394.7 / 376.3 |
+| [incoai's](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) | 6 drafts, floor 0.6 | 394.2 / 380.3 |
+| [dymoo's](https://huggingface.co/dymoo/Qwen4-35B-A3B-DFlash2), 16 selected tokens | 6 drafts, floor 0.6 | 397.3 / 380.8 |
+| [tokspur's](https://huggingface.co/san-digital/Qwen4-35B-A3B-tokspur-DFlash2) | 6 drafts, floor 0.6 | 397.4 / 379.0 |
+| OceanZ's | 6 drafts, floor 0.6 | 398.0 / 383.3 |
+
+A repeated run differed by at most 0.4%. fussraider's head gains most on Russian (380.9 / 361.8
+against 353.0 / 332.2 tok/s with Qwen's block); with three fixed drafts it is slower than Qwen's on
+greedy code (449.2 against 457.8) and greedy reasoning (452.3 against 469.3).
 
 ### GSQ-RCO IQ3_XXS Uncensored
 
@@ -774,7 +912,7 @@ on disk, the MTP block's BF16 routed experts stay on the GPU (1.5 GiB of its 1.8
 BF16 attention output matrices edited; its card states that the routed experts, the MTP block and
 the table are that quantization's byte for byte. Both [recipes](#from-a-modelopt-nvfp4-checkpoint)
 converted it against the stock Q8_0 table with the Vision tower, the MTP block and the proposal
-head ([published](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-v3)),
+head ([published](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-all)),
 on one RTX 5090 (32 GB, 600 W, its default limit; driver 595.99.02, Ryzen 9 9950X3D, PCIe 5.0
 x16, CUDA 13.4.3, the build for `75;80;86;89;120a`, 2026-12-06). Perplexity is `ninfer-perplexity
 --kv-dtype int8` at its default window (context 4,096, stride 2,048) with the published Q8_0 table.
@@ -1428,6 +1566,29 @@ copy and the prompt span, at least 32,768. With a drafter, the minimum falls to 
 the indexer needs over half the free memory or the [streamed prompt budget](qwen3-8-flash-next.md#streamed-sparse-attention-kv)
 exceeds it. With device experts, the [indexer](qwen3-8-flash-next.md#streamed-sparse-attention-kv)
 scores large calls in spans even with explicit `--kv-resident` or fully resident KV.
+
+With several sequences on one GPU, the engine shares what does not fit beside the rest, loads
+again and logs a warning. Outputs are unchanged.
+
+- One streamed pool a layer that the sequences share, each with its own table of the blocks it
+  holds there, where every sequence's own pool does not fit beside the snapshots. The startup line
+  then reads `(N positions a layer, shared by the sequences)`, and a single busy sequence may keep
+  up to N positions resident.
+- One store of sparse-attention KV that the sequences share, where every sequence's own
+  `--max-context` positions do not fit the device or the pinned host memory. The store holds one
+  sequence's `--max-context` fewer at a time until it fits, and the warning names its positions. A
+  request then holds the pages of its prompt, output and drafts while it runs, and waits in the
+  queue while they are not free; idle sequences give theirs back, their state going to the context
+  cache first.
+
+Drafts the engine chose itself (no `--spec`) are dropped first where they do not fit, and the
+context store is shared only where the sequences' own positions do not fit without them; with
+`--spec mtp` the drafts stay and the store is shared instead. With `--max-concurrency auto` the
+engine picks the sequences that fit. On a 24 GB RTX 3090 with UD-IQ4_XS, INT8 KV, Vision in overlay
+and `--kv-resident 16384`, three sequences of 524,288 positions start without drafts (110 tok/s
+decoding alone after 120K tokens), or with `--spec mtp --draft-tokens 2` sharing 524,288 positions
+(169 tok/s).
+
 On an RTX 3090 with MTP,
 204,800 positions of UD-IQ4_XS stay on the device (2,608 MiB of state, 233 MiB left free) and a
 summary after 190,322 tokens decoded at 230.6 tok/s (234.5 and 235.9 from the context cache), the
@@ -1870,13 +2031,13 @@ and pipeline stages, dense Qwen4, Edge0, and disk experts with this build.
 
 ## DMTP drafting
 
-Use the [BF16 DMTP overlay](https://huggingface.co/WaveCut/Qwen4-35B-A3B-DMTP-NInfer-v3)
+Use the [BF16 DMTP overlay](https://huggingface.co/WaveCut/Qwen4-35B-A3B-DMTP-NInfer-all)
 with a target that includes its MTP block. Keep the target and its n-gram table as they are.
 To convert the [original checkpoint](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp)
 yourself, use the [DMTP recipe](weight-conversion.md#qwen4-dmtp-companion).
 
 ```sh
-hf download WaveCut/Qwen4-35B-A3B-DMTP-NInfer-v3 \
+hf download WaveCut/Qwen4-35B-A3B-DMTP-NInfer-all \
   Qwen4-35B-A3B-DMTP-BF16-ninfer-v3.ninfer --local-dir models
 
 ninfer-serve models/qwen4.ninfer --ngram-table models/table.ninfer \
@@ -1916,8 +2077,9 @@ answers. The batch gate can choose an ordinary step when it measures higher thro
 
 RadixArk's [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), an
 SGLang release of BF16 safetensors (790 MB), drafts a block of tokens from the features of five of
-the model's layers ([the drafter](maintainer/dflash.md#qwen4-35b-a3b)). The published artifacts do
-not carry it; `attach_dflash2.py` appends it to one:
+the model's layers ([the drafter](maintainer/dflash.md#qwen4-35b-a3b)). The GSQ-RCO artifacts carry
+it, and QUASAR IQ2_S [a drafter trained on from it](#quasar-iq2_s); `attach_dflash2.py` appends it
+to the others:
 
 ```bash
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2

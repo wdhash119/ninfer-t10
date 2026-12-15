@@ -94,7 +94,8 @@ public:
     std::shared_ptr<GrammarState> compile_model(const std::string& grammar_source,
                                                const StructuredOutputOptions& body,
                                                const std::string& reasoning_close,
-                                               const std::string& continuation = {});
+                                               const std::string& continuation = {},
+                                               const StructuredOutputEnvelope& envelope = {});
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

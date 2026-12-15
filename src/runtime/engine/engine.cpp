@@ -12,6 +12,7 @@
 #include "artifact/reader.h"
 #include "models/qwen3_5/load/vision_cpu_cache.h"
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/gpu_clock_floor.h"
 #include "core/host_memory.h"
@@ -71,6 +72,10 @@ bool own_family_artifact(const std::filesystem::path& path) {
 // (--prefix-cache-file) of their own; the hybrid prefix cache, the server's default, belongs to the
 // Qwen3.5 Program, and so do prompt grafts, saves of evicted sessions and model suspend.
 EngineOptions with_family_context_cache(EngineOptions options) {
+    if (options.context_cache.stable_prefill &&
+        !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--stable-prefill applies to Qwen3.8-Flash-Next's family");
+    }
     if (!own_family_artifact(options.artifact_path)) {
         if (options.context_cache.host_cache_sharing.value_or(false)) {
             throw std::invalid_argument(
@@ -167,8 +172,13 @@ EngineOptions with_expert_options(EngineOptions options) {
 // partial-sum exchange is the Qwen3.5 Program's and Flash-Next's; the other families divide only
 // their routed experts and sum them their own way.
 EngineOptions with_family_attention(EngineOptions options) {
-    if (options.ada_fp8 && own_family_artifact(options.artifact_path)) {
-        throw std::invalid_argument("--ada-fp8 requires a Qwen3.5-family artifact");
+    // --ada-fp8 admits the stored FP8 A8 permissions on sm_89/Blackwell. Qwen3.5 has them for its
+    // projections; Qwen4Exp (Flash-Next, dense Qwen4 and Qwen4-35B-A3B) has them for its FP8 MoE
+    // experts and dense projections. The other own-family artifacts keep no FP8 A8 route.
+    if (options.ada_fp8 && own_family_artifact(options.artifact_path) &&
+        !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+        throw std::invalid_argument(
+            "--ada-fp8 requires a Qwen3.5-family or Qwen4Exp artifact");
     }
     // Flash-Next and dense Qwen4 store FP32 keys and values once in F16; Gemma 4, Flint and
     // Inkling 2 keep F16 caches under either name; DeepSeek-V4.1 refuses it in its core. The
@@ -382,6 +392,13 @@ EngineOptions with_family_speculation(EngineOptions options) {
         speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
     }
     return options;
+}
+
+// The Engine's options: each family's resolution of the request's, then their normalization.
+EngineOptions prepared_engine_options(EngineOptions options) {
+    return runtime::normalize_engine_options(with_family_speculation(
+        with_family_context_cache(with_family_attention(with_family_steering(with_family_embedding(
+            with_family_kv_host_tier(with_expert_options(std::move(options)))))))));
 }
 
 // One line naming the pairs of devices without peer access: their transfers, a tensor-parallel
@@ -738,10 +755,7 @@ public:
                               std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Inkling2Core>>;
 
     explicit Impl(EngineOptions engine_options)
-        : options(runtime::normalize_engine_options(with_family_speculation(
-              with_family_context_cache(with_family_attention(with_family_steering(
-                  with_family_embedding(with_family_kv_host_tier(
-                      with_expert_options(std::move(engine_options)))))))))),
+        : options(prepared_engine_options(engine_options)),
           device(initialize_device(options)),
           clock_floor(device.device_ids(), options.gpu_clock_floor_mhz) {
         if (options.speculative.backend == SpeculativeBackend::DMtp &&
@@ -758,6 +772,76 @@ public:
         }
         report_gpu_clock_floor(options, clock_floor);
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
+        construct(std::move(engine_options));
+    }
+
+    // The family's instance and core. A drafter the Engine chose itself (no --spec,
+    // with_family_speculation) adds its weights and its rounds' buffers to the device; where the
+    // device then refuses the requests' state, KV or workspace, the Engine frees the attempt and
+    // loads again without drafts, as it would have before it chose them. Qwen4-35B-A3B at two
+    // requests of 524,288 positions with INT8 KV and Vision in overlay on an RTX 3090 (24 GB)
+    // started with 406 MiB free without its MTP block, whose 0.7 GiB then left too little.
+    void construct(EngineOptions requested) {
+        if (!options.speculative.automatic ||
+            options.speculative.backend == SpeculativeBackend::None) {
+            construct_family();
+            return;
+        }
+        // The attempt's failed phases end the startup only where the Engine does not load again:
+        // they wait here and reach the observer when the failure is not the device's memory.
+        const StartupObserver observer = options.startup_observer;
+        const auto failed = std::make_shared<std::vector<StartupEvent>>();
+        if (observer.callback) {
+            options.startup_observer.callback = [observer, failed](const StartupEvent& event) {
+                if (event.status == StartupStatus::Failed) {
+                    failed->push_back(event);
+                } else {
+                    observer.callback(event);
+                }
+            };
+        }
+        try {
+            construct_family();
+            options.startup_observer = observer;
+            return;
+        } catch (const DeviceMemoryExhausted& error) {
+            release_family();
+            runtime::publish_diagnostic(
+                options.diagnostic_observer, DiagnosticLevel::Warning,
+                "speculation: the drafts chosen without --spec do not fit the device beside the "
+                "requests' state, KV and workspace (%s); loading again without drafts",
+                error.what());
+        } catch (...) {
+            options.startup_observer = observer;
+            for (const StartupEvent& event : *failed) {
+                try {
+                    observer.callback(event);
+                } catch (...) {}
+            }
+            throw;
+        }
+        requested.speculative.automatic = false;
+        // The floor applies only to drafts.
+        requested.speculative.draft_min_p.reset();
+        options = prepared_engine_options(std::move(requested));
+        construct_family();
+    }
+
+    // Frees a construction attempt's core and instance, and with them their device memory.
+    void release_family() {
+        core.emplace<std::monostate>();
+        active.reset();
+        flash.reset();
+        gemma.reset();
+        flint.reset();
+        deepseek.reset();
+        hy4.reset();
+        inkling.reset();
+        device.synchronize();
+    }
+
+    // The instance and core of the artifact's family under options.
+    void construct_family() {
         if (runtime::is_gemma4_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Gemma 4", kMaximumConcurrency);
             if (options.kvmem.selected_tokens != 0) {

@@ -676,13 +676,21 @@ StructuredCompiler::compile_format(const std::string& format,
     try {
         Json content = Json::parse(format);
         if (!envelope.reasoning_close.empty()) {
-            content = Json{
-                {"type", "sequence"},
-                {"elements",
-                 Json::array({Json{{"type", "any_text"},
-                                   {"excludes", Json::array({envelope.reasoning_close})}},
-                              Json{{"type", "const_string"}, {"value", envelope.reasoning_close}},
-                              content})}};
+            Json reasoning = envelope.reasoning_format.empty()
+                                 ? Json{{"type", "any_text"},
+                                        {"excludes", Json::array({envelope.reasoning_close})}}
+                                 : Json::parse(envelope.reasoning_format);
+            content = Json{{"type", "sequence"},
+                           {"elements", Json::array({std::move(reasoning),
+                                                     Json{{"type", "const_string"},
+                                                          {"value", envelope.reasoning_close}},
+                                                     content})}};
+        }
+        if (!envelope.response_alternative_format.empty()) {
+            content =
+                Json{{"type", "or"},
+                     {"elements",
+                      Json::array({content, Json::parse(envelope.response_alternative_format)})}};
         }
         auto grammar = impl_->compiler.CompileStructuralTag(
             Json{{"type", "structural_tag"}, {"format", content}}.dump());
@@ -695,16 +703,29 @@ StructuredCompiler::compile_format(const std::string& format,
 }
 std::shared_ptr<GrammarState> StructuredCompiler::compile_model(
     const std::string& source, const StructuredOutputOptions& body, const std::string& close,
-    const std::string& continuation) {
+    const std::string& continuation, const StructuredOutputEnvelope& envelope) {
     validate_structured_output(body);
     std::lock_guard lock(impl_->mutex);
     auto compiled = impl_->compiler.CompileGrammar(source);
     if (!close.empty()) {
-        Json content{{"type", "grammar"}, {"grammar", source}};
-        content = Json{{"type", "sequence"}, {"elements", Json::array({
-            Json{{"type", "any_text"}, {"excludes", Json::array({close})}},
-            Json{{"type", "const_string"}, {"value", close}},
-            Json{{"type", "regex"}, {"pattern", "[ \\t\\r\\n]{0,8}"}}, content})}};
+        Json grammar_content{{"type", "grammar"}, {"grammar", source}};
+        Json content = Json{{"type", "sequence"},
+                            {"elements",
+                             Json::array({Json{{"type", "regex"}, {"pattern", "[ \\t\\r\\n]{0,8}"}},
+                                          grammar_content})}};
+        Json reasoning =
+            envelope.reasoning_format.empty()
+                ? Json{{"type", "any_text"}, {"excludes", Json::array({close})}}
+                : Json::parse(envelope.reasoning_format);
+        content = Json{{"type", "sequence"},
+                       {"elements", Json::array({reasoning,
+                                                 Json{{"type", "const_string"}, {"value", close}},
+                                                 std::move(content)})}};
+        if (!envelope.response_alternative_format.empty()) {
+            content = Json{{"type", "or"},
+                           {"elements", Json::array({std::move(content),
+                                                     Json::parse(envelope.response_alternative_format)})}};
+        }
         compiled = impl_->compiler.CompileStructuralTag(
             Json{{"type", "structural_tag"}, {"format", content}}.dump());
     }

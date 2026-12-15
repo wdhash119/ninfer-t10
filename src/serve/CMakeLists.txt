@@ -42,6 +42,7 @@ add_library(ninfer_serve STATIC
   serve_options.cpp
   stop_control.cpp
   model_registry.cpp
+  conversation_homes.cpp
 )
 ninfer_internal_includes(ninfer_serve)
 target_link_libraries(ninfer_serve PUBLIC kvmem PRIVATE ${CMAKE_DL_LIBS})

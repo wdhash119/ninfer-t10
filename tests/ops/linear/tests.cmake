@@ -135,6 +135,10 @@ set_tests_properties(ninfer_linear_gguf_mxfp8_unaligned_test PROPERTIES
   SKIP_RETURN_CODE 77
   ENVIRONMENT "NINFER_GGUF_PREFILL_MXFP8=1;NINFER_GGUF_PREFILL_NVFP4=0")
 
+ninfer_add_op_test(ninfer_linear_gguf_grouped_q5_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_grouped_q5.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_linear_gguf_mmq_store_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_mmq_store.cu"
   LIBRARIES ninfer_ops)

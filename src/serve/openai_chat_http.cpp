@@ -32,7 +32,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         request                          = parse_chat_completion_request(body, limits);
         cache_hints                      = parse_chat_context_cache_hints(body);
         request.generation.ngram_session = resolve_ngram_session(req, body, options_);
-        lease                            = lease_model(request.model, req);
+        lease                            = lease_model(request.model, req, &request.generation);
         request.model                    = lease.model();
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());

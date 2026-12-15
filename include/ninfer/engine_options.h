@@ -303,6 +303,8 @@ struct ContextCacheOptions {
     // shares its KV blocks already): a later image of one conversation takes the host pages of the
     // prefix an earlier one saved and copies only the rest. Unset: on for those families.
     std::optional<bool> host_cache_sharing;
+    // Qwen4 family: reuse only whole, independently computed text prompt chunks.
+    bool stable_prefill = false;
     // Bounded private/shared logical catalogs and per-continuation long-anchor count. An engaged
     // host-cache budget raises the anchor count within the state inventory it funds.
     std::optional<std::uint32_t> max_private_continuations;
@@ -804,6 +806,9 @@ struct EngineOptions {
     // decoding streams a token per chunk; 0 is prefill_chunk / 64. Qwen3.8-Flash-Next counts a
     // speculative round as the tokens its requests fed on average.
     std::uint32_t decode_rounds_per_prefill = 0;
+    // Qwen4Exp limits a prefill span to this many chunks when a concurrent
+    // prompt can finish within the limit. Range 1..8, or 0 to disable the cap.
+    std::uint32_t peer_prefill_span_chunks = 0;
     // While another request generates, a prefill step is cut so the prefill cost model, scaled by
     // the ratio of observed to predicted step times, predicts it to take at most this many
     // milliseconds: a multiple of 128 tokens, at least 512. Each token of the other streams then
@@ -919,6 +924,9 @@ struct EngineOptions {
     // sm_89 A8 unit or a pipeline rank is neither Blackwell nor sm_89. Blackwell ranks keep their
     // A8 routes whatever the flag says.
     bool ada_fp8                            = false;
+    // Which fallback the Qwen4Exp FP8 experts run when their FP8 A8 route is not live; see
+    // AdaFp8Fallback. Ignored while the FP8 A8 route runs.
+    AdaFp8Fallback ada_fp8_fallback         = AdaFp8Fallback::A16;
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing. Also bounds the overlay window.
     std::uint32_t vision_max_merged_tokens = 16384;
