@@ -66,10 +66,19 @@ enum class QType : std::uint16_t {
     // OCP MXFP8 (RowSplit): E4M3FN codes (one byte per element) with one E8M0 exponent scale byte
     // per 32 columns.
     MXFP8 = 35,
+    // BF16 values in 12 bits each (RowBlocks), exactly: blocks of 256 or 320 consecutive values of
+    // a row. A block is its values' low bytes; then a 4-bit code a value, the sign above three bits
+    // that the block's base completes to the upper seven bits of the exponent (value e of each
+    // eight in byte e % 4 of their four, low nibble first); then 16 bytes: the base, a count of at
+    // most seven, and as many 16-bit words for the values below the base's range, whose upper
+    // exponent bits are stored there (bits 9-15) with the value's index (bits 0-8).
+    BF16_C12_G256 = 36,
+    BF16_C12_G320 = 37,
     // KVMem's native row-split PTQ1_0 and T5 share the ternary values with the GGUF format. The
-    // chain numbered them 35 and 36; this tree holds 35 for MXFP8, so they sit above it.
-    PTQ1_G128_FP16 = 36,
-    T5_G128_FP16   = 37,
+    // chain numbered them 35 and 36; this tree holds 35 for MXFP8 and 36-37 for the 12-bit BF16
+    // formats, so they sit above them.
+    PTQ1_G128_FP16 = 38,
+    T5_G128_FP16   = 39,
 };
 
 // The native ternary kernels consume these row-split formats.
@@ -140,6 +149,23 @@ struct GgufBlockShape {
     case QType::GGUF_NVFP4: return {64, 36};
     case QType::GGUF_PTQ1_0: return {128, 28};
     default: return {};
+    }
+}
+
+struct CodedBf16BlockShape {
+    int elements = 0;
+    int bytes    = 0;
+};
+
+// The blocks of BF16_C12_*; {0, 0} for every other format.
+[[nodiscard]] constexpr CodedBf16BlockShape coded_bf16_block_shape(QType format) {
+    switch (format) {
+    case QType::BF16_C12_G256:
+        return {256, 400};
+    case QType::BF16_C12_G320:
+        return {320, 496};
+    default:
+        return {};
     }
 }
 
