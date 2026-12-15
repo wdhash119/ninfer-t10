@@ -148,7 +148,7 @@ struct ServeOptions {
     // families with an Engine core of their own then accept.
     std::string catalog_cache_flag;
     bool enable_vision      = false;
-    VisionResidency vision_residency       = VisionResidency::Resident;
+    VisionResidency vision_residency       = VisionResidency::Auto;
     std::uint32_t cpu_vision_idle_seconds = 300; // 0: retain lazily loaded Qwen CPU Vision weights
     std::uint32_t vision_max_merged_tokens = 16384;
     bool vision_adaptive_video                  = false;

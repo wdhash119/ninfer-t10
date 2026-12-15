@@ -123,6 +123,19 @@ EngineOptions with_family_embedding(EngineOptions options) {
     return options;
 }
 
+// With the routed experts off the device, the tower's memory holds more of them in the device
+// cache, and an item's blocks reach the GPU while the one before computes. The Qwen3.5 Program's
+// overlay instead borrows its window from the weights that stay on the device: an MoE's are smaller
+// than the window of the default --vision-max-merged.
+EngineOptions with_family_vision(EngineOptions options) {
+    if (options.vision_residency != VisionResidency::Auto) { return options; }
+    const bool streams = options.enable_vision &&
+                         options.expert_residency != ExpertResidency::Device &&
+                         own_family_artifact(options.artifact_path);
+    options.vision_residency = streams ? VisionResidency::Overlay : VisionResidency::Resident;
+    return options;
+}
+
 // The KV host tier extends the Qwen3.5 Program's paged pool.
 EngineOptions with_family_kv_host_tier(EngineOptions options) {
     if (options.kv_host_tier.enabled() && own_family_artifact(options.artifact_path)) {
@@ -397,8 +410,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
 // The Engine's options: each family's resolution of the request's, then their normalization.
 EngineOptions prepared_engine_options(EngineOptions options) {
     return runtime::normalize_engine_options(with_family_speculation(
-        with_family_context_cache(with_family_attention(with_family_steering(with_family_embedding(
-            with_family_kv_host_tier(with_expert_options(std::move(options)))))))));
+        with_family_context_cache(with_family_attention(with_family_steering(with_family_vision(
+            with_family_embedding(with_family_kv_host_tier(
+                with_expert_options(std::move(options))))))))));
 }
 
 // One line naming the pairs of devices without peer access: their transfers, a tensor-parallel

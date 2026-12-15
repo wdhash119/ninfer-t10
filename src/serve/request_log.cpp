@@ -338,6 +338,8 @@ const char* vision_residency_name(ninfer::VisionResidency residency) {
         return "overlay";
     case ninfer::VisionResidency::Cpu:
         return "cpu";
+    case ninfer::VisionResidency::Auto:
+        return "auto";
     }
     return "unknown";
 }

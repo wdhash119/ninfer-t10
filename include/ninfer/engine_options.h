@@ -854,7 +854,7 @@ struct EngineOptions {
     // Zero selects a bounded worker count from the detected host concurrency.
     std::uint32_t media_preprocess_threads = 0;
     bool enable_vision                     = false;
-    VisionResidency vision_residency       = VisionResidency::Resident;
+    VisionResidency vision_residency       = VisionResidency::Auto;
     std::uint32_t cpu_vision_idle_seconds = 300; // 0 retains lazily loaded Qwen CPU Vision weights
     // Speed-for-quality trades, opt-in and off by default. Measured in
     // docs/maintainer/quality-trade-experiments.md: lm_head_q4 costs +0.69% perplexity for a
