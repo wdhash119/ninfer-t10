@@ -779,7 +779,6 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                                       ? options.kv_capacity.explicit_tokens
                                       : 0;
     executor.sequences       = options.max_concurrency;
-    executor.scoring         = options.purpose == EnginePurpose::CausalScoring;
     executor.draft_tokens    = drafts ? speculative.draft_tokens : 0;
     executor.lookup_tokens   = lookup_drafts;
     executor.widen_lookup    = lookup_drafts != 0 && speculative.lookup_draft_tokens == 0;
