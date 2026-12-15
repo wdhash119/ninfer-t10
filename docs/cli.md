@@ -436,7 +436,7 @@ The table lists executable defaults. The examples above select INT8 KV and MTP3.
 | `--lm-head-q4`, `--lm-head-q6` | store the output head as Q4 or Q6 while loading | off |
 | `--embedding-q4`, `--embedding-q6` | store the token embedding as Q4 or Q6 while loading | off |
 | `--mtp-experts-q4` | Qwen3.6-35B-A3B: store the MTP layer's routed experts in the text layers' formats | off |
-| `--gdn-state-fp16` | keep the GDN recurrent state in FP16 | FP32 |
+| `--gdn-state-fp16` | keep the GDN recurrent state in FP16 (Qwen3.5 core, Qwen3.8-Flash-Next, Qwen4) | FP32 |
 | `--mlp-a8-decode` | integer-activation MLP gate_up at decode and verify widths | off |
 | `--nvfp4-w4a16` | use BF16 activations for the registered NVFP4 projections instead of native W4A4 | off |
 | `--nvfp4-w4a8-int` | admit G32 INT8 activations for the registered NVFP4 projections; independent of KV storage; W4A16 wins if both flags are set | off |
