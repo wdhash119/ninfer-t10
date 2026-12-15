@@ -273,8 +273,16 @@ build/apps/ninfer-serve /path/to/qwen3_8_27b_nvfp4-quasar-proposal.ninfer \
 ## What changed upstream
 
 Upstream moves fast; this fork takes it in whole merges and measures what lands on a Turing card.
-The most recent batch is **165 commits / 64 PRs through `63d1f4663` (upstream `2026-12-14.3` +
-PR #831), merged as `723ec0eea`**: Qwen4 gains `KvPages` shared live KV and retained prefix
+The most recent batch is **101 commits through `8b469b52a` (upstream `2026-12-15.1` and later
+master), merged as `5741a8434`**: native FP8 Qwen4 experts and the `--ada-fp8-fallback` A16/Int8
+route, a shared streamed-KV pool and shared context store when per-sequence pools do not fit,
+pinned host snapshot storage, `--copies` serving one model on several device lists behind one
+name, dense grouped Q5_K calibration (`gguf_grouped_columns/q5_k`), and frontend tool-call
+envelope updates including open-thinking calls ending in every markup. The new catalog key moved
+the T10 digest `f6b3f6b11c7a36c2` → `8207fcff91ef863b`; the T10 profile was re-measured after the
+merge (145 keys in 431.4 s, catalog `8207fcff91ef863b`). See [the 2026-12-15 merge report](docs/performance/tesla-t10-upstream-merge-2026-12-15.md).
+Before it, the **165 commits / 64 PRs through `63d1f4663` (upstream `2026-12-14.3` + PR #831),
+merged as `723ec0eea`**: Qwen4 gains `KvPages` shared live KV and retained prefix
 branches (PR #828), concurrent prefill turns on by default (PR #814), QSA indexer scores are
 bounded for device-resident experts at any KV residency (PR #813), `--vision-embedding-cache`
 caches encoded vision embeddings in host RAM (PR #805), and upstream adds optional DMTP draft
@@ -365,6 +373,9 @@ thresholds and SM80's async pipeline all stop being true on T10.
 
 Recent T10 reports live in `docs/performance/`:
 
+- `tesla-t10-upstream-merge-2026-12-15.md`: 2026-12-15 upstream merge (`5741a8434`, 101 commits,
+  through upstream `2026-12-15.1`+): FP8 experts, shared streamed-KV pool/context store, host
+  snapshots, `--copies`, grouped Q5_K calibration; T10 profile recalibration
 - `tesla-t10-upstream-merge-2026-12-14.md`: 2026-12-14 upstream merge (`723ec0eea`, 165 commits /
   64 PRs, catalog digest unchanged at `be91e7e60c67d763`), T10 SM75 & native GGUF DFlash2 updates,
   and live 4-tier (`single`/`fast`/`balanced`/`long`) VRAM and throughput verification on 4× T10
