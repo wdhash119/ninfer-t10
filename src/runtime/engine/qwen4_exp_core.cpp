@@ -4159,7 +4159,8 @@ struct Qwen4ExpCore::Impl {
             }
         }
         const auto batch_widths = executor.batch_widths(b);
-        const bool plans        = lookups == 0 && !batch_widths.empty();
+        const bool plans        = lookups == 0 && !batch_widths.empty() &&
+                                  !(instance.model->tensor_parallel() && b > 1);
         if (plans) {
             steps = drafts;
             draft_extents.assign(b, steps);

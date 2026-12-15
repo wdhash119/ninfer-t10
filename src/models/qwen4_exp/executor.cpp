@@ -10870,7 +10870,7 @@ struct Executor::Impl {
     // eager.
     void plan_batch_widths(std::span<const std::uint32_t> batch) {
         constexpr std::size_t kGraphReserve = std::size_t(128) << 20U;
-        if (!drafter || model.dmtp() || options.draft_tokens == 0 || tensor() || stream_width != 0 ||
+        if (!drafter || model.dmtp() || options.draft_tokens == 0 || stream_width != 0 ||
             model.options().experts != ExpertResidency::Device) {
             return;
         }
