@@ -1276,6 +1276,14 @@ struct Executor::Impl {
         };
         std::vector<std::size_t> seg_indices;
         std::vector<HeadEvent> post_head_events;
+        // A plain decode wave's sequences: their ring runs once stage 1's features are in.
+        struct Run {
+            SequenceState* sequence = nullptr;
+            std::int32_t column     = 0;
+            std::int32_t count      = 0;
+            std::uint32_t position  = 0;
+        };
+        std::vector<Run> runs;
     };
     std::thread stage1_thread;
     std::mutex stage1_mu;
@@ -1469,8 +1477,13 @@ struct Executor::Impl {
     // sequence by sequence for the ring.
     struct Capture {
         std::int32_t first = 0, count = 0, column = 0;
+        // Where the features go; nullptr: `features`. The pipelined decode waves keep one
+        // buffer per pipe slot, written by the main thread's stage 0 and the stage 1 worker.
+        void* out = nullptr;
     };
     Capture capture;
+    // The stage 1 worker's own capture state: it runs beside the main thread's decode_stage0().
+    Capture capture_stage1;
     // Committed positions the ring takes: `count` feature columns from `column`, the first at
     // `position`, into the sequence's lane.
     struct ContextRun {
@@ -1481,6 +1494,10 @@ struct Executor::Impl {
     };
     std::uint32_t feature_columns = 0;
     DeviceBuffer features, feature_rows;
+    // Pipelined plain decode's per-slot features (one column per wave sequence) and the event
+    // that orders a slot's next stage 0 after the ring call that last read its buffer.
+    std::array<DeviceBuffer, 2> features_pipe;
+    std::array<cudaEvent_t, 2> features_context_done{};
     // Every sequence's context ring lane (its slot): each drafter layer's K and V of its last
     // window positions, which a proposal attends to.
     DeviceBuffer ring_backing;
@@ -2123,6 +2140,11 @@ struct Executor::Impl {
             RankBinding bind(device, model.head_rank());
             cudaEventDestroy(staged);
         }
+        for (cudaEvent_t done : features_context_done) {
+            if (done == nullptr) { continue; }
+            RankBinding bind(device, model.head_rank());
+            cudaEventDestroy(done);
+        }
         for (const StallEvents& events : stall_events) {
             RankBinding bind(device, rows_rank);
             if (events.wanted != nullptr) { cudaEventDestroy(events.wanted); }
@@ -2533,6 +2555,8 @@ struct Executor::Impl {
         const std::size_t stage_begin = tensor() ? group_begin(stage1) : stage1;
         const std::size_t stage_ranks = tensor() ? model.tensor_group_size() : 1;
         const auto slot_stage         = stage_of_rank(stage_begin);
+        capture_stage1 = {.first = 0, .count = drafter ? job.t : 0, .column = 0,
+                          .out = drafter ? features_pipe[job.slot].p : nullptr};
         stage_pass_slots[slot_stage]  = std::move(job.part_slots);
         stage_prompt_pass[slot_stage] = job.job_prompt_pass;
         stage_kv_only[slot_stage]     = job.job_kv_only;
@@ -2575,7 +2599,7 @@ struct Executor::Impl {
                 shape = &pipe_stage1_graphs[job.slot][static_cast<std::size_t>(job.t)];
                 const std::span<const Segment> stage1_plan(segments.data() + first_seg,
                                                            job.seg_indices.size());
-                replay = bind_segments(*shape, stage1_plan, job.parts, job.t);
+                replay = bind_segments(*shape, stage1_plan, job.parts, job.t, &capture_stage1);
             }
         }
         for (std::size_t k = 0; k < job.seg_indices.size(); ++k) {
@@ -2584,7 +2608,8 @@ struct Executor::Impl {
                 if (tensor()) { fence_uploads(stage_begin); }
                 shape->graphs[k].launch(ranks[stage_begin].stream);
             } else {
-                run_segment(job.parts, segments[job.seg_indices[k]], job.t, job.logit_rows);
+                run_segment(job.parts, segments[job.seg_indices[k]], job.t, job.logit_rows,
+                            &capture_stage1);
             }
         }
         for (std::size_t d = 0; d < stage_ranks; ++d) {
@@ -2593,6 +2618,21 @@ struct Executor::Impl {
             CUDA_CHECK(cudaEventRecord(rank.stack_consumed[job.slot], rank.stream));
             bind_pipe_slot(rank, 0);
         }
+        // The wave's plain decode: once its stage 1 features are in (this stream, after the
+        // stage 1 segments; stage 0's were ordered ahead by copied_ring), feed both stages' taps
+        // into the ring lanes. The event marks the slot's feature buffer free to overwrite.
+        if (drafter && !job.runs.empty()) {
+            std::vector<ContextRun> runs;
+            runs.reserve(job.runs.size());
+            for (const Stage1Job::Run& run : job.runs) {
+                runs.push_back({run.sequence, run.column, run.count, run.position});
+            }
+            dflash2_context(runs, features_pipe[job.slot].p, 1);
+            RankBinding bind(device, model.head_rank());
+            CUDA_CHECK(cudaEventRecord(features_context_done[job.slot],
+                                       ranks[model.head_rank()].stream));
+        }
+        capture_stage1 = {};
         if (!job.post_head_events.empty()) {
             RankBinding bind(device, model.head_rank());
             const cudaStream_t hs = ranks[model.head_rank()].stream;
@@ -2643,7 +2683,8 @@ struct Executor::Impl {
 
     [[nodiscard]] bool supports_pipelined_decode() const noexcept {
         return model.stages().stages() == 2 && !hybrid && !misses && !cache && !stream &&
-               !mtp && !drafter && !contrasts() && stage1_thread.joinable();
+               !mtp && (!drafter || (options.dflash2 && features_pipe[0].p != nullptr)) &&
+               !contrasts() && stage1_thread.joinable();
     }
 
     void decode_stage0(std::size_t slot, std::span<const std::uint32_t> batch,
@@ -2722,54 +2763,71 @@ struct Executor::Impl {
         PassGraphs* shape0 =
             can_graph0 ? &pipe_stage0_graphs[slot][static_cast<std::size_t>(t)] : nullptr;
         const std::span<const Segment> stage0_plan(segments.data(), stage0_count);
-        const bool replay0 = shape0 != nullptr && bind_segments(*shape0, stage0_plan, parts, t);
-        for (std::size_t i = 0; i < segments.size(); ++i) {
-            const Segment& segment = segments[i];
-            if (segment.rank == 1) {
-                cross_group(segments[i - 1].rank, segment.rank, t, true, slot, false);
-                Stage1Job job;
-                job.slot            = slot;
-                job.part_slots      = std::move(slots_vec);
-                job.t               = t;
-                job.logit_rows      = static_cast<std::uint32_t>(t);
-                job.job_prompt_pass = false;
-                job.job_kv_only     = false;
-                job.parts           = parts;
-                for (Part& part : job.parts) { part.base_position = part.sequence->position; }
-                const std::size_t stage_begin = tensor() ? group_begin(1) : 1;
-                const std::size_t stage_ranks = tensor() ? model.tensor_group_size() : 1;
-                for (std::size_t j = i; j < segments.size(); ++j) {
-                    if (segments[j].rank != 1) {
-                        throw std::logic_error(
-                            "qwen4_exp decode_stage0: unexpected trailing segment");
+        capture = {.first = 0, .count = drafter ? t : 0, .column = 0,
+                   .out = drafter ? features_pipe[slot].p : nullptr};
+        try {
+            if (drafter) {
+                // The slot's previous ring call has finished reading its feature buffer.
+                RankState& stage0_leader = ranks[group_begin(0)];
+                RankBinding bind(device, stage0_leader.rank);
+                CUDA_CHECK(cudaStreamWaitEvent(stage0_leader.stream,
+                                               features_context_done[slot], 0));
+            }
+            const bool replay0 = shape0 != nullptr && bind_segments(*shape0, stage0_plan, parts, t);
+            for (std::size_t i = 0; i < segments.size(); ++i) {
+                const Segment& segment = segments[i];
+                if (segment.rank == 1) {
+                    cross_group(segments[i - 1].rank, segment.rank, t, true, slot, false);
+                    Stage1Job job;
+                    job.slot            = slot;
+                    job.part_slots      = std::move(slots_vec);
+                    job.t               = t;
+                    job.logit_rows      = static_cast<std::uint32_t>(t);
+                    job.job_prompt_pass = false;
+                    job.job_kv_only     = false;
+                    job.parts           = parts;
+                    for (Part& part : job.parts) {
+                        part.base_position = part.sequence->position;
                     }
-                    if (segments[j].rows && table) {
-                        job.has_rows = true;
-                        for (std::size_t d = 0; d < stage_ranks; ++d) {
-                            RankBinding rows(device, stage_begin + d);
-                            stage_rows(ranks[stage_begin + d], true, slot, false);
+                    const std::size_t stage_begin = tensor() ? group_begin(1) : 1;
+                    const std::size_t stage_ranks = tensor() ? model.tensor_group_size() : 1;
+                    for (std::size_t j = i; j < segments.size(); ++j) {
+                        if (segments[j].rank != 1) {
+                            throw std::logic_error(
+                                "qwen4_exp decode_stage0: unexpected trailing segment");
                         }
+                        if (segments[j].rows && table) {
+                            job.has_rows = true;
+                            for (std::size_t d = 0; d < stage_ranks; ++d) {
+                                RankBinding rows(device, stage_begin + d);
+                                stage_rows(ranks[stage_begin + d], true, slot, false);
+                            }
+                        }
+                        job.seg_indices.push_back(j);
                     }
-                    job.seg_indices.push_back(j);
+                    staged_decode_jobs[slot] = std::move(job);
+                    break;
                 }
-                staged_decode_jobs[slot] = std::move(job);
-                break;
-            }
-            const std::size_t stage_begin = tensor() ? group_begin(segment.rank) : segment.rank;
-            const std::size_t stage_ranks = tensor() ? model.tensor_group_size() : 1;
-            if (segment.rows && table) {
-                for (std::size_t d = 0; d < stage_ranks; ++d) {
-                    RankBinding rows(device, stage_begin + d);
-                    stage_rows(ranks[stage_begin + d], true, slot);
+                const std::size_t stage_begin = tensor() ? group_begin(segment.rank) : segment.rank;
+                const std::size_t stage_ranks = tensor() ? model.tensor_group_size() : 1;
+                if (segment.rows && table) {
+                    for (std::size_t d = 0; d < stage_ranks; ++d) {
+                        RankBinding rows(device, stage_begin + d);
+                        stage_rows(ranks[stage_begin + d], true, slot);
+                    }
+                }
+                RankBinding bind(device, stage_begin);
+                if (replay0) {
+                    if (tensor()) { fence_uploads(stage_begin); }
+                    shape0->graphs[i].launch(ranks[stage_begin].stream);
+                } else {
+                    run_segment(parts, segment, t, static_cast<std::uint32_t>(t));
                 }
             }
-            RankBinding bind(device, stage_begin);
-            if (replay0) {
-                if (tensor()) { fence_uploads(stage_begin); }
-                shape0->graphs[i].launch(ranks[stage_begin].stream);
-            } else {
-                run_segment(parts, segment, t, static_cast<std::uint32_t>(t));
-            }
+            capture = {};
+        } catch (...) {
+            capture = {};
+            throw;
         }
     }
 
@@ -2780,6 +2838,11 @@ struct Executor::Impl {
         Stage1Job job = std::move(*staged_decode_jobs[slot]);
         staged_decode_jobs[slot].reset();
         for (const Part& part : job.parts) {
+            if (drafter) {
+                job.runs.push_back({part.sequence, part.column,
+                                    part.sequence->drafter_follows ? part.count : 0,
+                                    part.sequence->position});
+            }
             part.sequence->position += static_cast<std::uint32_t>(part.count);
         }
         submit_stage1(std::move(job));
@@ -4916,6 +4979,10 @@ struct Executor::Impl {
         feature_columns        = planned_feature_columns();
         features               = DeviceBuffer(rows * feature_columns * 2);
         feature_rows           = DeviceBuffer(rows * verify_width * s * 2);
+        for (std::size_t i = 0; i < features_pipe.size(); ++i) {
+            features_pipe[i] = DeviceBuffer(rows * s * 2);
+            CUDA_CHECK(cudaEventCreateWithFlags(&features_context_done[i], cudaEventDisableTiming));
+        }
         LayoutBuilder builder;
         const std::uint32_t capacity = model.dmtp() ? DmtpModel::window : drafter_window();
         const auto layout = plan_cyclic_kv_cache(builder, g.layers, capacity, g.kv_heads,
@@ -5032,7 +5099,8 @@ struct Executor::Impl {
         }
         memory.ranks[head].state_bytes += ring_backing.bytes;
         memory.ranks[head].workspace_bytes +=
-            features.bytes + feature_rows.bytes + dflash2_io.bytes + dflash2_configs.bytes;
+            features.bytes + feature_rows.bytes + dflash2_io.bytes + dflash2_configs.bytes +
+            2 * features_pipe[0].bytes;
         if (follows()) {
             const std::size_t planes = FollowPlanes::words(k);
             std::vector<std::int32_t> live((1 + s) * FollowPlanes::kLanes);
@@ -8049,9 +8117,10 @@ struct Executor::Impl {
     // the logits of the last `logit_rows` tokens (none for 0). In a K/V-only pass the last layer
     // ends after its appends (kv_only_pass).
     void run_segment(std::span<const Part> parts, const Segment& segment, std::int32_t t,
-                     std::uint32_t logit_rows) {
+                     std::uint32_t logit_rows, const Capture* cap_override = nullptr) {
+        const Capture& cap = cap_override != nullptr ? *cap_override : capture;
         if (tensor()) {
-            run_tensor_segment(parts, segment, t, logit_rows);
+            run_tensor_segment(parts, segment, t, logit_rows, cap);
             return;
         }
         RankState& rank = ranks[segment.rank];
@@ -8173,12 +8242,12 @@ struct Executor::Impl {
                 pending = false;
                 loop_exit(plan, rank, rank.stack, t, rank.loop, pass_lanes(rank, 0, t));
             }
-            if (taps(i)) {
+            if (taps(i, cap)) {
                 // The DFlash2 tap reads the completed stack, which takes the deferred write's
                 // rounding now.
                 if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
                 pending = false;
-                capture_tap(rank, rank.stack, i);
+                capture_tap(rank, rank.stack, i, cap);
             }
         }
         if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
@@ -8286,27 +8355,28 @@ struct Executor::Impl {
     }
 
     // Whether the pass captures layer i's DFlash2 features.
-    [[nodiscard]] bool taps(std::size_t i) const {
-        return drafter && capture.count > 0 && tap_of[i] >= 0;
+    [[nodiscard]] bool taps(std::size_t i, const Capture& cap) const {
+        return drafter && cap.count > 0 && tap_of[i] >= 0;
     }
 
-    // Layer i's DFlash2 features of the pass columns `capture` names, from the completed stack at
+    // Layer i's DFlash2 features of the pass columns `cap` names, from the completed stack at
     // `stack` (FP32 [hidden, hc_count, columns]), into the tap's rows of the feature columns from
-    // capture.column: the mean of each column's streams, or for a drafter of the attention_read
+    // cap.column: the mean of each column's streams, or for a drafter of the attention_read
     // feature the next visit's attention read of them (the final mixer's after the last visit).
-    void capture_tap(RankState& rank, const float* stack, std::size_t i) {
+    void capture_tap(RankState& rank, const float* stack, std::size_t i, const Capture& cap) {
         const auto h           = static_cast<std::int32_t>(config.hidden_size);
         const auto hc          = static_cast<std::int32_t>(config.hc_count);
         const std::size_t rows = std::size_t(drafter->taps()) * config.hidden_size;
-        const Tensor columns(const_cast<float*>(stack) + std::size_t(capture.first) * hc * h,
-                             DType::FP32, {h, hc, capture.count});
-        auto* const out = static_cast<std::uint16_t*>(features.p) +
-                          std::size_t(capture.column) * rows +
+        const Tensor columns(const_cast<float*>(stack) + std::size_t(cap.first) * hc * h,
+                             DType::FP32, {h, hc, cap.count});
+        auto* const feature_base =
+            static_cast<std::uint16_t*>(cap.out != nullptr ? cap.out : features.p);
+        auto* const out = feature_base + std::size_t(cap.column) * rows +
                           std::size_t(tap_of[i]) * config.hidden_size;
         if (!tap_reads) {
-            Tensor mean(out, DType::BF16, {h, capture.count});
+            Tensor mean(out, DType::BF16, {h, cap.count});
             mean.nb[1] = std::int64_t(rows) * 2;
-            mean.nb[2] = mean.nb[1] * capture.count;
+            mean.nb[2] = mean.nb[1] * cap.count;
             mean.nb[3] = mean.nb[2];
             ops::hyper_connection_stream_mean(columns, mean, rank.stream);
             return;
@@ -8317,11 +8387,11 @@ struct Executor::Impl {
         ops::HyperConnectionWeights weights = mixer.weights();
         weights.inject                      = {};
         auto scope                          = rank.workspace->scope();
-        Tensor mixed = rank.workspace->alloc(DType::BF16, {h, capture.count});
+        Tensor mixed = rank.workspace->alloc(DType::BF16, {h, cap.count});
         ops::hyper_connection_read(columns, weights, config.rms_norm_eps, *rank.workspace, mixed,
                                    nullptr, rank.stream, hc_order());
         CUDA_CHECK(cudaMemcpy2DAsync(out, rows * 2, mixed.data, std::size_t(h) * 2,
-                                     std::size_t(h) * 2, std::size_t(capture.count),
+                                     std::size_t(h) * 2, std::size_t(cap.count),
                                      cudaMemcpyDeviceToDevice, rank.stream));
     }
 
@@ -8474,9 +8544,9 @@ struct Executor::Impl {
     // the head (run_divided_head). The other ranks' streams fork from rank 0's and join it again,
     // so a captured segment spans every rank.
     void run_tensor_segment(std::span<const Part> parts, const Segment& segment, std::int32_t t,
-                            std::uint32_t logit_rows) {
+                            std::uint32_t logit_rows, const Capture& cap) {
         if (const std::vector<ColumnRun> pieces = tensor_pieces(parts, t); !pieces.empty()) {
-            run_tensor_pieces(parts.front(), segment, t, logit_rows, pieces);
+            run_tensor_pieces(parts.front(), segment, t, logit_rows, pieces, cap);
             return;
         }
         const auto h                     = static_cast<std::int32_t>(config.hidden_size);
@@ -8692,7 +8762,7 @@ struct Executor::Impl {
                 }
                 pending = false;
             }
-            if (taps(i)) {
+            if (taps(i, cap)) {
                 // Every replica completes its stack; rank 0, the head rank, keeps the features.
                 for (std::size_t r = 0; r < n && pending; ++r) {
                     on(r, [&](RankState& rank) {
@@ -8703,7 +8773,7 @@ struct Executor::Impl {
                     });
                 }
                 pending = false;
-                on(0, [&](RankState& rank) { capture_tap(rank, rank.stack, i); });
+                on(0, [&](RankState& rank) { capture_tap(rank, rank.stack, i, cap); });
             }
         }
         for (std::size_t r = 0; r < n && pending; ++r) {
@@ -8760,7 +8830,8 @@ struct Executor::Impl {
     // stores into rank.mixer_out, the experts' into rank.y, which a later piece's mixer output
     // there would overlap.
     void run_tensor_pieces(const Part& whole, const Segment& segment, std::int32_t t,
-                           std::uint32_t logit_rows, std::span<const ColumnRun> pieces) {
+                           std::uint32_t logit_rows, std::span<const ColumnRun> pieces,
+                           const Capture& cap) {
         const auto h                     = static_cast<std::int32_t>(config.hidden_size);
         const auto hc                    = static_cast<std::int32_t>(config.hc_count);
         const std::size_t n              = this->parts();
@@ -9019,7 +9090,7 @@ struct Executor::Impl {
                 }
                 pending = false;
             }
-            if (taps(i)) {
+            if (taps(i, cap)) {
                 // Every replica completes its stack; rank 0, the head rank, keeps the features.
                 for (std::size_t p = 0; p < pieces.size() && pending; ++p) {
                     for (std::size_t r = 0; r < n; ++r) {
@@ -9033,7 +9104,7 @@ struct Executor::Impl {
                     }
                 }
                 pending = false;
-                on(0, [&](RankState& rank) { capture_tap(rank, rank.stack, i); });
+                on(0, [&](RankState& rank) { capture_tap(rank, rank.stack, i, cap); });
             }
         }
         // Each compute stream takes its pieces' last exchanges back before the segment ends.
@@ -9123,7 +9194,8 @@ struct Executor::Impl {
     // `verifying`), runs from the graphs of `shape`, a graph per segment: false at the shape's
     // first run, else they are captured, or updated, for the parts' sequences (PassGraphs).
     bool bind_segments(PassGraphs& shape, std::span<const Segment> plan,
-                       std::span<const Part> parts, std::int32_t t) {
+                       std::span<const Part> parts, std::int32_t t,
+                       const Capture* cap_override = nullptr) {
         if (shape.eager || (shape.graphs.empty() && shape.runs++ == 0)) { return false; }
         if (bound_batch(shape, parts)) { return true; }
         shape.segment_plan = plan;
@@ -9136,7 +9208,7 @@ struct Executor::Impl {
             definition.capture(ranks[leader].stream, [&] {
                 std::optional<pdl::ArchScope> dependents;
                 if (!plain_graphs()) { dependents.emplace(); }
-                run_segment(parts, segment, t, std::uint32_t(t));
+                run_segment(parts, segment, t, std::uint32_t(t), cap_override);
             });
             if (shape.graphs[i].ready()) {
                 shape.graphs[i].update(definition);
@@ -10285,7 +10357,7 @@ struct Executor::Impl {
                     for (std::size_t k = 0; k < chunks.size(); ++k) {
                         if (span_capture[k].count == 0) { continue; }
                         capture = span_capture[k];
-                        capture_tap(rank, chunk_stack(k), i);
+                        capture_tap(rank, chunk_stack(k), i, capture);
                     }
                     capture = {};
                 }

@@ -858,6 +858,9 @@ public:
 
     // The mode its runs take, apart from probes.
     [[nodiscard]] bool runs_rounds() const noexcept { return speculating_; }
+    // Whether its next steps probe the other mode (the caller keeps them synchronous so observe()
+    // can time them).
+    [[nodiscard]] bool probing() const noexcept { return probing_; }
 
     // A gate no step has reached starts in the mode `rounds` names, probing the other one after a
     // first run, of kRunSteps steps where the mode is `sure`.
@@ -924,6 +927,10 @@ public:
 
     [[nodiscard]] std::uint32_t switches(std::size_t rows) const noexcept {
         return rows != 0 && rows <= gates_.size() ? gates_[rows - 1U].switches() : 0U;
+    }
+
+    [[nodiscard]] bool probing(std::size_t rows) const noexcept {
+        return rows != 0 && rows <= gates_.size() && gates_[rows - 1U].probing();
     }
 
 private:

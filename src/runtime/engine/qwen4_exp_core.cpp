@@ -2406,7 +2406,8 @@ struct Qwen4ExpCore::Impl {
                 // on every chunk, throwing away stage0/stage1 overlap. Run a small burst of
                 // consecutive full chunks while stage 1 is in flight and debit decode_run
                 // proportionally so decode share stays balanced.
-                if (decoding && executor.supports_pipelined_decode() && plain_prompt(*prefilling) &&
+                if (decoding && executor.supports_pipelined_decode() && drafts == 0 &&
+                    plain_prompt(*prefilling) &&
                     !prefilling->decoding && !prefilling->cancelled &&
                     prefilling->prefilled < prefilling->prompt_tokens.size() &&
                     lead_tokens >= executor.options().prefill_chunk) {
@@ -3837,14 +3838,29 @@ struct Qwen4ExpCore::Impl {
             }
         }
         const bool drafts_fit = speculative.empty() || round_drafts(speculative.size(), drafts) != 0;
+        // With more than two draft-capable requests decoding at once on tensor parallel device
+        // experts, a round drafts at most one token each: pipelined plain decode now commits
+        // faster than such rounds, so decode plain. A pending decode wave holds the rest of a
+        // pipelined batch while the requests it released run here; count those too.
+        const auto& model_options = instance.model->options();
+        const std::size_t drafting =
+            speculative.size() + (pending_wave ? pending_wave->batch.size() : 0);
+        const bool concurrency_plain =
+            model_options.dflash2 && instance.model->tensor_parallel() &&
+            model_options.experts == ExpertResidency::Device && drafting > 2 &&
+            round_drafts(drafting, drafts) <= 1;
         // The decoding requests alone, every one able to draft: a step the batch gate times, plain
         // while plain steps of that many requests commit tokens faster than rounds.
         const std::size_t gated =
             drafts_fit && batch.empty() && alone.empty() && deferred.empty() ? speculative.size() : 0;
-        if (!speculative.empty() && (!drafts_fit || !batch_gate.speculates(gated))) {
+        if (!speculative.empty() &&
+            (!drafts_fit || concurrency_plain || !batch_gate.speculates(gated))) {
             batch.insert(batch.end(), speculative.begin(), speculative.end());
             speculative.clear();
         }
+        // A gate probe runs its plain steps synchronously so observe() times them at the batch
+        // that ran; only settled plain steps may take the pipelined decode.
+        const bool gate_probing = gated != 0 && batch_gate.probing(gated);
         const auto all_plain = [&](const std::vector<std::shared_ptr<Request>>& items) {
             return std::all_of(items.begin(), items.end(), [](const auto& r) {
                 return !r->constrained;
@@ -3853,7 +3869,7 @@ struct Qwen4ExpCore::Impl {
         if (pending_wave) {
             const bool keep_pipelining =
                 executor.supports_pipelined_decode() && !batch.empty() && alone.empty() &&
-                speculative.empty() && deferred.empty() && all_plain(batch);
+                speculative.empty() && deferred.empty() && all_plain(batch) && !gate_probing;
             if (keep_pipelining) {
                 const auto start          = Clock::now();
                 PendingDecodeWave active  = std::move(*pending_wave);
@@ -3877,7 +3893,8 @@ struct Qwen4ExpCore::Impl {
             // run any remaining synchronous work now.
         }
         if (!pending_wave && executor.supports_pipelined_decode() && batch.size() >= 2 &&
-            alone.empty() && speculative.empty() && deferred.empty() && all_plain(batch)) {
+            alone.empty() && speculative.empty() && deferred.empty() && all_plain(batch) &&
+            !gate_probing) {
             const auto start          = Clock::now();
             const std::size_t split   = (batch.size() + 1) / 2;
             std::vector<std::shared_ptr<Request>> wave_a(batch.begin(), batch.begin() + split);
