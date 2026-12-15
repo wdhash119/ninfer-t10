@@ -204,12 +204,62 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                                     "currently applies only to Qwen3.5");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
+    struct NativeDraftOverride {
+        std::filesystem::path path;
+        artifact::GgufComponentKind kind = artifact::GgufComponentKind::Unknown;
+    };
+    std::optional<std::filesystem::path> override_vision;
+    std::optional<NativeDraftOverride> override_draft;
+    std::optional<std::filesystem::path> override_ple;
+
     std::optional<artifact::ResolvedBundle> native_bundle;
-    auto weight_artifact = options.artifact_path;
-    if (artifact::is_gguf_bundle_path(weight_artifact)) {
+    auto weight_artifact          = options.artifact_path;
+    const bool is_gguf_bundle     = artifact::is_gguf_bundle_path(weight_artifact);
+    const bool is_native_gguf     = is_gguf_bundle || weight_artifact.extension() == ".gguf";
+    if (is_native_gguf && !options.component_overlays.empty()) {
+        for (const auto& overlay_path : options.component_overlays) {
+            const artifact::Reader probe(overlay_path);
+            if (!probe.gguf()) {
+                throw std::invalid_argument(
+                    overlay_path.string() +
+                    ": native GGUF / .gguf-bundle models accept GGUF component overrides "
+                    "(--vision-model, --draft-overlay, --overlay), not .ninfer overlays");
+            }
+            const auto kind = artifact::classify_gguf_component(*probe.gguf());
+            switch (kind) {
+            case artifact::GgufComponentKind::Vision:
+                override_vision = overlay_path;
+                break;
+            case artifact::GgufComponentKind::Mtp:
+            case artifact::GgufComponentKind::DFlash2:
+                override_draft = NativeDraftOverride{overlay_path, kind};
+                break;
+            case artifact::GgufComponentKind::Ple:
+                override_ple = overlay_path;
+                break;
+            case artifact::GgufComponentKind::Unknown:
+                throw std::invalid_argument(
+                    overlay_path.string() +
+                    ": unrecognized GGUF component override (expected vision/mmproj, MTP, "
+                    "DFlash2, or PLE/n-gram table)");
+            }
+        }
+    }
+    if (is_gguf_bundle) {
+        artifact::BundleRoleSet skip_roles;
+        if (!options.sidecar_dir.empty()) { skip_roles.insert("sidecar"); }
+        if (options.ngram_table.disabled || !options.ngram_table.path.empty() || override_ple) {
+            skip_roles.insert("ple");
+            skip_roles.insert("ngram");
+        }
+        if (override_vision) { skip_roles.insert("vision"); }
+        if (override_draft) {
+            skip_roles.insert("draft");
+            skip_roles.insert("mtp");
+        }
         const char* verify = std::getenv("NINFER_VERIFY_CHECKSUMS");
-        native_bundle = artifact::resolve_bundle(weight_artifact,
-                                                 verify != nullptr && verify[0] == '1');
+        native_bundle = artifact::resolve_bundle(
+            weight_artifact, verify != nullptr && verify[0] == '1', skip_roles);
         weight_artifact = native_bundle->base_artifact;
     }
     auto sidecar = models::qwen3_5::loading::gguf_sidecar_options(
@@ -256,60 +306,114 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     };
     auto native_table = options.ngram_table.path;
     std::string native_table_sha256;
-    if (!options.ngram_table.disabled && native_table.empty() && native_bundle) {
-        const auto role = native_bundle->components.contains("ple") ? "ple" : "ngram";
-        if (native_bundle->components.contains(role)) {
-            const auto& component = native_bundle->components.at(role);
-            artifact::Reader probe(component.path);
-            check_shards(probe, component);
-            native_table = component.path;
-            native_table_sha256 = component.sha256;
+    if (!options.ngram_table.disabled && native_table.empty()) {
+        if (override_ple) {
+            native_table = *override_ple;
+        } else if (native_bundle) {
+            const auto role = native_bundle->components.contains("ple") ? "ple" : "ngram";
+            if (native_bundle->components.contains(role)) {
+                const auto& component = native_bundle->components.at(role);
+                artifact::Reader probe(component.path);
+                check_shards(probe, component);
+                native_table = component.path;
+                native_table_sha256 = component.sha256;
+            }
         }
     }
     // A loop adapter overlay joins the artifact's directory: its `loop` component replaces the
-    // artifact's (artifact::Reader).
-    artifact::Reader reader(weight_artifact, all_artifact_overlays(options), sidecar);
+    // artifact's (artifact::Reader). For native GGUF / .gguf-bundle inputs, GGUF component
+    // overrides are adopted separately below rather than passed as NInfer overlays.
+    std::vector<std::filesystem::path> reader_overlays;
+    if (is_native_gguf) {
+        if (!options.loop_depth.adapter.empty()) {
+            reader_overlays.push_back(options.loop_depth.adapter);
+        }
+    } else {
+        reader_overlays = all_artifact_overlays(options);
+    }
+    artifact::Reader reader(weight_artifact, reader_overlays, sidecar);
     if (native_bundle) { check_shards(reader, native_bundle->components.at("text")); }
     models::qwen4_exp::adopt_qwen4exp_gguf(
         reader, !options.ngram_table.disabled && native_table.empty());
     const auto native_text_config = reader.directory().component("text").config;
-    if (native_bundle) {
-        const auto adopt_component = [&](const std::string& role) {
+    if (is_native_gguf) {
+        const auto adopt_bundle_component = [&](const std::string& role) {
             artifact::Reader component(native_bundle->components.at(role).path, {}, sidecar);
             check_shards(component, native_bundle->components.at(role));
             return component;
         };
-        if (options.enable_vision && native_bundle->components.contains("vision")) {
-            auto vision = adopt_component("vision");
-            vision.adopt_plan(models::qwen4_exp::plan_qwen4exp_vision(vision));
-            vision.adopt_resource_bytes(models::qwen4_exp::native_qwen4exp_vision_frontend(*vision.gguf()));
-            reader.adopt_entry(vision);
+        const std::vector<std::string> shared{"output.weight", "token_embd.weight",
+                                              "per_layer_token_embd.weight"};
+        if (options.enable_vision) {
+            if (override_vision) {
+                artifact::Reader vision(*override_vision, {}, sidecar);
+                vision.adopt_plan(models::qwen4_exp::plan_qwen4exp_vision(vision));
+                vision.adopt_resource_bytes(
+                    models::qwen4_exp::native_qwen4exp_vision_frontend(*vision.gguf()));
+                reader.adopt_entry(vision);
+                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                                   "using CLI vision component override: %s",
+                                   override_vision->string().c_str());
+            } else if (native_bundle && native_bundle->components.contains("vision")) {
+                auto vision = adopt_bundle_component("vision");
+                vision.adopt_plan(models::qwen4_exp::plan_qwen4exp_vision(vision));
+                vision.adopt_resource_bytes(
+                    models::qwen4_exp::native_qwen4exp_vision_frontend(*vision.gguf()));
+                reader.adopt_entry(vision);
+            }
         }
-        const auto mtp_role = native_bundle->components.contains("mtp") ? "mtp" : "draft";
-        if (options.speculative.backend == SpeculativeBackend::Mtp &&
-            native_bundle->components.contains(mtp_role)) {
-            auto mtp = adopt_component(mtp_role);
-            mtp.adopt_plan(models::qwen4_exp::plan_qwen4exp_mtp(mtp, native_text_config));
-            const std::vector<std::string> shared{"output.weight", "token_embd.weight",
-                                                  "per_layer_token_embd.weight"};
-            reader.adopt_entry(mtp, shared, "mtp/");
+        if (options.speculative.backend == SpeculativeBackend::Mtp) {
+            if (override_draft) {
+                if (override_draft->kind != artifact::GgufComponentKind::Mtp) {
+                    throw std::invalid_argument(
+                        "--spec mtp requested, but CLI draft override '" +
+                        override_draft->path.string() +
+                        "' is a DFlash2 drafter (use --spec dflash2)");
+                }
+                artifact::Reader mtp(override_draft->path, {}, sidecar);
+                mtp.adopt_plan(models::qwen4_exp::plan_qwen4exp_mtp(mtp, native_text_config));
+                reader.adopt_entry(mtp, shared, "mtp/");
+                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                                   "using CLI MTP draft component override: %s",
+                                   override_draft->path.string().c_str());
+            } else if (native_bundle) {
+                const auto mtp_role = native_bundle->components.contains("mtp") ? "mtp" : "draft";
+                if (native_bundle->components.contains(mtp_role)) {
+                    auto mtp = adopt_bundle_component(mtp_role);
+                    mtp.adopt_plan(models::qwen4_exp::plan_qwen4exp_mtp(mtp, native_text_config));
+                    reader.adopt_entry(mtp, shared, "mtp/");
+                }
+            }
         }
-        if (options.speculative.backend == SpeculativeBackend::DFlash2 &&
-            native_bundle->components.contains("draft")) {
-            auto dflash2 = adopt_component("draft");
-            dflash2.adopt_plan(
-                models::qwen4_exp::plan_qwen4exp_dflash2(dflash2, native_text_config));
-            const std::vector<std::string> shared{"output.weight", "token_embd.weight",
-                                                  "per_layer_token_embd.weight"};
-            reader.adopt_entry(dflash2, shared, "dflash2/");
+        if (options.speculative.backend == SpeculativeBackend::DFlash2) {
+            if (override_draft) {
+                if (override_draft->kind != artifact::GgufComponentKind::DFlash2) {
+                    throw std::invalid_argument(
+                        "--spec dflash2 requested, but CLI draft override '" +
+                        override_draft->path.string() +
+                        "' is an MTP drafter (use --spec mtp)");
+                }
+                artifact::Reader dflash2(override_draft->path, {}, sidecar);
+                dflash2.adopt_plan(
+                    models::qwen4_exp::plan_qwen4exp_dflash2(dflash2, native_text_config));
+                reader.adopt_entry(dflash2, shared, "dflash2/");
+                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                                   "using CLI DFlash2 draft component override: %s",
+                                   override_draft->path.string().c_str());
+            } else if (native_bundle && native_bundle->components.contains("draft")) {
+                auto dflash2 = adopt_bundle_component("draft");
+                dflash2.adopt_plan(
+                    models::qwen4_exp::plan_qwen4exp_dflash2(dflash2, native_text_config));
+                reader.adopt_entry(dflash2, shared, "dflash2/");
+            }
         }
     }
     if (options.enable_vision && !reader.directory().components.contains("vision")) {
         throw std::invalid_argument(
             native_bundle
                 ? "--vision requested, but bundle '" + options.artifact_path.string() +
-                      "' does not specify a 'vision' component and the text GGUF shards do not "
-                      "contain embedded vision weights"
+                      "' does not specify a 'vision' component and no --vision-model override "
+                      "was provided"
                 : "--vision requested, but the artifact does not contain a 'vision' component");
     }
     if (options.speculative.backend == SpeculativeBackend::Mtp &&
@@ -317,9 +421,19 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         throw std::invalid_argument(
             native_bundle
                 ? "--spec mtp requested, but bundle '" + options.artifact_path.string() +
-                      "' does not specify an 'mtp'/'draft' component and the text GGUF shards do "
-                      "not contain embedded MTP weights"
+                      "' does not specify an 'mtp'/'draft' component and no --draft-overlay "
+                      "override was provided"
                 : "--spec mtp requested, but the artifact does not contain an 'mtp' component");
+    }
+    if (options.speculative.backend == SpeculativeBackend::DFlash2 &&
+        !reader.directory().components.contains("dflash2")) {
+        throw std::invalid_argument(
+            native_bundle
+                ? "--spec dflash2 requested, but bundle '" + options.artifact_path.string() +
+                      "' does not specify a 'draft' component and no --draft-overlay override "
+                      "was provided"
+                : "--spec dflash2 requested, but the artifact does not contain a 'dflash2' "
+                  "component");
     }
     const auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
     // Qwen3.8-Flash-Next, Qwen4-35B-A3B or dense Qwen4, in messages.

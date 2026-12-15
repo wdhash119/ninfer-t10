@@ -240,6 +240,61 @@ int main() {
         refuses([&] { (void)ninfer::artifact::resolve_bundle(conflict_ninfer); },
                 ".ninfer-bundle rejects ple and ngram together");
 
+        // Role mapping and skip_roles precedence for CLI component overrides.
+        const auto draft_roles = ninfer::artifact::bundle_roles_for_component("dflash2");
+        require(draft_roles.size() == 2 && draft_roles.contains("draft") &&
+                    draft_roles.contains("mtp"),
+                "dflash2 overrides both draft and mtp bundle roles");
+        const auto mtp_roles = ninfer::artifact::bundle_roles_for_component("mtp");
+        require(mtp_roles.size() == 2 && mtp_roles.contains("draft") &&
+                    mtp_roles.contains("mtp"),
+                "mtp overrides both draft and mtp bundle roles");
+        const auto ple_roles = ninfer::artifact::bundle_roles_for_component("ple");
+        require(ple_roles.size() == 2 && ple_roles.contains("ple") &&
+                    ple_roles.contains("ngram"),
+                "ple overrides both ple and ngram bundle roles");
+        const auto vision_roles = ninfer::artifact::bundle_roles_for_component("vision");
+        require(vision_roles.size() == 1 && vision_roles.contains("vision"),
+                "vision overrides vision bundle role");
+
+        // Skipped roles are omitted without checking file existence or hashes, while text is kept.
+        const auto override_gguf = temp.path / "override.gguf-bundle";
+        write_text(override_gguf, R"({
+  "format": "gguf-bundle-v1",
+  "components": {
+    "text": "model-text-00001-of-00002.gguf",
+    "vision": "missing-vision.gguf",
+    "mtp": "missing-mtp.gguf",
+    "ple": "missing-ple.gguf",
+    "sidecar": "cache/bundle-sidecar.nids"
+  }
+})");
+        const ninfer::artifact::BundleRoleSet skip_gguf{
+            "text", "vision", "draft", "mtp", "ple", "ngram", "sidecar"};
+        const auto skipped_gguf = ninfer::artifact::resolve_bundle(override_gguf, true, skip_gguf);
+        require(skipped_gguf.base_artifact == first && skipped_gguf.components.size() == 1 &&
+                    skipped_gguf.components.contains("text") && skipped_gguf.sidecar.empty(),
+                "skip_roles omits overridden .gguf-bundle components while preserving text");
+
+        const auto override_ninfer = temp.path / "override.ninfer-bundle";
+        write_text(override_ninfer, R"({
+  "format": "ninfer-bundle-v1",
+  "components": {
+    "text": "model-text-00001-of-00002.gguf",
+    "vision": "model-vision.gguf",
+    "draft": "missing-draft.ninfer",
+    "ple": "missing-ple.ninfer",
+    "sidecar": "cache/bundle-sidecar"
+  }
+})");
+        const ninfer::artifact::BundleRoleSet skip_ninfer{"draft", "mtp", "ple", "ngram", "sidecar"};
+        const auto skipped_ninfer =
+            ninfer::artifact::resolve_bundle(override_ninfer, false, skip_ninfer);
+        require(skipped_ninfer.base_artifact == first && skipped_ninfer.ngram_table.empty() &&
+                    skipped_ninfer.sidecar.empty() &&
+                    skipped_ninfer.overlays == std::vector<std::filesystem::path>{vision},
+                "skip_roles omits overridden .ninfer-bundle roles while keeping non-overridden overlays");
+
         std::cout << "gguf bundle checks passed\n";
         return 0;
     } catch (const std::exception& error) {

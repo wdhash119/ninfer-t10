@@ -14,13 +14,14 @@ namespace ninfer::product {
 
 // Help lines in the 32-column layout used by ninfer, ninfer-serve, and ninfer-perplexity.
 inline constexpr const char* kComponentOverlayHelp =
-    "  --overlay PATH                Attach an independent component overlay (.ninfer\n"
-    "                                with metadata.overlay=true, e.g. vision, mtp,\n"
-    "                                dflash2, dspark, loop); repeatable, applied in order\n"
-    "  --vision-model PATH           Attach a standalone Vision tower overlay (.ninfer);\n"
-    "                                equivalent to --overlay PATH\n"
-    "  --draft-overlay PATH          Attach a standalone MTP / DFlash2 / DSpark draft\n"
-    "                                overlay (.ninfer); equivalent to --overlay PATH\n";
+    "  --overlay PATH                Attach an independent component (.ninfer overlay or GGUF\n"
+    "                                component for .gguf-bundle/.gguf, e.g. vision, mtp,\n"
+    "                                dflash2, dspark, loop); overrides any matching bundle\n"
+    "                                component; repeatable, applied in order\n"
+    "  --vision-model PATH           Attach or override the Vision tower (.ninfer overlay or\n"
+    "                                GGUF mmproj); equivalent to --overlay PATH\n"
+    "  --draft-overlay PATH          Attach or override the MTP / DFlash2 / DSpark drafter\n"
+    "                                (.ninfer overlay or GGUF); equivalent to --overlay PATH\n";
 
 // Applies `option` when it is one of the component overlay flags, reading its path from
 // `value()`; returns false when unrecognized.

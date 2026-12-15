@@ -6,7 +6,9 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::artifact {
@@ -21,6 +23,11 @@ struct BundleComponent {
 };
 
 using BundleComponents = std::map<std::string, BundleComponent, std::less<>>;
+using BundleRoleSet    = std::set<std::string, std::less<>>;
+
+// Maps a component name (e.g. "vision", "mtp", "dflash2", "dspark", "ple", "ngram", "loop",
+// "sidecar") to the bundle manifest role(s) it overrides when explicitly provided on the CLI.
+[[nodiscard]] BundleRoleSet bundle_roles_for_component(std::string_view component);
 
 struct BundleManifest {
     std::string name;
@@ -35,11 +42,13 @@ struct BundleManifest {
 [[nodiscard]] bool is_gguf_bundle_path(const std::filesystem::path& path) noexcept;
 [[nodiscard]] bool is_artifact_or_bundle_path(const std::filesystem::path& path) noexcept;
 
-// Parses a `.ninfer-bundle` manifest (format `ninfer-bundle-v1`), resolves each component's path
+// Parses a `.ninfer-bundle` or `.gguf-bundle` manifest, resolves each non-skipped component's path
 // relative to the manifest directory, verifies file existence & exact byte sizes, and optionally
-// verifies XXH3 checksums.
+// verifies XXH3 checksums. Roles listed in `skip_roles` (except the required `"text"` base) are
+// omitted so explicit CLI component overrides take precedence without touching superseded files.
 [[nodiscard]] BundleManifest load_bundle(const std::filesystem::path& manifest_path,
-                                         bool verify_checksums = false);
+                                         bool verify_checksums = false,
+                                         const BundleRoleSet& skip_roles = {});
 
 // Resolves a `.ninfer-bundle` into base artifact path, optional standalone PLE table path, and
 // component overlay paths (in deterministic order: vision, draft, loop, any others).
@@ -57,6 +66,7 @@ struct ResolvedBundle {
 };
 
 [[nodiscard]] ResolvedBundle resolve_bundle(const std::filesystem::path& manifest_path,
-                                            bool verify_checksums = false);
+                                            bool verify_checksums = false,
+                                            const BundleRoleSet& skip_roles = {});
 
 } // namespace ninfer::artifact

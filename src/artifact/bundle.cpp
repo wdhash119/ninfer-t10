@@ -152,7 +152,20 @@ bool is_artifact_or_bundle_path(const std::filesystem::path& path) noexcept {
     return ext == ".ninfer" || ext == ".ninfer-bundle" || ext == ".gguf-bundle";
 }
 
-BundleManifest load_bundle(const std::filesystem::path& manifest_path, bool verify_checksums) {
+BundleRoleSet bundle_roles_for_component(std::string_view component) {
+    if (component == "draft" || component == "mtp" || component == "dflash" ||
+        component == "dflash2" || component == "dspark" || component == "dspine") {
+        return {"draft", "mtp"};
+    }
+    if (component == "ple" || component == "ngram") {
+        return {"ple", "ngram"};
+    }
+    if (component.empty()) { return {}; }
+    return {std::string(component)};
+}
+
+BundleManifest load_bundle(const std::filesystem::path& manifest_path, bool verify_checksums,
+                           const BundleRoleSet& skip_roles) {
     std::ifstream in(manifest_path, std::ios::binary);
     if (!in) {
         throw ArtifactError(manifest_path.string() + ": cannot open .ninfer-bundle manifest");
@@ -198,7 +211,12 @@ BundleManifest load_bundle(const std::filesystem::path& manifest_path, bool veri
             continue;
         }
         if (role == "sidecar") {
-            out.sidecar = parse_sidecar_path(entry, base_dir);
+            if (!skip_roles.contains("sidecar")) {
+                out.sidecar = parse_sidecar_path(entry, base_dir);
+            }
+            continue;
+        }
+        if (role != "text" && skip_roles.contains(role)) {
             continue;
         }
         out.components.emplace(role, parse_component(entry, role, base_dir, manifest_path,
@@ -234,8 +252,9 @@ BundleManifest load_bundle(const std::filesystem::path& manifest_path, bool veri
     return out;
 }
 
-ResolvedBundle resolve_bundle(const std::filesystem::path& manifest_path, bool verify_checksums) {
-    const BundleManifest manifest = load_bundle(manifest_path, verify_checksums);
+ResolvedBundle resolve_bundle(const std::filesystem::path& manifest_path, bool verify_checksums,
+                              const BundleRoleSet& skip_roles) {
+    const BundleManifest manifest = load_bundle(manifest_path, verify_checksums, skip_roles);
     ResolvedBundle resolved;
     resolved.name          = manifest.name;
     resolved.format        = manifest.format;

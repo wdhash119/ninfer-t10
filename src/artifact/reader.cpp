@@ -1556,4 +1556,51 @@ bool Reader::is_o_direct(std::size_t file_index) const {
 }
 #endif
 
+std::set<std::string, std::less<>> inspect_overlay_components(const std::filesystem::path& path) {
+    const EntryFile layer = open_entry(path, DirectoryRole::Overlay);
+    std::set<std::string, std::less<>> components;
+    for (const auto& [name, component] : layer.directory.components) {
+        (void)component;
+        components.insert(name);
+    }
+    return components;
+}
+
+GgufComponentKind classify_gguf_component(const GgufCatalog& catalog) noexcept {
+    if (catalog.cardinal("clip.vision.block_count").has_value() ||
+        catalog.holds("v.patch_embd.weight")) {
+        return GgufComponentKind::Vision;
+    }
+    if (catalog.architecture() == "dflash") {
+        return GgufComponentKind::DFlash2;
+    }
+    for (const auto& [name, tensor] : catalog.tensors()) {
+        (void)tensor;
+        if (name.ends_with(".nextn.eh_proj.weight")) {
+            return GgufComponentKind::Mtp;
+        }
+    }
+    if (catalog.holds("per_layer_token_embd.weight") &&
+        !catalog.holds("blk.0.attn_q.weight") && !catalog.holds("blk.0.ssm_a")) {
+        return GgufComponentKind::Ple;
+    }
+    return GgufComponentKind::Unknown;
+}
+
+std::string_view gguf_component_name(GgufComponentKind kind) noexcept {
+    switch (kind) {
+    case GgufComponentKind::Vision:
+        return "vision";
+    case GgufComponentKind::Mtp:
+        return "mtp";
+    case GgufComponentKind::DFlash2:
+        return "dflash2";
+    case GgufComponentKind::Ple:
+        return "ple";
+    case GgufComponentKind::Unknown:
+        return {};
+    }
+    return {};
+}
+
 } // namespace ninfer::artifact

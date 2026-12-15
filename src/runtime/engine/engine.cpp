@@ -1246,9 +1246,34 @@ private:
 
 Engine::Engine(EngineOptions options) {
     if (artifact::is_gguf_bundle_path(options.artifact_path)) {
-        const char* verify = std::getenv("NINFER_VERIFY_CHECKSUMS");
-        const auto resolved = artifact::resolve_bundle(options.artifact_path,
-                                                       verify != nullptr && verify[0] == '1');
+        artifact::BundleRoleSet skip_roles;
+        if (!options.sidecar_dir.empty()) { skip_roles.insert("sidecar"); }
+        if (options.ngram_table.disabled || !options.ngram_table.path.empty()) {
+            skip_roles.insert("ple");
+            skip_roles.insert("ngram");
+        }
+        for (const auto& overlay : options.component_overlays) {
+            const artifact::Reader probe(overlay);
+            if (!probe.gguf()) {
+                throw std::invalid_argument(
+                    overlay.string() +
+                    ": .gguf-bundle component overrides (--vision-model, --draft-overlay, "
+                    "--overlay) must be GGUF files, not .ninfer overlays");
+            }
+            const auto kind = artifact::classify_gguf_component(*probe.gguf());
+            if (kind == artifact::GgufComponentKind::Unknown) {
+                throw std::invalid_argument(
+                    overlay.string() +
+                    ": unrecognized GGUF component override (expected vision/mmproj, MTP, "
+                    "DFlash2, or PLE/n-gram table)");
+            }
+            const auto roles =
+                artifact::bundle_roles_for_component(artifact::gguf_component_name(kind));
+            skip_roles.insert(roles.begin(), roles.end());
+        }
+        const char* verify  = std::getenv("NINFER_VERIFY_CHECKSUMS");
+        const auto resolved = artifact::resolve_bundle(
+            options.artifact_path, verify != nullptr && verify[0] == '1', skip_roles);
         artifact::Reader text(resolved.base_artifact);
         if (!text.gguf() || text.gguf()->architecture() != "qwen4exp") {
             throw std::invalid_argument(
@@ -1263,10 +1288,27 @@ Engine::Engine(EngineOptions options) {
                 text.gguf()->architecture() + "'");
         }
     } else if (artifact::is_bundle_path(options.artifact_path)) {
-        const char* verify_env  = std::getenv("NINFER_VERIFY_CHECKSUMS");
+        artifact::BundleRoleSet skip_roles;
+        if (!options.sidecar_dir.empty()) { skip_roles.insert("sidecar"); }
+        if (options.ngram_table.disabled || !options.ngram_table.path.empty()) {
+            skip_roles.insert("ple");
+            skip_roles.insert("ngram");
+        }
+        if (!options.loop_depth.adapter.empty()) { skip_roles.insert("loop"); }
+        for (const auto& overlay : options.component_overlays) {
+            for (const auto& comp : artifact::inspect_overlay_components(overlay)) {
+                const auto roles = artifact::bundle_roles_for_component(comp);
+                skip_roles.insert(roles.begin(), roles.end());
+            }
+        }
+        const char* verify_env   = std::getenv("NINFER_VERIFY_CHECKSUMS");
         const bool verify_bundle = verify_env != nullptr && verify_env[0] == '1';
-        const auto resolved      = artifact::resolve_bundle(options.artifact_path, verify_bundle);
+        const auto resolved      = artifact::resolve_bundle(options.artifact_path, verify_bundle,
+                                                            skip_roles);
         options.artifact_path    = resolved.base_artifact;
+        if (!resolved.sidecar.empty() && options.sidecar_dir.empty()) {
+            options.sidecar_dir = resolved.sidecar;
+        }
         if (!resolved.ngram_table.empty() && options.ngram_table.path.empty() &&
             !options.ngram_table.disabled) {
             options.ngram_table.path = resolved.ngram_table;

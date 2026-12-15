@@ -388,7 +388,8 @@ create_gguf_bundle(
 - 清单 SHA-256 是**整个 GGUF 文件**的摘要，与直接读取 `per_layer_token_embd` 对象的摘要不是同一个值。
   它用于产品记录/校验；直接 GGUF 表没有另一份模型自述摘要可供交叉比较，且两种摘要不会共享
   持久会话身份。
-- Vision 与 MTP 仍分别由 `--vision`、`--spec mtp` 启用；清单存在不代表无条件分配对应运行时资源。
+- Vision 与 MTP/DFlash2 仍分别由 `--vision`、`--spec mtp|dflash2` 启用；清单存在不代表无条件分配对应运行时资源。
+- **命令行组件覆盖优先级**：加载 `.gguf-bundle` 或 `.ninfer-bundle` 时，若通过额外参数显式指定了对应组件（`--vision-model`、`--draft-overlay`、`--overlay`、`--ple-table` / `--ngram-table`、`--loop-adapter`、`--sidecar`），**优先使用参数指定的组件替代清单中的同名/同角色组件**，不会加载或校验被替代的 bundle 组件。例如可直接对含 MTP 的 `.gguf-bundle` 传入 `--spec dflash2 --draft-tokens 7 --draft-overlay /path/to/dflash2.gguf` 切换为 DFlash2，无需另建清单。
 
 完整产品示例：
 

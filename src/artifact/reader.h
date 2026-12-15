@@ -10,7 +10,9 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -192,5 +194,26 @@ private:
 
     std::unique_ptr<Impl> impl_;
 };
+
+// Reads only an overlay's header/directory and returns the component names it declares
+// (e.g. "vision", "mtp", "dflash2", "dspark", "loop").
+[[nodiscard]] std::set<std::string, std::less<>>
+inspect_overlay_components(const std::filesystem::path& path);
+
+enum class GgufComponentKind : std::uint8_t {
+    Unknown,
+    Vision,
+    Mtp,
+    DFlash2,
+    Ple,
+};
+
+// Classifies a standalone GGUF component file (vision/mmproj, MTP, DFlash2, or PLE/n-gram table)
+// from its GGUF metadata and tensor names without reading weight bytes.
+[[nodiscard]] GgufComponentKind classify_gguf_component(const GgufCatalog& catalog) noexcept;
+
+// Canonical component name for a classified GGUF component ("vision", "mtp", "dflash2", "ple", or
+// empty for Unknown).
+[[nodiscard]] std::string_view gguf_component_name(GgufComponentKind kind) noexcept;
 
 } // namespace ninfer::artifact
