@@ -18,6 +18,7 @@
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
 #include "ops/common/route_order.cuh"
+#include "ops/linear/sm70/sm70_gemm.h"
 
 #include <cublas_v2.h>
 #include <cuda/atomic>
@@ -516,15 +517,14 @@ void with_geometry(std::int64_t hidden, std::int64_t top, F&& f) {
 
 } // namespace
 
-std::size_t moe_route_workspace_bytes(std::int32_t tokens, std::int32_t experts) {
-    require(tokens > 0 && experts >= MoeA3B::kTopK && experts <= kMaxExperts,
-            "tokens must be positive and experts in [8, 512]");
+std::size_t moe_route_workspace_bytes(std::int32_t tokens, std::int32_t experts,
+                                      std::int32_t hidden) {
+    require(tokens > 0 && hidden > 0 && experts >= MoeA3B::kTopK && experts <= kMaxExperts,
+            "tokens and hidden must be positive and experts in [8, 512]");
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::FP32, {experts + 1, tokens});
-    if (current_device_turing() && tokens > kColumnChunk) {
-        constexpr std::int32_t kMaxHidden = FlashNext::kHidden;
-        (void)layout.alloc(DType::FP16, {kMaxHidden, experts + 1});
-        (void)layout.alloc(DType::FP16, {kMaxHidden, tokens});
+    if (tokens > kColumnChunk && detail::sm70::takes_bf16_product()) {
+        (void)layout.alloc_bytes(detail::sm70::bf16_product_bytes(experts, hidden, tokens));
     }
     return layout.peak_bytes(1);
 }
@@ -643,22 +643,15 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                   : gemv.template operator()<float, false>(x);
         } else if (tokens > kColumnChunk) {
             const auto* x = static_cast<const __nv_bfloat16*>(m.data);
-            if (current_device_turing()) {
-                auto* r16 = static_cast<__half*>(
-                    workspace.alloc(DType::FP16, {kHidden, experts + 1}).data);
-                auto* g16 = r16 + std::size_t(experts) * kHidden;
-                auto* x16 =
-                    static_cast<__half*>(workspace.alloc(DType::FP16, {kHidden, tokens}).data);
-                mr_convert_f16(r, r16, std::int64_t(experts) * kHidden, stream);
-                mr_convert_f16(g, g16, kHidden, stream);
-                mr_convert_f16(x, x16, std::int64_t(tokens) * kHidden, stream);
-                logits_gemm_f16(stream, r16, experts, x16, tokens, kHidden, logits_p, experts + 1);
-                logits_gemm_f16(stream, g16, 1, x16, tokens, kHidden, logits_p + experts,
-                                experts + 1);
+            if (detail::sm70::takes_bf16_product()) {
+                const DeviceSpan scratch = workspace.alloc_bytes(
+                    detail::sm70::bf16_product_bytes(experts, kHidden, tokens));
+                detail::sm70::bf16_product(r, experts, kHidden, x, tokens, logits_p, experts + 1,
+                                           scratch.data, stream);
             } else {
                 logits_gemm(stream, r, experts, x, tokens, kHidden, logits_p, experts + 1);
-                logits_gemm(stream, g, 1, x, tokens, kHidden, logits_p + experts, experts + 1);
             }
+            logits_gemm(stream, g, 1, x, tokens, kHidden, logits_p + experts, experts + 1);
             if (lowrank.up != nullptr) {
                 const std::int64_t count = std::int64_t(experts) * tokens;
                 moe_route_update_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0,
