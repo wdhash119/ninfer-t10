@@ -117,8 +117,8 @@ GPU residency is frozen when the Engine starts:
 - Vision is disabled by default, omitting its weights and Vision-specific unified-workspace extent;
 - `--vision` loads the weights, expands the one Program workspace for Vision encode/handoff, and
   enables image/video input.
-- For repeated media across requests, the server offers a
-  [Vision embedding cache](serving.md#vision-embedding-cache) for Qwen4 and Flash-Next.
+- The server keeps the output of the Vision tower in a
+  [Vision embedding cache](serving.md#vision-embedding-cache) for later requests.
 - For Qwen4 and Flash-Next text requests, the server can keep
   [prefill boundaries fixed](serving.md#stable-prefill) when requests share a prefix.
 - The one-request CLI uses root-only context mode, so it does not reserve an extra Device
