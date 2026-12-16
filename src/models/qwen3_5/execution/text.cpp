@@ -1409,6 +1409,7 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
                                            const Tensor& rope_positions,
                                            const Tensor& valid_columns, const Tensor& kv_table_rows,
                                            const Tensor& linear_state_source_slots,
+                                           const Tensor& linear_state_destination_slots,
                                            ops::CausalAttentionExecutionEnvelope envelope,
                                            Tensor& hidden, Tensor& logits, Tensor& target_tokens,
                                            Tap& tap) {
@@ -1428,6 +1429,8 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
     require_tensor_shape(kv_table_rows, DType::I32, {batch}, "target verify batch KV rows");
     require_tensor_shape(linear_state_source_slots, DType::I32, {batch},
                          "target verify batch Linear Attention slots");
+    require_tensor_shape(linear_state_destination_slots, DType::I32, {batch},
+                         "target verify batch Linear Attention destination slots");
     require_tensor_shape(hidden, DType::BF16, {dimension(config_.hidden_size), width, batch},
                          "target verify batch hidden");
     require_tensor_shape(logits, target_logits_dtype(*lm_head_),
@@ -1444,6 +1447,8 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         ScopedValue<const Tensor*> kv_binding(active_kv_table_rows_, &kv_table_rows);
         ScopedValue<const Tensor*> state_binding(active_linear_state_source_slots_,
                                                  &linear_state_source_slots);
+        ScopedValue<const Tensor*> destination_binding(active_linear_state_destination_slots_,
+                                                       &linear_state_destination_slots);
         ScopedValue<const Tensor*> valid_binding(active_valid_columns_, &valid_columns);
         ScopedValue<std::int32_t> batch_binding(active_sequence_batch_, batch);
         ScopedValue<std::int32_t> width_binding(active_sequence_width_, width);
@@ -1472,24 +1477,26 @@ void TextContext::target_verify_batch(const Tensor& ids, const Tensor& cache_pos
                                       const Tensor& rope_positions, const Tensor& valid_columns,
                                       const Tensor& kv_table_rows,
                                       const Tensor& linear_state_source_slots,
+                                      const Tensor& linear_state_destination_slots,
                                       ops::CausalAttentionExecutionEnvelope envelope,
                                       Tensor& hidden, Tensor& logits, Tensor& target_tokens) {
     NullTap tap;
     target_verify_batch_impl(ids, cache_positions, rope_positions, valid_columns, kv_table_rows,
-                             linear_state_source_slots, envelope, hidden, logits, target_tokens,
-                             tap);
+                             linear_state_source_slots, linear_state_destination_slots, envelope,
+                             hidden, logits, target_tokens, tap);
 }
 
 void TextContext::target_verify_batch(const Tensor& ids, const Tensor& cache_positions,
                                       const Tensor& rope_positions, const Tensor& valid_columns,
                                       const Tensor& kv_table_rows,
                                       const Tensor& linear_state_source_slots,
+                                      const Tensor& linear_state_destination_slots,
                                       ops::CausalAttentionExecutionEnvelope envelope,
                                       Tensor& hidden, Tensor& logits, Tensor& target_tokens,
                                       DFlashFeatureSink& sink) {
     target_verify_batch_impl(ids, cache_positions, rope_positions, valid_columns, kv_table_rows,
-                             linear_state_source_slots, envelope, hidden, logits, target_tokens,
-                             sink);
+                             linear_state_source_slots, linear_state_destination_slots, envelope,
+                             hidden, logits, target_tokens, sink);
 }
 
 void TextContext::mtp_forward_decode_batch(const Tensor& ids, const Tensor& hidden,
@@ -2294,6 +2301,26 @@ void TextContext::attn_consume(const BlockParameters& w, Tensor& x, int fidx, Ph
                       {static_cast<std::int32_t>(
                           ops::causal_attention_partial_elements(query_heads, columns))});
     };
+    // The layer's cache; a sealed one's edge rows lie in each row's write slot.
+    const auto cache_view = [&](const Tensor* edge_slots, std::int32_t edge_slot) {
+        PagedKVBatchLayerView view = batch_text_kv_->batch_layer_view(fidx, kv_rank);
+        if (edge_slots != nullptr) {
+            view.edges.slots = static_cast<const std::int32_t*>(edge_slots->data);
+        }
+        view.edges.slot = edge_slot;
+        return view;
+    };
+    // What a prompt chunk's in-pass taps keep of a sealed cache.
+    std::array<SealedKVTap, kMaximumGdnTaps> edge_taps{};
+    for (std::size_t tap = 0; tap < gdn_live_taps_; ++tap) {
+        edge_taps[tap] = {.frontier = static_cast<std::int32_t>(gdn_taps_[tap].frontier),
+                          .slot     = gdn_taps_[tap].state_slot};
+    }
+    const auto chunk_view = [&] {
+        PagedKVBatchLayerView view = cache_view(nullptr, linear_state_destination_slot_);
+        view.edges.taps            = std::span(edge_taps.data(), gdn_live_taps_);
+        return view;
+    };
 
     const bool rotated_output = rotated(p.output.hadamard_signs);
     if (kv_only) {
@@ -2306,11 +2333,11 @@ void TextContext::attn_consume(const BlockParameters& w, Tensor& x, int fidx, Ph
         const ops::AttentionHeadGeometry geometry{dimension(config.attention->head_dim),
                                                   dimension(config.attention->num_attention_heads),
                                                   dimension(config.attention->num_key_value_heads)};
-        const PagedKVBatchLayerView view = batch_text_kv_->batch_layer_view(fidx, kv_rank);
+        const PagedKVBatchLayerView view = chunk_view();
         if (ops::causal_softmax_attention_route_family(geometry, view.storage, envelope, 1, T) ==
             2) {
             ops::causal_softmax_attention_append(kn, v, cache_positions, Tensor{}, kv_table_rows,
-                                                 geometry, view, envelope, s);
+                                                 geometry, view, envelope, work_, s);
             return;
         }
     }
@@ -2347,7 +2374,7 @@ void TextContext::attn_consume(const BlockParameters& w, Tensor& x, int fidx, Ph
              dimension(config.attention->num_attention_heads),
              dimension(config.attention->num_key_value_heads)},
             static_cast<float>(1.0 / std::sqrt(static_cast<double>(config.attention->head_dim))),
-            batch_text_kv_->batch_layer_view(fidx, kv_rank), envelope, work_, a_batch, s,
+            cache_view(active_linear_state_destination_slots_, 0), envelope, work_, a_batch, s,
             rotated_output || positions ? nullptr : &gate_batch, positions ? &partial : nullptr);
     } else if (!active_segments_.empty()) {
         // Each segment attends over its own sequence exactly as its prefill alone would.
@@ -2356,6 +2383,8 @@ void TextContext::attn_consume(const BlockParameters& w, Tensor& x, int fidx, Ph
             Tensor a_segment     = a.slice(2, segment.column, segment.columns);
             Tensor gate_segment  = gate.slice(2, segment.column, segment.columns);
             Tensor partial = positions ? partial_of(segment.column, segment.columns) : Tensor{};
+            PagedKVBatchLayerView view = cache_view(nullptr, segment.state_edge_slot);
+            view.edges.transient       = segment.state_destination_slot < 0;
             ops::causal_softmax_attention(
                 qn.slice(2, segment.column, segment.columns),
                 kn.slice(2, segment.column, segment.columns),
@@ -2366,8 +2395,8 @@ void TextContext::attn_consume(const BlockParameters& w, Tensor& x, int fidx, Ph
                  dimension(config.attention->num_key_value_heads)},
                 static_cast<float>(1.0 /
                                    std::sqrt(static_cast<double>(config.attention->head_dim))),
-                batch_text_kv_->batch_layer_view(fidx, kv_rank), with_segments(segment.envelope),
-                work_, a_segment, s, rotated_output || positions ? nullptr : &gate_segment,
+                view, with_segments(segment.envelope), work_, a_segment, s,
+                rotated_output || positions ? nullptr : &gate_segment,
                 positions ? &partial : nullptr);
         }
     } else {
@@ -2378,7 +2407,7 @@ void TextContext::attn_consume(const BlockParameters& w, Tensor& x, int fidx, Ph
              dimension(config.attention->num_attention_heads),
              dimension(config.attention->num_key_value_heads)},
             static_cast<float>(1.0 / std::sqrt(static_cast<double>(config.attention->head_dim))),
-            batch_text_kv_->batch_layer_view(fidx, kv_rank), envelope, work_, a, s,
+            chunk_view(), envelope, work_, a, s,
             rotated_output || positions ? nullptr : &gate, positions ? &partial : nullptr, capture);
     }
     if (kv_only) { return; }
@@ -4750,6 +4779,7 @@ PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegme
                                        .small_prefill      = true},
             .state_source_slot      = segment.state_source_slot,
             .state_destination_slot = segment.state_destination_slot,
+            .state_edge_slot        = segment.state_edge_slot,
         };
         columns += length;
     }
