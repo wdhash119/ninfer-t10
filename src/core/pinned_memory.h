@@ -11,6 +11,7 @@
 namespace ninfer {
 
 namespace core { class ResidentMemorySession; }
+class HostPages;
 
 // CUDA refused to pin host memory for want of it (cudaErrorMemoryAllocation from cudaHostAlloc).
 // The refusal leaves no error behind for later checks of the thread's last CUDA error, so a caller
@@ -37,6 +38,7 @@ private:
     void* data_       = nullptr;
     std::size_t size_ = 0;
     std::shared_ptr<core::ResidentMemorySession> resident_session_;
+    std::unique_ptr<HostPages> pages_; // set when the buffer pinned through HostPages
 };
 
 // Registers an existing host allocation without moving its bytes. The allocation must outlive
