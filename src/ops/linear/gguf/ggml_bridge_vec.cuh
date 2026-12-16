@@ -648,13 +648,13 @@ struct Decoder<GGML_TYPE_Q6_K> {
     __device__ __forceinline__ static void decode(const std::uint8_t* b, int u,
                                                   const std::uint32_t*, Slice& s) {
         const int h = u / 4, q = u % 4;
-        const float d        = half_at(b + 208);
-        const auto* sc       = reinterpret_cast<const std::int8_t*>(b + 192 + 8 * h);
-        s.f[0]               = d * float(sc[2 * q]);
-        s.f[1]               = d * float(sc[2 * q + 1]);
         const std::uint8_t* ql = b + 64 * h + 32 * (q & 1);
         const std::uint8_t* qh = b + 128 + 32 * h;
         if constexpr (Cooperative) {
+            const float d        = half_at(b + 208);
+            const auto* sc       = reinterpret_cast<const std::int8_t*>(b + 192 + 8 * h);
+            s.f[0]               = d * float(sc[2 * q]);
+            s.f[1]               = d * float(sc[2 * q + 1]);
             const unsigned mask = 0xFu << (threadIdx.x & 28);
 #pragma unroll
             for (int base = 0; base < 8; base += 4) {
@@ -672,10 +672,47 @@ struct Decoder<GGML_TYPE_Q6_K> {
                 }
             }
         } else {
+            // A block sits at an even address (its 210 bytes and every row are even), so the
+            // 4-byte fields at even offsets are either aligned or two bytes past an aligned word:
+            // read aligned words and funnel-shift, 9 + 9 + 2 loads instead of 32 + 8 16/8-bit ones.
+            const auto word_at = [](const std::uint8_t* p) {
+                return reinterpret_cast<const std::uint32_t*>(reinterpret_cast<std::uintptr_t>(p) &
+                                                              ~std::uintptr_t(3));
+            };
+            const auto load8 = [&](const std::uint8_t* p, std::uint32_t (&out)[8]) {
+                const int shift         = int(reinterpret_cast<std::uintptr_t>(p) & 3u) * 8;
+                const std::uint32_t* w = word_at(p);
+                std::uint32_t prev      = w[0];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const std::uint32_t cur = w[i + 1];
+                    out[i]                  = __funnelshift_r(prev, cur, shift);
+                    prev                    = cur;
+                }
+            };
+            std::uint32_t qlw[8], qhw[8];
+            load8(ql, qlw);
+            load8(qh, qhw);
+            const std::uint8_t* psc = b + 192 + 8 * h;
+            const int sshift        = int(reinterpret_cast<std::uintptr_t>(psc) & 3u) * 8;
+            const std::uint32_t* sw = word_at(psc);
+            const std::uint32_t s0  = __funnelshift_r(sw[0], sw[1], sshift);
+            std::uint32_t s1;
+            if (sshift == 0) {
+                s1 = sw[1];
+            } else {
+                s1 = __funnelshift_r(sw[1], sw[2], sshift);
+            }
+            const std::uint32_t sp = (q < 2) ? (s0 >> (16 * q)) : (s1 >> (16 * (q - 2)));
+            const int sc0          = int(std::int8_t(sp & 0xFF));
+            const int sc1          = int(std::int8_t((sp >> 8) & 0xFF));
+            const float d          = half_at(b + 208);
+            s.f[0]                 = d * float(sc0);
+            s.f[1]                 = d * float(sc1);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const std::uint32_t v = ((u32_a2(ql + 4 * i) >> (4 * (q >> 1))) & 0x0F0F0F0Fu) |
-                                        (((u32_a2(qh + 4 * i) >> (2 * q)) << 4) & 0x30303030u);
+                const std::uint32_t v = ((qlw[i] >> (4 * (q >> 1))) & 0x0F0F0F0Fu) |
+                                        (((qhw[i] >> (2 * q)) << 4) & 0x30303030u);
                 // v - 32 per byte, v in [0, 64): flip the high bits by whether v is below 32.
                 s.w[i] = int(v ^ 0xE0E0E0E0u ^ ((v & 0x20202020u) * 6u));
             }
@@ -2446,8 +2483,18 @@ inline constexpr bool kMoeDecodeScaled = type == GGML_TYPE_NVFP4;
 // order, so every row's sums are moe_kernel's. The block stores the middles; with quantized
 // middles the last of a group's four blocks to finish then quantizes the group's 32 values of
 // every pair (one warp per pair, quantize_vector_kernel's arithmetic).
+// Blocks per multiprocessor the up kernel's launch asks for: the T=1 decode of the 2048-wide
+// geometry trades some register-held loads for more resident blocks (the 224-block wave of four
+// blocks/SM leaves 32..256 blocks in a second, thinly filled wave for 4..8 active slots). The
+// cooperative decode keeps whole-block tables in registers, so it stays at four blocks.
+template <ggml_type type, int T, int K, bool Cooperative>
+inline constexpr int kUpMinBlocks =
+    !Cooperative && T == 1 && K == 2048 && type == GGML_TYPE_Q4_K ? 8
+    : !Cooperative && T == 1 && K == 2048 && type == GGML_TYPE_Q5_K ? 6
+    : 4;
+
 template <ggml_type type, int T, bool Cooperative, int K>
-__launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDecodeUpArgs p) {
+__launch_bounds__(kUpWarps * 32, kUpMinBlocks<type, T, K, Cooperative>) __global__ void moe_decode_up_kernel(MoeDecodeUpArgs p) {
     ninfer::pdl::arch_enter();
     using D                   = MoeDecoder<type>;
     constexpr int kTable      = D::kTableWords > 0 ? D::kTableWords : 4;

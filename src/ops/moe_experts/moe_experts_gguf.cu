@@ -623,6 +623,56 @@ bool run_shared_vector_gate_up(const void* activation, std::int32_t tokens,
     return true;
 }
 
+// The shared expert's Q8_0 down rows of one token with the 256-value width: two lanes a
+// 32-value slice (four code words each, the odd lane's integer dot shuffled into the even one),
+// eight slices and so sixteen lanes a row, two rows a warp. The row sums are the vector MoE
+// rows' butterfly additions (offsets 8, 4, 2 over the even lanes hold the same tree the full
+// warp's offsets 16, 8, 4, 2, 1 give lanes 0..7), and the weighted product joins the fixed sum
+// as the generic product's does.
+__global__ __launch_bounds__(128) void shared_q8_down_rows_kernel(
+    const std::uint8_t* const* __restrict__ down, std::int64_t row_bytes, int rows,
+    const std::int8_t* __restrict__ qs, const half2* __restrict__ ds, const float* __restrict__ weights,
+    unsigned long long* __restrict__ fixed) {
+    const int warp  = int(threadIdx.x) >> 5;
+    const int lane  = int(threadIdx.x) & 31;
+    const int row   = int(blockIdx.x) * 8 + warp * 2 + (lane >> 4);
+    const int s     = (lane >> 1) & 7;
+    const bool odd  = (lane & 1) != 0;
+    const auto* qv  = reinterpret_cast<const int4*>(qs + 32 * s + (odd ? 16 : 0));
+    const int4 v    = *qv;
+    const float d   = __half22float2(ds[s]).x;
+    const std::uint8_t* b = down[0] + std::int64_t(row) * row_bytes + s * 34;
+    const auto address    = reinterpret_cast<std::uintptr_t>(b + 2);
+    const auto* words     = reinterpret_cast<const std::uint32_t*>(address & ~std::uintptr_t(3));
+    const unsigned shift  = unsigned(address & 2) * 8;
+    const int base        = odd ? 4 : 0;
+    std::uint32_t raw[5];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { raw[i] = words[base + i]; }
+    raw[4] = odd ? std::uint32_t(*reinterpret_cast<const std::uint16_t*>(b + 32))
+                 : words[base + 4];
+    const int a[4] = {v.x, v.y, v.z, v.w};
+    int pdot       = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int w = int(__funnelshift_r(raw[i], raw[i + 1], shift));
+        pdot        = __dp4a(w, a[i], pdot);
+    }
+    const int other = __shfl_xor_sync(0xFFFFFFFFu, pdot, 1);
+    float val       = 0.0f;
+    if (!odd) {
+        const float dw = __half2float(*reinterpret_cast<const half*>(b));
+        val = __fmul_rn(__fmul_rn(dw, d), float(pdot + other));
+    }
+    val += __shfl_xor_sync(0xFFFFFFFFu, val, 8);
+    val += __shfl_xor_sync(0xFFFFFFFFu, val, 4);
+    val += __shfl_xor_sync(0xFFFFFFFFu, val, 2);
+    if ((lane & 15) == 0) {
+        atomicAdd(fixed + row,
+                  static_cast<unsigned long long>(fixed_product(val, weights[0])));
+    }
+}
+
 // The shared expert's weighted down rows from the quantized middle of the vector path.
 void run_shared_vector_down(const float* shared_weights, std::int32_t tokens,
                             const GgufMoeWeights& banks, const void* middle_q, unsigned long long* fixed,
@@ -631,6 +681,18 @@ void run_shared_vector_down(const float* shared_weights, std::int32_t tokens,
     require(stat != nullptr, "the shared expert's vector down needs one to eight tokens");
     const gguf::MoeRouting routing{stat->bounds, stat->sorted, stat->active, &stat->count};
     const int width = banks.shared_width;
+    if (tokens == 1 && width == 256 && banks.shared_down.format == QType::GGUF_Q8_0 &&
+        banks.shared_down.experts != nullptr && banks.shared_down.row_bytes == 272 &&
+        banks.hidden % 8 == 0 && fixed != nullptr) {
+        const auto* qs = static_cast<const std::int8_t*>(middle_q);
+        const auto* ds = reinterpret_cast<const half2*>(qs + width);
+        shared_q8_down_rows_kernel<<<dim3(static_cast<unsigned>(banks.hidden / 8)), dim3(128), 0,
+                                     stream>>>(
+            reinterpret_cast<const std::uint8_t* const*>(banks.shared_down.experts),
+            banks.shared_down.row_bytes, banks.hidden, qs, ds, shared_weights, fixed);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     gguf::moe_vector_product(
         detail::gguf_type(banks.shared_down.format), table(banks.shared_down, banks.hidden, width),
         routing, 1, 1, 1, middle_q, tokens,
@@ -655,11 +717,10 @@ __global__ __launch_bounds__(128) void shared_q8_gate_up_kernel(
     ninfer::pdl::arch_enter();
     constexpr int kSlices         = K / 32;
     constexpr int kRowsPerGroup   = 32;
-    constexpr int kBlocksPerGroup = kRowsPerGroup / 4;
-    const int warp                = int(threadIdx.x) >> 5;
+    constexpr int kBlocksPerGroup = kRowsPerGroup;
     const int lane                = int(threadIdx.x) & 31;
     const int width               = rows;
-    const int row0                = int(blockIdx.x) * 4 + warp;
+    const int row0                = int(blockIdx.x);
     if (row0 < width) {
         const std::uint8_t* gate_row = gate[0] + std::int64_t(row0) * row_bytes;
         const std::uint8_t* up_row   = up[0] + std::int64_t(row0) * row_bytes;
@@ -727,7 +788,7 @@ __global__ __launch_bounds__(128) void shared_q8_gate_up_kernel(
     __threadfence();
     if (threadIdx.x == 0) { kSharedGroupDone[group] = 0; }
     const int groups = width / kRowsPerGroup;
-    for (int c = warp; c < tokens; c += 4) {
+    for (int c = 0; c < tokens; ++c) {
         const int row = group * kRowsPerGroup + lane;
         const float v = __bfloat162float(__ushort_as_bfloat16(__ldcg(
             reinterpret_cast<const unsigned short*>(middle) + std::int64_t(c) * width + row)));
@@ -1372,7 +1433,9 @@ GgufMoeDecode moe_experts_gguf_decode_open(const Tensor& m, const GgufMoeWeights
             const Prepared inputs = prepared_at(out.inputs, g.hidden, tokens);
             const Prepared saved  = prepared_at(middle_q, width, tokens);
             const auto launch     = [&]<int K>(const Prepared& in) {
-                ninfer::pdl::launch_arch(dim3(static_cast<unsigned>(width / 4)), dim3(128), 0,
+                // One warp a block: width blocks spread evenly over the multiprocessors (width / 4
+                // blocks of four warps left 48 of 56 multiprocessors with a quarter of the rows).
+                ninfer::pdl::launch_arch(dim3(static_cast<unsigned>(width)), dim3(32), 0,
                                          side.stream, shared_q8_gate_up_kernel<K>,
                                          table_of(banks.shared_gate), table_of(banks.shared_up),
                                          banks.shared_gate.row_bytes, width, tokens, in.qs, in.ds,
