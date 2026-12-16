@@ -6,11 +6,11 @@
 #include "core/peer_preflight.h"
 
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <random>
 #include <string>
 
 namespace {
@@ -125,8 +125,8 @@ void cases(const fs::path& root) {
 } // namespace
 
 int run_peer_preflight_test() {
-    const fs::path root =
-        fs::temp_directory_path() / ("ninfer-peer-preflight-" + std::to_string(std::rand()));
+    const fs::path root = fs::temp_directory_path() /
+                          ("ninfer-peer-preflight-" + std::to_string(std::random_device{}()));
     try {
         fs::remove_all(root);
         cases(root);
