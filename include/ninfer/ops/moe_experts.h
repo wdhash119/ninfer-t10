@@ -260,7 +260,9 @@ void moe_experts_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& wei
                            const Tensor* shared, const GgufMoeWeights& banks,
                            std::int32_t expert_begin, std::int32_t expert_end,
                            WorkspaceArena& workspace, Tensor& fixed, cudaStream_t stream,
-                           const GgufMoeSide* side = nullptr);
+                           const GgufMoeSide* side = nullptr,
+                           const GgufMoeDecode* opened = nullptr,
+                           const Tensor* kept_ids = nullptr);
 void moe_experts_gguf_combine(std::span<const Tensor> parts, Tensor& y, cudaStream_t stream);
 
 /**

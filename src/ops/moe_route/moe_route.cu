@@ -110,17 +110,24 @@ __device__ __forceinline__ void warp_best(unsigned int key, int index, unsigned 
     top = __reduce_max_sync(0xffffffffu, key);
     win = int(__reduce_min_sync(0xffffffffu, key == top ? unsigned(index) : 0xffffffffu));
 #else
-    top = key;
-    win = index;
+    unsigned int best = key;
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        const unsigned int other = __shfl_xor_sync(0xffffffffu, top, offset);
-        const int other_index    = __shfl_xor_sync(0xffffffffu, win, offset);
-        if (other > top || (other == top && other_index < win)) {
-            top = other;
-            win = other_index;
-        }
+        best = max(best, __shfl_xor_sync(0xffffffffu, best, offset));
     }
+    const unsigned int mask = __ballot_sync(0xffffffffu, key == best);
+    if ((mask & (mask - 1u)) == 0u) {
+        // One lane holds the maximum: fetch its index directly (one shuffle).
+        win = __shfl_sync(0xffffffffu, index, __ffs(mask) - 1);
+    } else {
+        int lowest = (key == best) ? index : 0x7fffffff;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            lowest = min(lowest, __shfl_xor_sync(0xffffffffu, lowest, offset));
+        }
+        win = lowest;
+    }
+    top = best;
 #endif
 }
 
@@ -151,7 +158,9 @@ __device__ __forceinline__ void select_token(const float* __restrict__ row, int 
                                              int lane, int* __restrict__ ids,
                                              float* __restrict__ weights,
                                              float* __restrict__ shared,
-                                             const ExpertRouteBias& held, int top_k, int norm_k) {
+                                             const ExpertRouteBias& held, int top_k, int norm_k,
+                                             int* __restrict__ kept = nullptr, int keep_begin = 0,
+                                             int keep_end = 0) {
     // Lane l holds experts l, l + 32, ...: ascending within a lane.
     float values[PerLane];
 #pragma unroll
@@ -247,6 +256,10 @@ __device__ __forceinline__ void select_token(const float* __restrict__ row, int 
     if (lane < top_k) {
         ids[t * top_k + lane]     = mine_index;
         weights[t * top_k + lane] = e / sum;
+        if (kept != nullptr) {
+            kept[t * top_k + lane] =
+                mine_index >= keep_begin && mine_index < keep_end ? mine_index : -1;
+        }
     }
 }
 
@@ -255,13 +268,16 @@ template <int Top>
 __device__ __forceinline__ void select_any(const float* __restrict__ row, int experts, int t,
                                            int lane, int* __restrict__ ids,
                                            float* __restrict__ weights, float* __restrict__ shared,
-                                           const ExpertRouteBias& held, int top_k, int norm_k) {
+                                           const ExpertRouteBias& held, int top_k, int norm_k,
+                                           int* __restrict__ kept = nullptr, int keep_begin = 0,
+                                           int keep_end = 0) {
     if (experts <= 256) {
         select_token<Top, 8>(row, experts, t, lane, ids, weights, shared, held, Top ? Top : top_k,
-                             Top ? Top : norm_k);
+                             Top ? Top : norm_k, kept, keep_begin, keep_end);
     } else {
         select_token<Top, kMaxExperts / 32>(row, experts, t, lane, ids, weights, shared, held,
-                                            Top ? Top : top_k, Top ? Top : norm_k);
+                                            Top ? Top : top_k, Top ? Top : norm_k, kept, keep_begin,
+                                            keep_end);
     }
 }
 
@@ -303,12 +319,13 @@ template <int Top>
 __global__ void __launch_bounds__(kSelectWarps * 32)
     moe_route_select_kernel(const float* __restrict__ logits, int experts, int tokens,
                             int* __restrict__ ids, float* __restrict__ weights,
-                            float* __restrict__ shared, ExpertRouteBias held, int top_k, int norm_k) {
+                            float* __restrict__ shared, ExpertRouteBias held, int top_k, int norm_k,
+                            int* __restrict__ kept, int keep_begin, int keep_end) {
     const int t    = blockIdx.x * kSelectWarps + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (t >= tokens) { return; }
     select_any<Top>(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t, lane, ids,
-                  weights, shared, held, top_k, norm_k);
+                  weights, shared, held, top_k, norm_k, kept, keep_begin, keep_end);
 }
 
 // logits[t, row] for rows 0..E (row E the shared gate), FP32 [E + 1, tokens]. With Select (one
@@ -325,7 +342,8 @@ __global__ void __launch_bounds__(Warps * 32)
                             const __nv_bfloat16* __restrict__ shared_gate, int experts, int tokens,
                             float* __restrict__ logits, unsigned int* __restrict__ done,
                             int* __restrict__ ids, float* __restrict__ weights,
-                            float* __restrict__ shared, ExpertRouteBias held, LogitUpdate update) {
+                            float* __restrict__ shared, ExpertRouteBias held, LogitUpdate update,
+                            int* __restrict__ kept, int keep_begin, int keep_end) {
     const int row    = blockIdx.x * Warps + (threadIdx.x >> 5);
     const int lane   = threadIdx.x & 31;
     constexpr int tile = Split ? Columns : kColumnChunk;
@@ -407,7 +425,8 @@ __global__ void __launch_bounds__(Warps * 32)
         if (!last) { return; }
         for (int t = threadIdx.x >> 5; t < (Split ? tokens : count); t += Warps) {
             select_any<G::kTopK>(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t,
-                          lane, ids, weights, shared, held, G::kTopK, G::kTopK);
+                          lane, ids, weights, shared, held, G::kTopK, G::kTopK, kept, keep_begin,
+                          keep_end);
         }
         if (threadIdx.x == 0) { *done = 0; }
     }
@@ -513,7 +532,8 @@ std::size_t moe_route_workspace_bytes(std::int32_t tokens, std::int32_t experts)
 void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                WorkspaceArena& workspace, Tensor& ids, Tensor& weights, Tensor& shared,
                cudaStream_t stream, std::uint32_t* done, const ExpertRouteBias& held,
-               const RouteLogitUpdate* update, bool early, std::int32_t normalization_top) {
+               const RouteLogitUpdate* update, bool early, std::int32_t normalization_top,
+               int* kept, std::int32_t keep_begin, std::int32_t keep_end) {
     with_geometry(m.ne[0], ids.ne[0], [&]<class G>(G) {
         constexpr int kHidden = G::kHidden;
         const int top_k = ids.ne[0];
@@ -599,7 +619,8 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                                 static_cast<unsigned>((tokens + tile - 1) / tile));
                 ninfer::pdl::launch_arch_if(early || tokens > 1, grid, dim3(Warps * 32), 0, stream,
                                             kernel, x, r, g, experts, tokens, logits_p, done, ids_p,
-                                            weights_p, shared_p, held, lowrank);
+                                            weights_p, shared_p, held, lowrank, kept, keep_begin,
+                                            keep_end);
             };
             if constexpr (Select && std::is_same_v<Input, __nv_bfloat16>) {
                 constexpr const char* key =
@@ -653,7 +674,8 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
         const auto select =
             trained ? moe_route_select_kernel<G::kTopK> : moe_route_select_kernel<0>;
         select<<<static_cast<unsigned>((tokens + kSelectWarps - 1) / kSelectWarps), kSelectWarps * 32,
-               0, stream>>>(logits_p, experts, tokens, ids_p, weights_p, shared_p, held, top_k, norm_k);
+               0, stream>>>(logits_p, experts, tokens, ids_p, weights_p, shared_p, held, top_k,
+                            norm_k, kept, keep_begin, keep_end);
         CUDA_CHECK(cudaGetLastError());
     });
 }

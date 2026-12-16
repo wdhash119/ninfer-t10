@@ -1428,6 +1428,11 @@ void jobs_columns(const VecJobs& args, int columns, cudaStream_t stream) {
 }
 
 
+// Q8_0's 34-byte blocks alternate their halfword alignment; the MoE vector products read them as
+// aligned words (AlignedQ8), the same scales and codes bit for bit.
+template <ggml_type type>
+using MoeDecoder = std::conditional_t<type == GGML_TYPE_Q8_0, AlignedQ8, Decoder<type>>;
+
 // The MoE form: block (x, y) takes rows of the y-th active expert for every pair routed to it, up
 // to T of them per pass over the rows; a pass over fewer skips the missing columns, and every
 // column's arithmetic is the same at any T. A pair's activation column is pair / column_group.
@@ -1436,7 +1441,7 @@ void jobs_columns(const VecJobs& args, int columns, cudaStream_t stream) {
 template <ggml_type type, int T, bool Fused, bool Cooperative = false>
 __launch_bounds__(kVecWarps * 32) __global__ void moe_kernel(MoeVecArgs p) {
     ninfer::pdl::arch_enter();
-    using D                 = Decoder<type>;
+    using D                 = MoeDecoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int kPerBlock = D::kBlockElems / 32;
     constexpr int kRows     = 2;
@@ -1579,7 +1584,7 @@ inline constexpr int kMoeRows = 4;
 template <ggml_type type, int T, bool Fused, bool Cooperative = false>
 __launch_bounds__(kVecWarps * 32) __global__ void moe_rows_kernel(MoeVecArgs p) {
     ninfer::pdl::arch_enter();
-    using D                 = Decoder<type>;
+    using D                 = MoeDecoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int kPerBlock = D::kBlockElems / 32;
     constexpr int R         = kMoeRows;
@@ -1764,7 +1769,7 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_rows_kernel(MoeVecArgs p) 
 template <ggml_type type, bool Cooperative = false>
 __launch_bounds__(kVecWarps * 32) __global__ void moe_rows1_kernel(MoeVecArgs p) {
     ninfer::pdl::arch_enter();
-    using D                 = Decoder<type>;
+    using D                 = MoeDecoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int kPerBlock = D::kBlockElems / 32;
     constexpr int R         = kMoeRows;
@@ -2444,7 +2449,7 @@ inline constexpr bool kMoeDecodeScaled = type == GGML_TYPE_NVFP4;
 template <ggml_type type, int T, bool Cooperative, int K>
 __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDecodeUpArgs p) {
     ninfer::pdl::arch_enter();
-    using D                   = Decoder<type>;
+    using D                   = MoeDecoder<type>;
     constexpr int kTable      = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int kPerBlock   = D::kBlockElems / 32;
     constexpr int k           = K; // the launch checks p.k

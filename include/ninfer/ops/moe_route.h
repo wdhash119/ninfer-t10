@@ -70,6 +70,7 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                WorkspaceArena& workspace, Tensor& ids, Tensor& weights, Tensor& shared,
                cudaStream_t stream, std::uint32_t* done = nullptr, const ExpertRouteBias& held = {},
                const RouteLogitUpdate* update = nullptr, bool early = false,
-               std::int32_t normalization_top = 0);
+               std::int32_t normalization_top = 0, int* kept = nullptr,
+               std::int32_t keep_begin = 0, std::int32_t keep_end = 0);
 
 } // namespace ninfer::ops

@@ -559,13 +559,86 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
     }
 }
 
+// The narrow Q8_0 down product split into two halves of the input width, one row a CTA: every
+// block sums its half over four warps and writes the raw partial to parts at [half][token][row].
+// The up kernel finishes each low-rank value (silu of the halved sum) and the four injection
+// weights when it stages them, saving a launch.
+template <class G, int T>
+__global__ void __launch_bounds__(4 * 32)
+    hc_down_narrow_q8_split_kernel(const float* __restrict__ normalized,
+                                   const std::uint8_t* __restrict__ down,
+                                   const std::uint8_t* __restrict__ inject, int rows,
+                                   float* __restrict__ parts) {
+    constexpr int kWarps      = 4;
+    constexpr int kHalf       = G::kWidth / 2;
+    constexpr int kSlice      = kHalf / kWarps;
+    constexpr int kSliceBytes = kSlice / kQ8Values * kQ8Bytes;
+    constexpr int kSliceVecs  = kSliceBytes / 16;
+    constexpr int kLoads      = (kSliceVecs + 31) / 32;
+    constexpr int kQuads      = kSlice / 4 / 32;
+    static_assert(G::kWidth % 8 == 0 && kHalf % kQ8Values == 0 && kSlice % 4 == 0);
+    static_assert((kSlice / 4) % 32 == 0 && kSliceBytes * kWarps == kHalf / kQ8Values * kQ8Bytes);
+    __shared__ __align__(16) std::uint8_t staged[kWarps][kSliceBytes];
+    __shared__ float partial[kWarps][T];
+    const int row  = static_cast<int>(blockIdx.x) % rows;
+    const int half = static_cast<int>(blockIdx.x) / rows;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const std::uint8_t* base =
+        row < G::kLowrank ? down + std::int64_t(row) * G::kDownQ8RowBytes
+                          : inject + std::int64_t(row - G::kLowrank) * G::kDownQ8RowBytes;
+    const uint4* src = reinterpret_cast<const uint4*>(base + half * (kSliceBytes * kWarps) +
+                                                       std::int64_t(warp) * kSliceBytes);
+    uint4 v[kLoads];
+#pragma unroll
+    for (int i = 0; i < kLoads; ++i) {
+        const int at = lane + 32 * i;
+        v[i]         = at < kSliceVecs ? ninfer::pdl::arch_load_weights(src + at) : uint4{};
+    }
+    ninfer::pdl::arch_wait_release();
+#pragma unroll
+    for (int i = 0; i < kLoads; ++i) {
+        const int at = lane + 32 * i;
+        if (at < kSliceVecs) { reinterpret_cast<uint4*>(staged[warp])[at] = v[i]; }
+    }
+    __syncwarp();
+    const float* x0 = ninfer::pdl::arch_coherent(normalized) + half * kHalf + warp * kSlice;
+    float acc[T]    = {};
+#pragma unroll
+    for (int m = 0; m < kQuads; ++m) {
+        const int vector = lane + 32 * m;
+        const float4 w   = decode_q8x4(staged[warp] + (vector >> 3) * kQ8Bytes, vector & 7);
+#pragma unroll
+        for (int j = 0; j < T; ++j) {
+            const float4 x = *reinterpret_cast<const float4*>(
+                x0 + static_cast<std::int64_t>(j) * G::kWidth + 4 * vector);
+            acc[j] = dot4(w, x, acc[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < T; ++j) {
+        const float val = warp_sum(acc[j]);
+        if (lane == 0) { partial[warp][j] = val; }
+    }
+    __syncthreads();
+    if (threadIdx.x >= T) { return; }
+    const int t = threadIdx.x;
+    float s     = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) { s += partial[w][t]; }
+    parts[(static_cast<std::int64_t>(half) * T + t) * rows + row] = s;
+}
+
 // hc_up_mix_kernel over Q8_0 rows: warp c stages the eight rows c * hidden + d0.. of the CTA, the
 // low-rank input staged in shared memory; lane part p of row r takes the row's 16-byte input
-// vectors p, p + 4, ..., so the four lanes of a row read consecutive low-rank vectors.
+// vectors p, p + 4, ..., so the four lanes of a row read consecutive low-rank vectors. When
+// `parts` is given (down split into halves), the staged low-rank values are silu of their halved
+// sum and the injection weights are finished here by block 0.
 template <class G, int T>
 __global__ void __launch_bounds__(kStreams * 32)
     hc_up_mix_q8_kernel(const float* __restrict__ normalized, const float* __restrict__ low,
-                        const std::uint8_t* __restrict__ up, __nv_bfloat16* __restrict__ mixed) {
+                        const std::uint8_t* __restrict__ up, __nv_bfloat16* __restrict__ mixed,
+                        const float* __restrict__ parts, int rows,
+                        float* __restrict__ inject_out) {
     constexpr int kLoads = (G::kUpQ8Vectors + 31) / 32;
     __shared__ __align__(16) std::uint8_t staged_rows[kStreams][G::kUpQ8Bytes];
     __shared__ __align__(16) float staged[T][G::kLowrank];
@@ -593,8 +666,37 @@ __global__ void __launch_bounds__(kStreams * 32)
     ninfer::pdl::arch_wait_release();
     normalized = ninfer::pdl::arch_coherent(normalized);
     low        = ninfer::pdl::arch_coherent(low);
-    for (int i = threadIdx.x; i < T * G::kLowrank / 4; i += kStreams * 32) {
-        reinterpret_cast<float4*>(&staged[0][0])[i] = reinterpret_cast<const float4*>(low)[i];
+    if (parts != nullptr) {
+        parts            = ninfer::pdl::arch_coherent(parts);
+        // Finish the injection weights only after the dependency wait and coherent load of the
+        // split kernel's partials (the old path reads all cross-kernel data after the wait).
+        if (rows > G::kLowrank && blockIdx.x == 0 && inject_out != nullptr &&
+            threadIdx.x < T * kStreams) {
+            const int t      = threadIdx.x / kStreams, stream = threadIdx.x % kStreams;
+            const int row    = G::kLowrank + stream;
+            const float v =
+                (parts[(0 * T + t) * rows + row] + parts[(1 * T + t) * rows + row]) / kStreams;
+            inject_out[t * kStreams + stream] = 2.0f * sigmoid_f(v);
+        }
+        constexpr int kVectors = G::kLowrank / 4;
+        for (int i = threadIdx.x; i < T * kVectors; i += kStreams * 32) {
+            const int t = i / kVectors, v4 = i % kVectors;
+            const float4 a =
+                *reinterpret_cast<const float4*>(parts + (0 * T + t) * rows + 4 * v4);
+            const float4 b =
+                *reinterpret_cast<const float4*>(parts + (1 * T + t) * rows + 4 * v4);
+            float4 s = make_float4((a.x + b.x) / kStreams, (a.y + b.y) / kStreams,
+                                   (a.z + b.z) / kStreams, (a.w + b.w) / kStreams);
+            s.x      = s.x * sigmoid_f(s.x);
+            s.y      = s.y * sigmoid_f(s.y);
+            s.z      = s.z * sigmoid_f(s.z);
+            s.w      = s.w * sigmoid_f(s.w);
+            reinterpret_cast<float4*>(&staged[0][0])[i] = s;
+        }
+    } else {
+        for (int i = threadIdx.x; i < T * G::kLowrank / 4; i += kStreams * 32) {
+            reinterpret_cast<float4*>(&staged[0][0])[i] = reinterpret_cast<const float4*>(low)[i];
+        }
     }
     __syncthreads();
     float acc[T] = {};
@@ -831,12 +933,19 @@ struct NarrowRead {
     float* low;
     float* inject_out;
     __nv_bfloat16* mixed;
+    float* parts; // split-K partials for Q8_0 down + up
 };
 
 // The narrow read's two GEMVs for T tokens.
 template <class G, int T>
 void narrow_products(const NarrowRead& a, cudaStream_t stream) {
-    if (a.down_q8) {
+    const bool split_q8 = a.down_q8 && a.up_q8 && a.parts != nullptr;
+    if (split_q8) {
+        ninfer::pdl::launch_arch(
+            dim3(2 * a.rows), dim3(4 * 32), 0, stream, hc_down_narrow_q8_split_kernel<G, T>,
+            a.normalized, static_cast<const std::uint8_t*>(a.down),
+            static_cast<const std::uint8_t*>(a.inject), a.rows, a.parts);
+    } else if (a.down_q8) {
         ninfer::pdl::launch_arch(
             dim3(div_up(a.rows, G::kDownQ8Rows)), dim3(G::kDownQ8Warps * 32), 0, stream,
             hc_down_narrow_q8_kernel<G, T>, a.normalized, static_cast<const std::uint8_t*>(a.down),
@@ -851,7 +960,8 @@ void narrow_products(const NarrowRead& a, cudaStream_t stream) {
     if (a.up_q8) {
         ninfer::pdl::launch_arch(dim3(G::kHidden / G::kUpQ8Rows), dim3(kStreams * 32), 0, stream,
                                  hc_up_mix_q8_kernel<G, T>, a.normalized, a.low,
-                                 static_cast<const std::uint8_t*>(a.up), a.mixed);
+                                 static_cast<const std::uint8_t*>(a.up), a.mixed,
+                                 split_q8 ? a.parts : nullptr, a.rows, a.inject_out);
     } else {
         ninfer::pdl::launch_arch(dim3(G::kHidden / kUpRows), dim3(kStreams * 32), 0, stream,
                                  hc_up_mix_kernel<G, T>, a.normalized, a.low,
@@ -1546,6 +1656,10 @@ template <class G> std::size_t read_workspace_bytes(std::int32_t tokens) {
     (void)layout.alloc(DType::FP32, {G::kWidth, tokens});
     (void)layout.alloc(DType::FP32, {G::kLowrank, tokens});
     (void)layout.alloc(DType::FP32, {kStreams, tokens});
+    if (tokens <= kColumnChunk) {
+        // Split-K down partials: two halves of G::kLowrank + kStreams rows.
+        (void)layout.alloc(DType::FP32, {2 * (G::kLowrank + kStreams), tokens});
+    }
     if (tokens > kColumnChunk) {
         (void)layout.alloc(DType::BF16, {G::kWidth, tokens});
         (void)layout.alloc(DType::BF16, {G::kLowrank, tokens});
@@ -1593,6 +1707,11 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
     Tensor normalized  = workspace.alloc(DType::FP32, {G::kWidth, tokens});
     Tensor low         = workspace.alloc(DType::FP32, {G::kLowrank, tokens});
     Tensor scratch     = workspace.alloc(DType::FP32, {kStreams, tokens});
+    float* parts_p     = nullptr;
+    if (tokens <= kColumnChunk) {
+        parts_p = static_cast<float*>(
+            workspace.alloc(DType::FP32, {2 * (G::kLowrank + kStreams), tokens}).data);
+    }
     float* inject_out  = inject_weights != nullptr ? static_cast<float*>(inject_weights->data)
                                                    : static_cast<float*>(scratch.data);
 
@@ -1781,7 +1900,8 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
                           .up_q8      = q8(weights.up),
                           .low        = static_cast<float*>(low.data),
                           .inject_out = inject_out,
-                          .mixed      = static_cast<__nv_bfloat16*>(mixed.data)};
+                          .mixed      = static_cast<__nv_bfloat16*>(mixed.data),
+                          .parts      = parts_p};
     switch (tokens) {
     case 1: return narrow_products<G, 1>(read, stream);
     case 2: return narrow_products<G, 2>(read, stream);

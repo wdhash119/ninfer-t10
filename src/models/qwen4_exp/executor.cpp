@@ -8042,12 +8042,13 @@ struct Executor::Impl {
     // ops::moe_route of `mixed` with the visit's router update, in a workspace scope of its own.
     void route_call(const LayerPlan& plan, const Tensor& mixed, RankState& rank, Tensor& ids,
                     Tensor& weights, Tensor& shared, const ExpertRouteBias& held = {},
-                    bool early = false) {
+                    bool early = false, int* kept_ids = nullptr, std::int32_t keep_begin = 0,
+                    std::int32_t keep_end = 0) {
         auto scope        = rank.workspace->scope();
         const auto update = route_update(plan, mixed, *rank.workspace, rank.stream);
         ops::moe_route(mixed, plan.moe.router, plan.moe.shared_gate, *rank.workspace, ids, weights,
                        shared, rank.stream, route_done(rank), held, update ? &*update : nullptr,
-                       early, options.normalization_top);
+                       early, options.normalization_top, kept_ids, keep_begin, keep_end);
     }
 
     // Routes the `t` tokens in the rank's mixed plane: their experts into the call's route record,
@@ -9535,12 +9536,28 @@ struct Executor::Impl {
                    DType::I32, {top, n});
         Tensor weights(columns(rank.route_weights, top, run.column, 4), DType::FP32, {top, n});
         Tensor shared(rank.route_shared + run.column, DType::FP32, {n});
-        route_call(plan, mixed, rank, ids, weights, shared);
         Tensor y(partial + std::size_t(h) * std::size_t(run.column), DType::FP32, {h, n});
+        // A plan that runs its shared expert itself adds its run of it after the part.
+        const Tensor* const with_shared = plan.own_shared() ? nullptr : &shared;
+        auto scope = ws.scope();
+        // The decode form prepares its inputs and zeroed sum on the side stream before the routing,
+        // so they run beside the router (as run_routed does).
+        std::optional<ops::GgufMoeDecode> opened;
+        if (!m.latent && n <= kVectorTokens &&
+            ops::moe_experts_gguf_decode_supported(m.banks(), n)) {
+            opened = ops::moe_experts_gguf_decode_open(mixed, m.banks(), ws, s, rank.side,
+                                                       with_shared != nullptr);
+        }
+        Tensor kept;
+        if (opened) {
+            kept = ws.alloc(DType::I32, {top, n});
+            route_call(plan, mixed, rank, ids, weights, shared, {}, false,
+                       static_cast<int*>(kept.data), static_cast<std::int32_t>(m.expert_begin),
+                       static_cast<std::int32_t>(m.expert_end));
+        } else {
+            route_call(plan, mixed, rank, ids, weights, shared);
+        }
         {
-            // A plan that runs its shared expert itself adds its run of it after the part.
-            const Tensor* const with_shared = plan.own_shared() ? nullptr : &shared;
-            auto scope = ws.scope();
             if (m.latent) {
                 Tensor fixed = ws.alloc(DType::I64, {h, n});
                 ops::moe_latent_gguf_part(mixed, ids, weights, with_shared, m.latent_banks(),
@@ -9552,7 +9569,8 @@ struct Executor::Impl {
                 ops::moe_experts_gguf_part(mixed, ids, weights, with_shared, m.banks(),
                                            static_cast<std::int32_t>(m.expert_begin),
                                            static_cast<std::int32_t>(m.expert_end), ws, y, s,
-                                           &rank.side);
+                                           &rank.side, opened ? &*opened : nullptr,
+                                           opened ? &kept : nullptr);
             }
         }
         if (plan.own_shared()) { add_shared_expert(plan, rank, mixed, shared, y); }
