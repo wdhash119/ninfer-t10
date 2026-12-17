@@ -4480,7 +4480,7 @@ struct Qwen4ExpCore::Impl {
         if (drafting || lookups != 0) {
             if (joint == ran) {
                 for (const auto& request : plain) {
-                    const bool late = request->constrained && !request->mask_cost.speculates();
+                    const bool late = request->constrained && !mask_ready(*request);
                     rows.push_back({.request = request, .late = late});
                 }
                 plain.clear();
