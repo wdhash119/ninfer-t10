@@ -6864,9 +6864,8 @@ struct Executor::Impl {
                                         DeviceBuffer&) {
                 RankBinding bind(device, r);
                 const cudaStream_t stream = ranks[r].stream;
-                for (DeviceBuffer* buffer : {&state.pooled, &state.tail}) {
-                    CUDA_CHECK(cudaMemsetAsync(buffer->p, 0, buffer->bytes, stream));
-                }
+                CUDA_CHECK(cudaMemsetAsync(state.pooled.p, 0, state.pooled.prefix_bytes(), stream));
+                CUDA_CHECK(cudaMemsetAsync(state.tail.p, 0, state.tail.bytes, stream));
             });
         }
         forget_streamed_kv(sequence);
@@ -14626,8 +14625,8 @@ struct Executor::Impl {
             each_mtp_part(sequence, [&](std::size_t r, const MtpPlan&, const LayerState& state,
                                         const DeviceBuffer& pending) {
                 RankBinding bind(device, r);
-                out.mtp.push_back(snapshot_buffer(state.tail.bytes));
-                out.mtp.push_back(snapshot_buffer(pending.bytes));
+                out.mtp.push_back(snapshot_buffer(state.tail.bytes, r, out));
+                out.mtp.push_back(snapshot_buffer(pending.bytes, r, out));
             });
         }
         if (drafter && out.ring.bytes == 0) {
