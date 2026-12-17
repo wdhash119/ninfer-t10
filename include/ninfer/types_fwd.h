@@ -69,6 +69,7 @@ struct HybridExpertOptions;
 struct NgramTableOptions;
 enum class CudaMemoryPolicy : std::uint8_t;
 struct KvmemOptions;
+enum class QsaIndexerDtype : std::uint8_t;
 struct EngineOptions;
 
 // ninfer/request.h

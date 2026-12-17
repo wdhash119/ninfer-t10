@@ -94,6 +94,7 @@ struct Options {
 #endif
     // --kv-dtype given: without it Inkling 2 scores its MXFP8 default (EngineOptions).
     bool kv_explicit = false;
+    ninfer::QsaIndexerDtype qsa_indexer_dtype = ninfer::QsaIndexerDtype::Fp32; // --qsa-indexer-dtype
     bool quick                          = false;
     bool lm_head_q4                     = false;
     bool lm_head_q6                     = false;
@@ -154,7 +155,7 @@ std::string usage_text() {
            "                                    (LoopCD scores every token)\n"
            "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|"
            "sk4v4|sk4v2|sk2v2|mxfp8]\n"
-           "       [--output <directory>]\n"
+           "       [--qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3] [--output <directory>]\n"
            "       [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4] "
            "[--gdn-state-fp16]\n"
            "       [--embedding-residency device|host]\n"
@@ -292,6 +293,11 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                             "rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p, sk4v4, sk4v2, sk2v2 or mxfp8 "
                             "(Inkling 2)");
             }
+        } else if (option == "--qsa-indexer-dtype") {
+            const auto dtype =
+                ninfer::parse_qsa_indexer_dtype(std::string(value("--qsa-indexer-dtype")));
+            if (!dtype) { usage_error("--qsa-indexer-dtype must be fp32, bf16, int8 or fp8_e4m3"); }
+            out.qsa_indexer_dtype = *dtype;
         } else if (option == "--output") {
             out.output = std::filesystem::path(value("--output"));
         } else if (ninfer::product::switch_option(option, "lm-head-q4",
@@ -569,6 +575,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.ngram_table                   = options.ngram_table;
     engine_options.kv_resident_positions         = options.kv_resident;
     engine_options.max_context      = options.context;
+    engine_options.qsa_indexer_dtype = options.qsa_indexer_dtype;
     engine_options.kv_cache         = options.kv;
     engine_options.kv_cache_automatic = !options.kv_explicit;
     engine_options.loop_kv          = options.loop_kv;
@@ -784,6 +791,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"gguf_prefill_nvfp4", ninfer::ops::gguf::nvfp4_enabled()},
           {"gguf_prefill_mxfp8", ninfer::ops::gguf::mxfp8::enabled()},
           {"kv_dtype", kv_name(kv)},
+          {"qsa_indexer_dtype", ninfer::qsa_indexer_dtype_name(options.qsa_indexer_dtype)},
           {"loop_kv", ninfer::product::loop_kv_name(options.loop_kv)},
           {"loop_adapter", options.loop_depth.adapter.empty()
                                ? nlohmann::json(nullptr)

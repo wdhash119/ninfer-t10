@@ -482,6 +482,10 @@ std::string serve_usage_text(const char* argv0) {
            "KV CACHE\n"
            "  --kv-page-budget N            Inkling 2: pool full-attention KV in N MiB\n"
            "                                (quantized KV, default 0: separate caches)\n"
+           "  --qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3\n"
+           "                                Qwen4/Flash-Next: the indexer's pooled keys'\n"
+           "                                format (bf16 halves their device memory, int8\n"
+           "                                and fp8_e4m3 take a quarter; default fp32)\n"
            "  --kv-capacity N|auto          shared KV capacity in tokens (default auto with\n"
            "                                the hybrid prefix cache, --max-context with the\n"
            "                                checkpoint catalog up to 8 requests, auto past\n"
@@ -1051,6 +1055,15 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--kv-page-budget") {
             options.kv_page_budget_mib = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--kv-page-budget"), "kv-page-budget"));
+            continue;
+        }
+        if (arg == "--qsa-indexer-dtype") {
+            const auto dtype = parse_qsa_indexer_dtype(require_value("--qsa-indexer-dtype"));
+            if (!dtype) {
+                throw std::invalid_argument(
+                    "--qsa-indexer-dtype must be fp32, bf16, int8 or fp8_e4m3");
+            }
+            options.qsa_indexer_dtype = *dtype;
             continue;
         }
         if (arg == "--kv-capacity") {
@@ -2917,6 +2930,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.max_context              = options.max_context;
     engine_options.kv_capacity              = options.kv_capacity;
     engine_options.kv_page_budget_mib       = options.kv_page_budget_mib;
+    engine_options.qsa_indexer_dtype          = options.qsa_indexer_dtype;
     engine_options.kvmem                    = options.kvmem;
     engine_options.max_concurrency          = options.max_concurrency;
     engine_options.max_pending_requests     = options.max_pending_requests;
