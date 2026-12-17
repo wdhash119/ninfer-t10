@@ -255,7 +255,7 @@ int test_answer_reserve() {
                           options.early_close_available,
                       "the reserve did not cap a request without a budget");
     const auto budgeted = [](std::uint32_t budget, std::uint32_t capacity,
-                             std::uint32_t reserve = kAnswer) {
+                             std::uint32_t reserve = 512) {
         ThinkingControlOptions value{.budget = budget, .answer_reserve = reserve};
         apply_effective_thinking_budget(value, capacity, control);
         return value.budget == budget && value.early_close_available ? value.effective_budget
