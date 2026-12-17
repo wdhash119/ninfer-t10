@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/file_read_queue.h"
-#include "models/qwen4_exp/read_pool.h"
+#include "core/read_pool.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/observability/resources.h"
 

@@ -8,7 +8,6 @@ target_sources(ninfer_model_loading PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/load/gguf_native.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/gguf_plan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/ngram_table.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/read_pool.cpp"
 )
 target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/executor.cpp"
