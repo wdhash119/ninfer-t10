@@ -1150,7 +1150,8 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         }
         for (const auto& [piece, offset] : pinned_layout.pieces) {
             host_reads.push_back(
-                {checked_add(reader.directory().tensor(piece.object).offset, piece.begin,
+                {piece.object,
+                 checked_add(reader.directory().tensor(piece.object).offset, piece.begin,
                              "pinned piece offset"),
                  piece.bytes, out.pinned_->data() + offset});
         }
