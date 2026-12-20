@@ -197,28 +197,47 @@ void check_ordinary(AttentionHeadGeometry geometry, std::uint32_t capacity, KvCa
 }
 
 
-// GQA4 has one prompt policy for full models and TP shares, including batched, wide and
-// invariant envelopes. A query-only dispatch would misclassify 8/2, 12/3 and 16/4 here.
+// GQA4 has one prompt policy for unsealed storages, full models and TP shares alike,
+// including batched, wide and invariant envelopes. A query-only dispatch would misclassify 8/2,
+// 12/3 and 16/4 there. A sealed cache is routed by its own stored width instead: prompt past
+// kSealedKVStoreColumns columns, small-T at or below it.
 void check_gqa4_prompt_routes() {
     for (const AttentionHeadGeometry geometry : kGeometries) {
         if (geometry.query_heads != 4 * geometry.kv_heads) continue;
         for (const KvCacheStorage storage : kStorages) {
+            const bool sealed = ninfer::kv_storage_sealed(storage);
             for (const std::int32_t batch : {1, 3}) {
-                for (const std::int32_t width : {1, 6, 8, 12, 16, 17, 64}) {
+                for (const std::int32_t width : {1, 6, 8, 12, 16, 17, 64, 128}) {
                     if (batch > 1 && width > 16) continue;
                     for (const std::uint32_t keys : {256U, 4096U, 32768U}) {
                         for (const bool invariant : {false, true}) {
                             CausalAttentionExecutionEnvelope envelope{1U, keys, false, true};
                             if (invariant) envelope.invariant_segment_keys = 512U;
-                            if (causal_attention_resolve_route(geometry, width, batch, storage,
-                                                               envelope) != CausalAttentionRoute::Prompt ||
-                                ninfer::ops::causal_softmax_attention_route_family(
-                                    geometry, storage, envelope, batch, width) != 2 ||
-                                ninfer::ops::causal_softmax_attention_small_t_launches(
-                                    geometry, storage, envelope, batch, width) != 0) {
+                            const CausalAttentionRoute expected =
+                                sealed && width <= ninfer::kSealedKVStoreColumns
+                                    ? CausalAttentionRoute::SmallT
+                                    : CausalAttentionRoute::Prompt;
+                            const CausalAttentionRoute route = causal_attention_resolve_route(
+                                geometry, width, batch, storage, envelope);
+                            const int family = ninfer::ops::causal_softmax_attention_route_family(
+                                geometry, storage, envelope, batch, width);
+                            const int launches = ninfer::ops::causal_softmax_attention_small_t_launches(
+                                geometry, storage, envelope, batch, width);
+                            const int expected_family =
+                                expected == CausalAttentionRoute::Prompt ? 2 : 0;
+                            const int expected_launches =
+                                expected == CausalAttentionRoute::Prompt ? 0 : 1;
+                            if (route != expected || family != expected_family ||
+                                launches != expected_launches) {
                                 std::cerr << "GQA4 heads=" << geometry.query_heads << "/"
-                                          << geometry.kv_heads << " B=" << batch << " W=" << width
-                                          << ": expected prompt-only execution\n";
+                                          << geometry.kv_heads << " kv="
+                                          << static_cast<int>(storage) << " B=" << batch
+                                          << " W=" << width << ": expected "
+                                          << causal_attention_route_name(expected) << " (family "
+                                          << expected_family << ", launches " << expected_launches
+                                          << "), got " << causal_attention_route_name(route)
+                                          << " (family " << family << ", launches " << launches
+                                          << ")\n";
                                 ++failures;
                             }
                         }

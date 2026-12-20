@@ -565,7 +565,8 @@ int causal_softmax_attention_route_family(AttentionHeadGeometry geometry,
                                           CausalAttentionExecutionEnvelope envelope,
                                           std::int32_t batch_size, std::int32_t width) {
     require_causal_geometry(geometry, "causal_softmax_attention route family");
-    if (dense_gqa4(geometry)) return 2;
+    // The resolved route carries GQA4's prompt-only path for unsealed storages and the sealed
+    // cache's own prompt/small-T split; neither may be overridden here.
     switch (detail::causal_attention_resolve_route(geometry, width, batch_size,
                                                    cache_storage, envelope)) {
     case detail::CausalAttentionRoute::SmallT:
@@ -583,7 +584,6 @@ int causal_softmax_attention_small_t_launches(AttentionHeadGeometry geometry,
                                               CausalAttentionExecutionEnvelope envelope,
                                               std::int32_t batch_size, std::int32_t width) {
     require_causal_geometry(geometry, "causal_softmax_attention small-T launches");
-    if (dense_gqa4(geometry)) return 0;
     switch (detail::causal_attention_resolve_route(geometry, width, batch_size,
                                                    cache_storage, envelope)) {
     case detail::CausalAttentionRoute::SmallT:
